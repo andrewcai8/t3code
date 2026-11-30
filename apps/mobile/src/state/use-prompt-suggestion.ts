@@ -49,14 +49,13 @@ export function usePromptSuggestion(
           input: { threadId: thread.id },
         }),
   );
-  return (
-    promptSuggestionToShow({
-      environmentId,
-      predicted: offeredPromptSuggestion(data, thread.latestRun, structure?.projection.runs ?? []),
-      running,
-      latestRunId: thread.latestRun?.runId,
-      quickPrompt,
-      dismissed: NO_DISMISSALS,
-    })?.text ?? null
-  );
+  const shown = promptSuggestionToShow({
+    environmentId,
+    predicted: offeredPromptSuggestion(data, thread.latestRun, structure?.projection.runs ?? []),
+    running,
+    latestRunId: thread.latestRun?.runId,
+    quickPrompt,
+    dismissed: NO_DISMISSALS,
+  });
+  return shown === null ? null : shown.text;
 }
