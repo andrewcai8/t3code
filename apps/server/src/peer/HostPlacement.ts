@@ -63,7 +63,7 @@ export interface PlacementRequest {
   readonly interactionMode: ProviderInteractionMode;
   /** A linked machine that does not answer by then is left out. */
   readonly probeTimeout: Duration.Duration;
-  /** A machine probed within this long ago is not probed again; its answer, unanswered included, stands. */
+  /** A machine probed, or the link list read, within this long ago is not asked again; the answer stands. */
   readonly reuseProbesFor: Duration.Duration;
 }
 
@@ -94,6 +94,21 @@ const make = Effect.gen(function* () {
     ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly at: number }>
   >([]);
   const readings = yield* Ref.make<ReadonlyMap<string, Reading>>(new Map());
+  // Listing links pings each one for its status, which takes seconds when one is down.
+  const listing = yield* Ref.make<
+    { readonly links: ReadonlyArray<PeerLinkSummary>; readonly at: number } | undefined
+  >(undefined);
+
+  const listLinks = Effect.fn("HostPlacement.listLinks")(function* (reuseFor: Duration.Duration) {
+    const started = yield* Clock.currentTimeMillis;
+    const earlier = yield* Ref.get(listing);
+    if (earlier !== undefined && started - earlier.at < Duration.toMillis(reuseFor)) {
+      return earlier.links;
+    }
+    const fresh = yield* links.list;
+    yield* Ref.set(listing, { links: fresh, at: yield* Clock.currentTimeMillis });
+    return fresh;
+  });
 
   /** The one project there with this repository; several or none leave the machine out. */
   const projectThere = Effect.fn("HostPlacement.projectThere")(function* (
@@ -204,7 +219,7 @@ const make = Effect.gen(function* () {
   const choose = Effect.fn("HostPlacement.choose")(
     function* (input: PlacementRequest) {
       if (!(yield* links.enabled)) return Option.none<HostOffer>();
-      const usable = (yield* links.list).filter(
+      const usable = (yield* listLinks(input.reuseProbesFor)).filter(
         (link) =>
           link.status === "reachable" &&
           link.access !== "read-only" &&

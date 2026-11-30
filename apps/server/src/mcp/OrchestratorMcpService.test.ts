@@ -3147,19 +3147,30 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
-    it.effect("keeps the machine the agent named, and a retry's, where it was", () =>
+    it.effect("keeps a child here when the agent passes this machine's own environment id", () =>
       Effect.gen(function* () {
         const harness = yield* placed({
           here: load(0.9, 10),
           peers: [{ environmentId: "box-2", resources: load(0.2, 100) }],
         });
-        // Naming this machine is a choice too.
         yield* delegate({ target: { environmentId: scope.environmentId } }).pipe(
           Effect.provide(harness.service),
         );
-        // A request id may be a retry, and a retry cannot know where its first call went.
+        // Started here, not sent through a link to itself, and nobody was asked where.
+        assert.equal(harness.dispatched.length, 1);
+        assert.deepEqual(harness.sent, []);
+        assert.deepEqual(yield* Ref.get(harness.probes), []);
+      }),
+    );
+
+    it.effect("keeps a call with a request id here, since a retry cannot know where it went", () =>
+      Effect.gen(function* () {
+        const harness = yield* placed({
+          here: load(0.9, 10),
+          peers: [{ environmentId: "box-2", resources: load(0.2, 100) }],
+        });
         yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
-        assert.equal(harness.dispatched.length, 2);
+        assert.equal(harness.dispatched.length, 1);
         assert.deepEqual(harness.sent, []);
       }),
     );

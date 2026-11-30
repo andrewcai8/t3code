@@ -61,6 +61,8 @@ export const hostMocks = (input: {
   readonly peers: ReadonlyArray<Peer>;
   readonly calls: Ref.Ref<ReadonlyArray<{ environmentId: string; tool: string; args: unknown }>>;
   readonly enabled?: boolean;
+  /** Counts each read of the link list, which pings every link. */
+  readonly listings?: Ref.Ref<number>;
   /** The provider instance the chat would use here. */
   readonly hereProvider?: { readonly instanceId: string; readonly driver: string };
 }) => {
@@ -68,18 +70,25 @@ export const hostMocks = (input: {
   return Layer.mergeAll(
     Layer.mock(PeerLinks.PeerLinks)({
       enabled: Effect.succeed(input.enabled ?? true),
-      list: Effect.succeed(
-        input.peers.map((peer) => ({
-          environmentId: EnvironmentId.make(peer.environmentId),
-          label: peer.environmentId,
-          urls: [`https://${peer.environmentId}`],
-          access: peer.access ?? "full-access",
-          linkedAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
-          expiresAt: DateTime.makeUnsafe("2026-12-27T00:00:00.000Z"),
-          lastReachedAt: null,
-          lastError: null,
-          status: peer.status ?? "reachable",
-        })),
+      list: Effect.suspend(() =>
+        (input.listings === undefined
+          ? Effect.void
+          : Ref.update(input.listings, (count) => count + 1)
+        ).pipe(
+          Effect.as(
+            input.peers.map((peer) => ({
+              environmentId: EnvironmentId.make(peer.environmentId),
+              label: peer.environmentId,
+              urls: [`https://${peer.environmentId}`],
+              access: peer.access ?? "full-access",
+              linkedAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
+              expiresAt: DateTime.makeUnsafe("2026-12-27T00:00:00.000Z"),
+              lastReachedAt: null,
+              lastError: null,
+              status: peer.status ?? "reachable",
+            })),
+          ),
+        ),
       ),
     }),
     Layer.mock(PeerMcpClient.PeerMcpClient)({

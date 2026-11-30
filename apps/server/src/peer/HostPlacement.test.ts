@@ -18,10 +18,12 @@ const placement = (input: {
   readonly peers: ReadonlyArray<Peer>;
   readonly enabled?: boolean;
 }) => {
+  const listings = Ref.makeUnsafe(0);
   const calls = Ref.makeUnsafe<Calls>([]);
   return {
     calls,
-    layer: HostPlacement.layer.pipe(Layer.provide(hostMocks({ ...input, calls }))),
+    listings,
+    layer: HostPlacement.layer.pipe(Layer.provide(hostMocks({ ...input, calls, listings }))),
   };
 };
 
@@ -205,6 +207,26 @@ it.effect("reuses a probe for the window it is asked to, a dead machine's includ
     yield* TestClock.adjust("2 seconds");
     yield* choose(reuse);
     assert.deepEqual((yield* reads).toSorted(), ["box-2", "box-2", "stuck", "stuck"]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("reads the link list once for the window it is asked to reuse probes", () => {
+  const { layer, listings } = placement({
+    here: load(0.9, 10),
+    peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
+  });
+  return Effect.gen(function* () {
+    const reuse = { reuseProbesFor: Duration.seconds(5) };
+    yield* choose(reuse);
+    yield* TestClock.adjust("4 seconds");
+    yield* choose(reuse);
+    assert.equal(yield* Ref.get(listings), 1);
+    yield* TestClock.adjust("2 seconds");
+    yield* choose(reuse);
+    assert.equal(yield* Ref.get(listings), 2);
+    // A caller that reuses nothing always reads it.
+    yield* choose();
+    assert.equal(yield* Ref.get(listings), 3);
   }).pipe(Effect.provide(layer));
 });
 
