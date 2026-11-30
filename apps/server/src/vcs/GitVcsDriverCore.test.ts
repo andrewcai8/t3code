@@ -23,6 +23,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as ServerSettings from "../serverSettings.ts";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
@@ -57,6 +58,7 @@ import { autoPullProjects } from "../serverRuntimeStartup.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { gitConfigEnv } from "./VcsProcess.ts";
+import * as GitPushCredentials from "./GitPushCredentials.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -10602,6 +10604,107 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           .pipe(Effect.flip);
         assert.equal(error._tag, "GitCommandError");
       }),
+    );
+
+    it.effect.each([
+      {
+        fetchUrl: "https://gitlab.example/team/repo.git",
+        pushUrl: "https://github.com/team/repo.git",
+        authenticated: true,
+        savedToken: true,
+      },
+      {
+        fetchUrl: "https://github.com/team/repo.git",
+        pushUrl: "https://github.com/team/repo.git",
+        authenticated: false,
+        savedToken: false,
+      },
+      {
+        fetchUrl: "https://github.com/team/repo.git",
+        pushUrl: "https://gitlab.example/team/repo.git",
+        authenticated: false,
+        savedToken: true,
+      },
+      {
+        fetchUrl: "https://github.com/team/repo.git",
+        pushUrl: "git@github.com:team/repo.git",
+        authenticated: false,
+        savedToken: true,
+      },
+    ])(
+      "uses Settings credentials only for the HTTPS GitHub push destination ($pushUrl, saved=$savedToken)",
+      ({ fetchUrl, pushUrl, authenticated, savedToken }) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          yield* git(cwd, ["remote", "add", "origin", fetchUrl]);
+          yield* git(cwd, ["remote", "set-url", "--push", "origin", pushUrl]);
+          const token = "dummy-settings-github-token";
+          const encodedToken = Buffer.from(`x-access-token:${token}`).toString("base64");
+          const platform = yield* HostProcess.Platform;
+          const credentialFiles: string[] = [];
+          let pushes = 0;
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const spawner = ChildProcessSpawner.make((command) => {
+            if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
+            const args = command.args.map(String);
+            if (args.includes("fetch") || args.includes("ls-remote"))
+              return Effect.succeed(makeSuccessfulHandle(""));
+            if (!args.includes("push")) return delegate.spawn(command);
+            return Effect.sync(() => {
+              pushes += 1;
+              assert.notInclude(JSON.stringify(args), token);
+              assert.notInclude(JSON.stringify(command.options.env), token);
+              assert.notInclude(JSON.stringify(args), encodedToken);
+              assert.notInclude(JSON.stringify(command.options.env), encodedToken);
+              const include = args.find((arg) => arg.startsWith("include.path="));
+              if (!authenticated) {
+                assert.isUndefined(include);
+                return makeSuccessfulHandle("");
+              }
+              assert.isDefined(include);
+              const file = include!.slice("include.path=".length);
+              credentialFiles.push(file);
+              const configArgs = ["-c", include!, "config", "--get-urlmatch", "http.extraheader"];
+              const header = NodeChildProcess.spawnSync("git", [...configArgs, pushUrl], {
+                cwd,
+                encoding: "utf8",
+              });
+              assert.equal(header.status, 0);
+              assert.match(header.stdout.trim(), /^authorization: basic /i);
+              assert.equal(header.stdout.trim().split(" ").at(-1), encodedToken);
+              const unrelated = NodeChildProcess.spawnSync(
+                "git",
+                [...configArgs, "https://gitlab.example/team/repo.git"],
+                { cwd, encoding: "utf8" },
+              );
+              assert.equal(unrelated.stdout, "");
+              if (platform !== "win32") {
+                assert.equal(NodeFS.statSync(file).mode & 0o777, 0o600);
+                assert.equal(NodeFS.statSync(NodePath.dirname(file)).mode & 0o777, 0o700);
+              }
+              return makeSuccessfulHandle("");
+            });
+          });
+          const credentials = GitPushCredentials.layer.pipe(
+            Layer.provide(
+              ServerSettings.layerTest({
+                sourceControlHosts: {
+                  github: { tokens: savedToken ? { "github.com": token } : {} },
+                },
+              }),
+            ),
+          );
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provide(Layer.merge(layerServerConfig, credentials)),
+          );
+          const result = yield* driver.pushCurrentBranch(cwd, null);
+          assert.equal(result.status, "pushed");
+          assert.equal(pushes, 1);
+          for (const file of credentialFiles) assert.isFalse(NodeFS.existsSync(file));
+          assert.notInclude(yield* git(cwd, ["config", "--local", "--list"]), token);
+        }),
     );
 
     it.effect.each([false, true])(

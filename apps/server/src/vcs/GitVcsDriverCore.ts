@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
@@ -48,6 +49,7 @@ import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { GitPushCredentials } from "./GitPushCredentials.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { gitConfigEnv, serverGitConfigEnv, unsetInheritedRepositoryEnv } from "./VcsProcess.ts";
@@ -1086,6 +1088,7 @@ export const windowsLongPathConfigEnv = (
 
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const pushCredentials = yield* GitPushCredentials;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { stateDir, worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
@@ -4458,6 +4461,94 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       : null;
   });
 
+  const executePush = Effect.fn("executePush")(function* (
+    operation: string,
+    cwd: string,
+    args: readonly string[],
+    remoteName: string | null,
+  ) {
+    const config: string[] = [];
+    if (remoteName !== null) {
+      // Git expands pushurl and insteadOf here, including every destination of a multi-URL push.
+      const urls = yield* executeGitWithStableDiagnostics(
+        operation,
+        cwd,
+        ["remote", "get-url", "--push", "--all", "--", remoteName],
+        { allowNonZeroExit: true },
+      );
+      // A direct path or URL is also a valid push target, but is not a configured remote.
+      for (const raw of new Set(urls.exitCode === 0 ? urls.stdout.trim().split("\n") : [])) {
+        const url = URL.parse(raw);
+        if (
+          !url ||
+          url.protocol !== "https:" ||
+          url.username ||
+          url.password ||
+          url.search ||
+          url.hash
+        )
+          continue;
+        const credential = yield* pushCredentials.saved(url.host).pipe(
+          Effect.mapError(
+            (cause) =>
+              new GitCommandError({
+                ...gitCommandContext({ operation, cwd, args }),
+                detail:
+                  cause._tag === "SettingsSecretUnresolvedError"
+                    ? cause.message
+                    : "Could not read GitHub settings for the push.",
+              }),
+          ),
+        );
+        if (Option.isNone(credential)) continue;
+        const authorization = Buffer.from(
+          `x-access-token:${Redacted.value(credential.value)}`,
+        ).toString("base64");
+        config.push(
+          `[http "${url.href}"]`,
+          "extraHeader =",
+          `extraHeader = AUTHORIZATION: basic ${authorization}`,
+          "followRedirects = false",
+        );
+      }
+    }
+    const pushOptions = { timeoutMs: null, pushes: true } as const;
+    if (config.length === 0)
+      return yield* executeGitWithStableDiagnostics(operation, cwd, args, pushOptions);
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        // A private file keeps the PAT out of argv, inherited hook environments and trace events.
+        const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-git-push-" });
+        yield* fileSystem.chmod(directory, 0o700);
+        const file = path.join(directory, "config");
+        yield* fileSystem.writeFileString(file, `${config.join("\n")}\n`, { mode: 0o600 });
+        return yield* executeGitWithStableDiagnostics(
+          operation,
+          cwd,
+          ["-c", `include.path=${file}`, ...args],
+          {
+            ...pushOptions,
+            env: {
+              GIT_TRACE_CURL: undefined,
+              GIT_CURL_VERBOSE: undefined,
+              GIT_TRACE_REDACT: "1",
+              GIT_TRACE2_CONFIG_PARAMS: "",
+            },
+          },
+        );
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "GitCommandError"
+            ? cause
+            : new GitCommandError({
+                ...gitCommandContext({ operation, cwd, args }),
+                detail: "Could not prepare saved credentials for the push.",
+              }),
+        ),
+      ),
+    );
+  });
+
   const pushCurrentBranch: GitVcsDriver.GitVcsDriver["Service"]["pushCurrentBranch"] = Effect.fn(
     "pushCurrentBranch",
   )(function* (cwd, fallbackBranch, options) {
@@ -4479,11 +4570,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const requestedRemoteName = options?.remoteName?.trim() || null;
     if (requestedRemoteName) {
       const publishBranch = resolvePublishBranchName(branch, requestedRemoteName);
-      yield* executeGitWithStableDiagnostics(
+      yield* executePush(
         "GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote",
         cwd,
         ["push", "--", requestedRemoteName, `HEAD:refs/heads/${publishBranch}`],
-        { timeoutMs: null, pushes: true },
+        requestedRemoteName,
       );
       return {
         status: "pushed" as const,
@@ -4594,13 +4685,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         }
       }
-      yield* executeGitWithStableDiagnostics(
+      yield* executePush(
         upstream
           ? "GitVcsDriver.pushCurrentBranch.pushOwnBranch"
           : "GitVcsDriver.pushCurrentBranch.pushWithUpstream",
         cwd,
         ["push", "--", remoteName, `HEAD:refs/heads/${publishBranch}`],
-        { timeoutMs: null, pushes: true },
+        remoteName,
       );
       return {
         status: "pushed" as const,
@@ -4611,11 +4702,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     if (destination?.upstream) {
-      yield* executeGitWithStableDiagnostics(
+      yield* executePush(
         "GitVcsDriver.pushCurrentBranch.pushUpstream",
         cwd,
         ["push", "--", destination.remoteName, `HEAD:refs/heads/${destination.branchName}`],
-        { timeoutMs: null, pushes: true },
+        destination.remoteName,
       );
       return {
         status: "pushed" as const,
@@ -4630,10 +4721,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
     }
 
-    yield* executeGitWithStableDiagnostics("GitVcsDriver.pushCurrentBranch.push", cwd, ["push"], {
-      timeoutMs: null,
-      pushes: true,
-    });
+    yield* executePush("GitVcsDriver.pushCurrentBranch.push", cwd, ["push"], null);
     return {
       status: "pushed" as const,
       branch,
