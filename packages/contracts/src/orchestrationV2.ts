@@ -2,10 +2,12 @@ import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import * as SchemaGetter from "effect/SchemaGetter";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import * as Struct from "effect/Struct";
 
 import {
   AgentFeedbackPreview,
@@ -68,6 +70,7 @@ import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.
 import {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
+  ThreadPullRequestWireLink,
   ThreadPullRequestKey,
   ThreadPullRequestLinkSource,
   ThreadPullRequestSnapshot,
@@ -520,6 +523,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+  /** The scheduled task that started this thread; on a linked machine, the task there. */
+  scheduledTaskId: Schema.optional(ScheduledTaskId),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
     Schema.Union([
@@ -2446,7 +2451,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   branch: Schema.NullOr(GitRefName),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
-  pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
+  pullRequests: Schema.optional(Schema.Array(ThreadPullRequestWireLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
@@ -2457,6 +2462,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+  scheduledTaskId: OrchestrationV2AppThread.fields.scheduledTaskId,
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2523,6 +2529,79 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2ThreadShell = typeof OrchestrationV2ThreadShell.Type;
+
+const {
+  id: _patchId,
+  pendingBackgroundTasks: _patchTasks,
+  providerInstanceHistory: _patchHistory,
+  ...patchableThreadShellFields
+} = OrchestrationV2ThreadShell.fields;
+
+/** A thread's id and the fields of its shell row that changed since a row the reader holds. */
+export const OrchestrationV2ThreadShellChanges = Schema.Struct({
+  ...Struct.map(patchableThreadShellFields, Schema.optionalKey),
+  id: ThreadId,
+  // Without the row's decoding defaults, which would fill in a field the patch leaves alone.
+  pendingBackgroundTasks: Schema.optionalKey(Schema.Array(OrchestrationV2PendingBackgroundTask)),
+  providerInstanceHistory: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
+});
+export type OrchestrationV2ThreadShellChanges = typeof OrchestrationV2ThreadShellChanges.Type;
+
+const OPTIONAL_THREAD_SHELL_FIELDS: ReadonlySet<string> = new Set(
+  Object.entries(OrchestrationV2ThreadShell.fields).flatMap(([key, field]) =>
+    SchemaAST.isOptional(field.ast) ? [key] : [],
+  ),
+);
+
+type OptionalThreadShellField = {
+  [K in keyof OrchestrationV2ThreadShell]-?: {} extends Pick<OrchestrationV2ThreadShell, K>
+    ? K
+    : never;
+}[keyof OrchestrationV2ThreadShell];
+
+const isOptionalThreadShellField = (key: string): key is OptionalThreadShellField =>
+  OPTIONAL_THREAD_SHELL_FIELDS.has(key);
+
+export interface OrchestrationV2ThreadShellPatch {
+  readonly thread: OrchestrationV2ThreadShellChanges;
+  /** Optional fields the row no longer has. A reader ignores names it does not know. */
+  readonly cleared?: ReadonlyArray<string>;
+}
+
+/** What turns `previous` into `next`, for a reader that holds `previous`. */
+export function threadShellPatch(
+  previous: OrchestrationV2ThreadShell,
+  next: OrchestrationV2ThreadShell,
+): OrchestrationV2ThreadShellPatch {
+  const changed: Record<string, unknown> = { id: next.id };
+  const cleared: Array<string> = [];
+  const before: Readonly<Record<string, unknown>> = previous;
+  const after: Readonly<Record<string, unknown>> = next;
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const value = after[key];
+    // Encoding drops an undefined value, so it reaches the reader as an absent field.
+    if (value === undefined) {
+      if (before[key] !== undefined) cleared.push(key);
+    } else if (value !== before[key] && !Equal.equals(value, before[key])) {
+      changed[key] = value;
+    }
+  }
+  // Every key comes from `next`, a complete row, so `changed` is a subset of it.
+  const thread = changed as OrchestrationV2ThreadShellChanges;
+  return cleared.length === 0 ? { thread } : { thread, cleared };
+}
+
+export function applyThreadShellPatch(
+  previous: OrchestrationV2ThreadShell,
+  patch: OrchestrationV2ThreadShellPatch,
+): OrchestrationV2ThreadShell {
+  const next: { -readonly [K in keyof OrchestrationV2ThreadShell]: OrchestrationV2ThreadShell[K] } =
+    { ...previous, ...patch.thread };
+  for (const key of patch.cleared ?? []) {
+    if (isOptionalThreadShellField(key)) delete next[key];
+  }
+  return next;
+}
 
 const LIVE_SHELL_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new Set([
   "queued",
@@ -2652,6 +2731,16 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     thread: OrchestrationV2ThreadShell,
+  }),
+  /**
+   * Only with `patchThreadUpdates`: the fields that changed since the row this subscription last
+   * sent for an active thread, merged onto the row the client holds.
+   */
+  Schema.Struct({
+    kind: Schema.Literal("thread.patched"),
+    sequence: NonNegativeInt,
+    thread: OrchestrationV2ThreadShellChanges,
+    cleared: Schema.optionalKey(Schema.Array(Schema.String)),
   }),
   Schema.Struct({
     kind: Schema.Literal("thread.removed"),
@@ -3372,6 +3461,8 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    /** Only the server sets this, for a thread a scheduled task started. */
+    scheduledTaskId: Schema.optional(ScheduledTaskId),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -4291,6 +4382,11 @@ export const OrchestrationV2SubscribeShellInput = Schema.Struct({
    * `getOlderSettledThreads`. Send only to servers that advertise `shellOlderSettled`.
    */
   omitOlderSettled: Schema.optionalKey(Schema.Boolean),
+  /**
+   * After the first full row per thread, updates come as `thread.patched`. Older servers ignore
+   * it and always send full rows.
+   */
+  patchThreadUpdates: Schema.optionalKey(Schema.Literal(true)),
 });
 export type OrchestrationV2SubscribeShellInput = typeof OrchestrationV2SubscribeShellInput.Type;
 

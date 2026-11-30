@@ -17,7 +17,7 @@ import {
   type ProviderUploadFeedbackInput,
   type ThreadIssueLink,
 } from "@t3tools/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -1328,11 +1328,12 @@ it("a new thread on a branch with changes opens them from thread details", async
   await expect.element(page.getByText("Loading changes...")).toBeVisible();
 });
 
-async function renderRunningThread(name: string) {
+async function renderRunningThread(name: string, settings: Partial<ClientSettings> = {}) {
   const thread = threadWithHistory(name, 1);
   const environment = installFakeEnvironment([thread], { acceptCommands: true });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
+    ...settings,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const router = getRouter(
@@ -1355,6 +1356,24 @@ async function renderRunningThread(name: string) {
     },
   };
 }
+
+it("a running turn offers the quick prompt, and Tab then Enter sends it", async () => {
+  await using view = await renderRunningThread("quick-prompt-running", {
+    quickPrompt: "/bro where we at",
+    followUpBehavior: "queue",
+  });
+  await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).toBeVisible();
+  await userEvent.click(view.editor);
+  await userEvent.keyboard("{Tab}");
+  await expect.element(view.editor).toHaveTextContent("/bro where we at");
+  await userEvent.keyboard("{Enter}");
+
+  await vi.waitFor(() => {
+    expect(
+      dispatchedCommands().some((command) => JSON.stringify(command).includes("/bro where we at")),
+    ).toBe(true);
+  });
+});
 
 it("/clear after an unresolved context reference shows plain send during a running turn", async () => {
   await using view = await renderRunningThread("clear-dangling-reference");
@@ -1389,6 +1408,53 @@ it("/clear with a still-compressing image offers to steer or queue during a runn
   // Enter waits for the image and sends `/clear` with it to the agent, not as a local command.
   await expect.element(page.getByRole("button", { name: /^(Steer|Queue) message$/ })).toBeVisible();
   compressed.resolve();
+});
+
+it("the alternate steer shortcut sends the first queued message from an empty composer", async () => {
+  const history = threadWithHistory("steer-first-queued", 3);
+  const [active, first, second] = history.runs;
+  const thread = {
+    ...history,
+    runs: [
+      { ...active!, status: "starting" as const, startedAt: null, completedAt: null },
+      ...[first!, second!].map((run) => ({
+        ...run,
+        status: "queued" as const,
+        startedAt: null,
+        completedAt: null,
+      })),
+    ],
+    items: history.items.filter((item) => item.type === "user_message"),
+  };
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    followUpBehavior: "queue",
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByRole("button", { name: "Send now" }).first()).toBeEnabled();
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+
+  await vi.waitFor(() => {
+    expect(
+      dispatchedCommands().filter((command) => command.type === "queued-message.promote-to-steer"),
+    ).toEqual([
+      expect.objectContaining({
+        threadId: thread.id,
+        queuedRunId: first!.id,
+        targetRunId: active!.id,
+      }),
+    ]);
+  });
 });
 
 it("picking /clear while editing a queued message does not arm a fresh session", async () => {

@@ -42,7 +42,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { type ForkExecRequest, portableEnvironment } from "./forkExecProtocol.ts";
 import { makeE2bForkSandboxes } from "./e2bForkSandboxes.ts";
-import { makeLocalAdmission, type ReadPressure, readLinuxPressure } from "./localFirst.ts";
+import { makeLocalAdmission, readPressureFor, type ReadPressure } from "./localFirst.ts";
 import { makeModalForkSandboxes } from "./modalForkSandboxes.ts";
 import { type Bases, type ForkBase, makeBases } from "./worktreeForkBases.ts";
 import {
@@ -226,11 +226,20 @@ class ForkHostCallError extends Schema.TaggedError<ForkHostCallError>()("ForkHos
 const notStarted = (error: { readonly message: string }) =>
   new NotStarted({ reason: error.message, cause: error });
 
-/** Which path sent a job: the bun shim, another `t3 fork-exec` call, or t3_fork_run. */
-type ForkCaller = "bun-shim" | "fork-exec" | "fork-run";
+/**
+ * Which path sent a job: the bun shim, a `light` command (typecheck, hook check, regen), another
+ * `t3 fork-exec` call, or t3_fork_run.
+ */
+type ForkCaller = "bun-shim" | "light" | "fork-exec" | "fork-run";
 
-const callerOf = (request: ForkExecRequest): ForkCaller =>
-  request.environment.T3CODE_FORK_CALLER === "bun-shim" ? "bun-shim" : "fork-exec";
+/** Callers that run here while the host is calm and take a copy only when it is busy. */
+const isLocalFirst = (caller: ForkCaller) => caller === "bun-shim" || caller === "light";
+
+/** An unknown value is `fork-exec`, so callers and servers of different versions still work together. */
+const callerOf = (request: ForkExecRequest): ForkCaller => {
+  const named = request.environment.T3CODE_FORK_CALLER;
+  return named === "bun-shim" || named === "light" ? named : "fork-exec";
+};
 
 /** The command on one log line, with the value of every `NAME=value` word left out. */
 const commandSummary = (command: string) => {
@@ -486,16 +495,13 @@ const disabled = WorktreeForks.of({
 export const make = Effect.fn("WorktreeForks.make")(function* (
   host: WorktreeForksHost,
   sandboxesOf: (platform: ForkPlatform) => ForkSandboxes,
-  readPressure: ReadPressure = readLinuxPressure,
+  readPressure?: ReadPressure,
 ) {
   const { stateDir, baseDir: t3Home } = yield* ServerConfig;
   const hostTag = (yield* (yield* ServerEnvironment.ServerEnvironment).getDescriptor).environmentId;
   const hostHome = yield* HostProcess.HomeDirectory;
-  const memoryRoot = memoryScratchRoot(
-    yield* HostProcess.Platform,
-    yield* HostProcess.UserId,
-    stateDir,
-  );
+  const hostPlatform = yield* HostProcess.Platform;
+  const memoryRoot = memoryScratchRoot(hostPlatform, yield* HostProcess.UserId, stateDir);
   const serverEnvironment = yield* HostProcess.Environment;
   const runner = yield* ProcessRunner.ProcessRunner;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -545,11 +551,13 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
   }
   const defaultLane = lanes.get(host.platforms[0].kind)!;
   const localAdmission =
-    host.localFirst === null ? null : makeLocalAdmission(host.localFirst, readPressure);
+    host.localFirst === null
+      ? null
+      : makeLocalAdmission(host.localFirst, readPressure ?? readPressureFor(hostPlatform));
   /**
    * Runs `effect` once the lane's copy fits: at once where copies share no limit, else in its turn
-   * for an E2B slot. The wait is bounded, so a bun shim, which can run its command here, gives up
-   * quickly and a job that can only run in a copy waits much longer.
+   * for an E2B slot. The wait is bounded, so a local-first caller, which can run its command here,
+   * gives up quickly and a job that can only run in a copy waits much longer.
    */
   const withRoom = <A, E, R>(lane: Lane, caller: ForkCaller, effect: Effect.Effect<A, E, R>) =>
     withSharedRoom(
@@ -558,7 +566,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
       lane.othersRunning ?? Effect.succeed(null),
       effect,
       {
-        after: caller === "bun-shim" ? SHIM_ROOM_WAIT : ROOM_WAIT,
+        after: isLocalFirst(caller) ? SHIM_ROOM_WAIT : ROOM_WAIT,
         fail: new NotStarted({
           reason: `${platformLabel(lane.kind)} has no room for another copy right now.`,
         }),
@@ -1004,16 +1012,14 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
 
   const exec: WorktreeForks["Service"]["exec"] = Effect.fn("WorktreeForks.exec")(
     function* (request, observer) {
-      // Only the bun shim is local-first; a caller that names a platform or runs fork-exec itself
-      // asked for a copy.
-      if (
-        localAdmission !== null &&
-        request.platform === undefined &&
-        callerOf(request) === "bun-shim"
-      ) {
+      // Only the bun shim and `light` commands are local-first; a caller that names a platform or
+      // runs fork-exec itself asked for a copy.
+      const caller = callerOf(request);
+      if (localAdmission !== null && request.platform === undefined && isLocalFirst(caller)) {
         const admission = yield* localAdmission;
         if (admission.local) {
           yield* Effect.logInfo("worktree fork job kept local", {
+            caller,
             cwd: request.cwd,
             command: commandSummary(request.command),
             ...admission.pressure,
@@ -1052,7 +1058,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
         {
           id,
           lane,
-          caller: callerOf(request),
+          caller,
           command: request.command,
           cwd: checkout.cwd,
           environment: sandboxEnvironment(request.environment, checkout.root, hostHome),

@@ -515,12 +515,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     props.environmentId,
     props.selectedThread,
     props.serverConfig,
+    props.activeThreadBusy,
   );
   // After a fresh session is armed, the next message cannot see what the suggestion refers to.
   const freshSessionArmed = useComposerDraftSettings(composerOwnerKey).freshContext === true;
   const offeredPromptSuggestion =
     !props.isDraft &&
-    !props.activeThreadBusy &&
     !props.redirectsApproval &&
     !freshSessionArmed &&
     queuedEdit === null &&

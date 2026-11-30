@@ -17,6 +17,7 @@ import {
   isOlderSettledThreadShell,
   OrchestrationProjectShell as ProjectShellSchema,
   OrchestrationV2ThreadShell as ThreadShellSchema,
+  threadShellPatch,
 } from "@t3tools/contracts";
 import { turnItemCanChangeUserWait } from "@t3tools/shared/agentAwareness";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -38,7 +39,11 @@ import type * as OrchestrationEventStore from "../persistence/OrchestrationEvent
 import { bufferLatestLiveStream } from "./LiveStreamBudget.ts";
 import type { ActiveShellIndexEntry } from "./ProjectionStore.ts";
 
-type ShellDelta = Extract<OrchestrationV2ShellStreamItem, { readonly sequence: number }>;
+// Patches are made after buffering, from what the client receives.
+export type ShellDelta = Exclude<
+  Extract<OrchestrationV2ShellStreamItem, { readonly sequence: number }>,
+  { readonly kind: "thread.patched" }
+>;
 
 // Replaying each intervening event costs a shell refetch; past this gap a
 // single O(active-threads) snapshot is cheaper and bounded.
@@ -529,7 +534,25 @@ export type ShellApplicationEvent =
   | {
       readonly sequence: number;
       readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId">;
+      readonly acknowledgesCommand?: true;
     };
+
+/** Optimistic client updates wait for these receipts, even when the command changed nothing. */
+const ACKNOWLEDGED_THREAD_EVENTS: ReadonlySet<string> = new Set<
+  OrchestrationV2StoredEvent["event"]["type"]
+>([
+  "thread.settled",
+  "thread.unsettled",
+  "thread.snoozed",
+  "thread.unsnoozed",
+  "thread.auto-settle-set",
+  "thread.pinned",
+  "thread.unpinned",
+  "thread.pin-reordered",
+  "thread.active-reordered",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
+]);
 
 /** Focused subagents receive these updates through their thread subscription. */
 export function shouldPublishShellApplicationEvent(
@@ -569,7 +592,11 @@ export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellAp
         type: stored.type,
         sequence: stored.sequence,
       }
-    : { sequence: stored.sequence, event: { threadId: stored.event.threadId } };
+    : {
+        sequence: stored.sequence,
+        event: { threadId: stored.event.threadId },
+        ...(ACKNOWLEDGED_THREAD_EVENTS.has(stored.event.type) && { acknowledgesCommand: true }),
+      };
 }
 
 export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
@@ -581,7 +608,13 @@ export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
       "aggregateKind" in stored
         ? `project:${stored.aggregateId}`
         : `thread:${stored.event.threadId}`;
-    latestByAggregate.set(key, stored);
+    const previous = latestByAggregate.get(key);
+    latestByAggregate.set(
+      key,
+      previous && "acknowledgesCommand" in previous
+        ? { ...stored, acknowledgesCommand: true }
+        : stored,
+    );
   }
   return Array.from(latestByAggregate.values()).sort(
     (left, right) => left.sequence - right.sequence,
@@ -772,6 +805,7 @@ export function skipUnchangedThreadShells<A extends OrchestrationV2ShellStreamIt
           const previous = lastSent.get(item.thread.id);
           if (
             previous !== undefined &&
+            !("acknowledgesCommand" in item) &&
             now - previous.sentAt < UNCHANGED_THREAD_SHELL_RESEND_MS &&
             sameThreadShell(
               { ...item.thread, updatedAt: previous.thread.updatedAt },
@@ -788,13 +822,56 @@ export function skipUnchangedThreadShells<A extends OrchestrationV2ShellStreamIt
   });
 }
 
+/**
+ * For `patchThreadUpdates`: a `thread.updated` for a thread this subscription already sent goes
+ * out as a `thread.patched` of the fields that changed. It must run on what the client receives,
+ * after coalescing, and forgets a thread whenever the client may no longer hold the row it sent:
+ * a removal, an archive delta, or an authoritative snapshot that replaces every row.
+ */
+export function patchThreadUpdates<E, R>(
+  stream: Stream.Stream<OrchestrationV2ShellStreamItem, E, R>,
+): Stream.Stream<OrchestrationV2ShellStreamItem, E, R> {
+  return Stream.suspend(() => {
+    const lastSent = new Map<ThreadId, OrchestrationV2ThreadShell>();
+    return stream.pipe(
+      Stream.map((item): OrchestrationV2ShellStreamItem => {
+        switch (item.kind) {
+          case "snapshot":
+            if (item.resolvedRepositoryIdentityRoots === undefined) lastSent.clear();
+            return item;
+          case "thread.removed":
+            lastSent.delete(item.threadId);
+            return item;
+          case "thread.updated": {
+            if (item.location !== "active") {
+              lastSent.delete(item.thread.id);
+              return item;
+            }
+            const previous = lastSent.get(item.thread.id);
+            lastSent.set(item.thread.id, item.thread);
+            return previous === undefined
+              ? item
+              : {
+                  kind: "thread.patched",
+                  sequence: item.sequence,
+                  ...threadShellPatch(previous, item.thread),
+                };
+          }
+          default:
+            return item;
+        }
+      }),
+    );
+  });
+}
+
 export function shellStreamItemFromThreadShell(input: {
   readonly stored: Extract<ShellApplicationEvent, { readonly event: unknown }>;
   readonly shell: OrchestrationV2ThreadShell | null;
 }): Extract<
   OrchestrationV2ShellStreamItem,
   { readonly kind: "thread.updated" | "thread.removed" }
-> {
+> & { readonly acknowledgesCommand?: true } {
   if (input.shell !== null) {
     if (input.shell.archivedAt !== null) {
       return {
@@ -809,6 +886,7 @@ export function shellStreamItemFromThreadShell(input: {
       sequence: input.stored.sequence,
       location: "active",
       thread: input.shell,
+      ...("acknowledgesCommand" in input.stored && { acknowledgesCommand: true }),
     };
   }
 

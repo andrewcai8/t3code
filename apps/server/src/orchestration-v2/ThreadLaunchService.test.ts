@@ -700,6 +700,58 @@ it.effect("leaves delegated tasks and workflow agent steps out of the top-level 
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect("marks a thread a scheduled task starts, here or for a linked machine's task", () => {
+  const harness = makeHarness();
+  const layerScheduledTasks = ScheduledTasks.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        harness.layer,
+        NodeCrypto.layer,
+        Scheduler.layer,
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        ManagedPolicy.layerTest(),
+      ),
+    ),
+  );
+  return Effect.gen(function* () {
+    const tasks = yield* ScheduledTasks.ScheduledTaskService;
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { task } = yield* tasks.upsert({
+      title: "Nightly triage",
+      prompt: "Triage new issues.",
+      enabled: false,
+      schedule: { type: "interval", everyMs: 60_000 },
+      projectId,
+      workspaceStrategy: { type: "root" },
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      threadMode: "new_thread",
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const fired = yield* tasks.runNow({ id: task.id });
+    assert.isNotNull(fired.threadId);
+    const firedShell = yield* threads.getThreadShell(fired.threadId!);
+    assert.equal(firedShell?.scheduledTaskId, task.id);
+
+    const remoteTaskId = ScheduledTaskId.make("scheduled-task:on-box-1");
+    const placed = yield* launches.launch({
+      ...launchInput({ command: "command:placed", thread: "thread:placed", message: "Go" }),
+      scheduledTaskId: remoteTaskId,
+    });
+    const placedShell = yield* threads.getThreadShell(placed.threadId);
+    assert.equal(placedShell?.scheduledTaskId, remoteTaskId);
+
+    const ordinary = yield* launches.launch(
+      launchInput({ command: "command:ordinary", thread: "thread:ordinary", message: "Hi" }),
+    );
+    const ordinaryShell = yield* threads.getThreadShell(ordinary.threadId);
+    assert.isUndefined(ordinaryShell?.scheduledTaskId);
+  }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerScheduledTasks)));
+});
+
 it.effect("runs a thread-bound automation on the provider the thread uses now", () => {
   const harness = makeHarness({ adapters: [adapter, claudeAdapter] });
   const layerScheduledTasks = ScheduledTasks.layer.pipe(
@@ -1098,6 +1150,24 @@ it.effect("keeps native maintenance commands out of steering and restart message
     }).pipe(Effect.provide(harness.layer));
   }),
 );
+
+it.effect("a person's new chat starts in poteto-mode while the setting is on", () => {
+  const harness = makeHarness({ serverSettings: { startNewChatsInPotetoMode: true } });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const firstText = (input: ThreadLaunch.ThreadLaunchInput) =>
+      launches.launch(input).pipe(Effect.map((launched) => launched.projection.messages[0]?.text));
+    const input = (name: string, message: string) =>
+      launchInput({ command: `command:prefix:${name}`, thread: `thread:prefix:${name}`, message });
+
+    assert.equal(yield* firstText(input("typed", "Fix the parser")), "/poteto-mode Fix the parser");
+    assert.equal(yield* firstText(input("skill", "/review the diff")), "/review the diff");
+    assert.equal(
+      yield* firstText({ ...input("agent", "Fix the parser"), createdBy: "agent" }),
+      "Fix the parser",
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
 
 it.effect("arms durable title generation after accepting the first message", () =>
   Effect.gen(function* () {
@@ -2976,6 +3046,54 @@ it.effect("imports a native ACP session again after its T3 thread is deleted", (
   }).pipe(Effect.provide(importLayer));
 });
 
+it.effect("does not report a native ACP session as imported when its history read fails", () => {
+  const instanceId = ProviderInstanceId.make("acpRegistry");
+  const driver = ProviderDriverKind.make("acpRegistry");
+  const harness = makeHarness({
+    adapters: [{ ...adapter, instanceId, driver }],
+    serverSettings: { providerInstances: { [instanceId]: { driver, enabled: true } } },
+  });
+  const instance = {
+    driverKind: driver,
+    snapshot: { getSnapshot: Effect.succeed({ nativeSessions: { canLoad: true } }) },
+    acpSessionManagement: {},
+  } as unknown as ProviderInstance;
+  const importLayer = AcpRegistrySessions.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        harness.layer,
+        NodeCrypto.layer,
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          getInstance: () => Effect.succeed(instance),
+        }),
+        Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({
+          withSessionMutation: (effect) => effect,
+        }),
+        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+          enqueueCommand: (effect) => effect,
+        }),
+        Layer.mock(AgentSessionImporter.AgentSessionImporter)({
+          importNativeHistory: () =>
+            Effect.fail(new Cause.TimeoutError("History temporarily unavailable")),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    const sessions = yield* AcpRegistrySessions.AcpRegistrySessions;
+    const reported = yield* sessions
+      .importSession({ projectId, instanceId, sessionId: "native-session-unreadable-history" })
+      .pipe(
+        Effect.match({
+          onFailure: () => "failed",
+          onSuccess: (result) => (result.imported ? "imported" : "not imported"),
+        }),
+      );
+    assert.notStrictEqual(reported, "imported");
+  }).pipe(Effect.provide(importLayer));
+});
+
 it.effect("shared intake preserves durable attachment bytes after a lost launch result", () => {
   const harness = makeHarness();
   const layerFiles = ServerConfig.layerTest(process.cwd(), { prefix: "t3-message-intake-" }).pipe(
@@ -3040,6 +3158,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
           ),
         checkWorktreeBase: launches.checkWorktreeBase,
         isNonGitProject: launches.isNonGitProject,
+        resolveClientWorkspaceStrategy: launches.resolveClientWorkspaceStrategy,
         retryPreparation: launches.retryPreparation,
         prepareRun: launches.prepareRun,
       }),
@@ -4331,6 +4450,35 @@ it.effect.each(["origin/master", ":/initial"])(
         });
       }).pipe(Effect.provide(harness.layer));
     }),
+);
+
+it.effect("runs a person's worktree request in a plain folder with nothing to check out", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness({
+      isGitRepository: (cwd) => Effect.succeed(cwd !== project.workspaceRoot),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const worktree = { type: "worktree", baseRef: "HEAD" } as const;
+      assert.deepEqual(
+        yield* launches.resolveClientWorkspaceStrategy({ projectId, workspaceStrategy: worktree }),
+        { type: "root" },
+      );
+      // A repository keeps its worktree, and naming repositories still goes through the checks.
+      assert.deepEqual(
+        yield* launches.resolveClientWorkspaceStrategy({
+          projectId: otherProjectId,
+          workspaceStrategy: worktree,
+        }),
+        worktree,
+      );
+      const chosen = { ...worktree, repositories: [{ path: "/repo/api" }] };
+      assert.deepEqual(
+        yield* launches.resolveClientWorkspaceStrategy({ projectId, workspaceStrategy: chosen }),
+        chosen,
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
 );
 
 it.effect("leaves uncertain Git detection failures to workspace preparation", () =>

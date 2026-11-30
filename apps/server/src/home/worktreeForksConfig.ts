@@ -68,8 +68,9 @@ const WorktreeForksFile = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 })),
   ),
   /**
-   * Send a bun shim job to a copy only while this host is busy: it runs locally while each Linux
-   * pressure reading is under its ceiling and fewer than `maxPerMinute` jobs went local in the last minute.
+   * Send a bun shim or `light` job (`T3CODE_FORK_CALLER=light`) to a copy only while this host is
+   * busy: it runs locally while each Linux pressure reading is under its ceiling and fewer than
+   * `maxPerMinute` jobs went local in the last minute. Other callers always get a copy.
    */
   localFirst: Schema.optional(
     Schema.Struct({
@@ -411,7 +412,8 @@ const hostOf = (file: typeof WorktreeForksFile.Type): WorktreeForksHost => {
         : {
             skipWhenSet: file.bunShim?.skipWhenSet ?? [],
             // A copy takes about ten seconds to start, which a run of a few files does not earn back.
-            minTestFiles: file.bunShim?.minTestFiles ?? 20,
+            // With localFirst, pressure decides whether a run leaves, so any test run may go.
+            minTestFiles: file.bunShim?.minTestFiles ?? (file.localFirst === undefined ? 20 : 1),
           },
   };
 };

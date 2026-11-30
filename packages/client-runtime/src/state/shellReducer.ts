@@ -1,4 +1,5 @@
 import {
+  applyThreadShellPatch,
   OrchestrationProjectShell,
   OrchestrationV2ThreadShell,
   RepositoryIdentity,
@@ -178,6 +179,19 @@ export function applyShellStreamEvent(
         snapshotSequence: event.sequence,
       };
     }
+    case "thread.patched": {
+      // The server patches only rows it sent this subscription, so a missing one is not built.
+      const existing = snapshot.threads.find((thread) => thread.id === event.thread.id);
+      if (existing === undefined) return snapshot;
+      const updated = applyThreadShellPatch(existing, event);
+      return {
+        ...snapshot,
+        threads: sameThreadShell(existing, updated)
+          ? snapshot.threads
+          : upsertById(snapshot.threads, updated),
+        snapshotSequence: event.sequence,
+      };
+    }
     case "thread.removed":
       return {
         ...snapshot,
@@ -250,6 +264,13 @@ export function applyShellStreamEvents(
         }
         // Legacy archive deltas remove rows from the shell; the archive is queried separately.
         archivedThreads.remove(id);
+        break;
+      }
+      case "thread.patched": {
+        const previous = threads.get(event.thread.id);
+        if (previous === undefined) continue;
+        const updated = applyThreadShellPatch(previous, event);
+        if (!sameThreadShell(previous, updated)) threads.set(updated);
         break;
       }
       case "thread.removed":

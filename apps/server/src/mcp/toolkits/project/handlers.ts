@@ -528,8 +528,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           // within the ceiling it was approved with.
           const projectDefaults = caller === undefined ? projectSettings : undefined;
           const modelSelection =
-            validatedModelSelection ??
             launchedModel ??
+            validatedModelSelection ??
             caller?.modelSelection ??
             (projectDefaults
               ? resolveNewThreadModelSelection({
@@ -603,6 +603,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ...(linkOrigin === undefined || input.workflowRun === undefined
               ? {}
               : { workflowRun: input.workflowRun }),
+            ...(scope.client?.scheduledTaskId === undefined
+              ? {}
+              : { scheduledTaskId: scope.client.scheduledTaskId }),
           }).pipe(
             Effect.mapError((error) => {
               if (error._tag === "AttachmentClaimError") {

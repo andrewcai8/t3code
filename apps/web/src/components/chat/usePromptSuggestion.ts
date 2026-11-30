@@ -1,5 +1,8 @@
-import type { EnvironmentId, OrchestrationV2Run, RunId } from "@t3tools/contracts";
-import { offeredPromptSuggestion } from "@t3tools/client-runtime/state/prompt-suggestion";
+import type { EnvironmentId, OrchestrationV2Run } from "@t3tools/contracts";
+import {
+  offeredPromptSuggestion,
+  promptSuggestionToShow,
+} from "@t3tools/client-runtime/state/prompt-suggestion";
 import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
@@ -8,8 +11,7 @@ import { useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 
-// Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
-// across remounts. Run ids derive from thread ids, which can repeat across environments.
+// Dismissed suggestions, shared by every mounted composer and kept across remounts.
 let dismissedKeys: ReadonlySet<string> = new Set();
 const listeners = new Set<() => void>();
 const subscribeDismissed = (listener: () => void) => {
@@ -17,16 +19,18 @@ const subscribeDismissed = (listener: () => void) => {
   return () => listeners.delete(listener);
 };
 const readDismissed = () => dismissedKeys;
-const dismissKey = (environmentId: EnvironmentId, runId: RunId) => `${environmentId}\u0000${runId}`;
 
 /**
  * The provider's predicted next prompt, while the run that produced it is the thread's latest
- * completed run and Escape has not dismissed it.
+ * completed run and Escape has not dismissed it. Without one, the user's quick prompt, until
+ * Escape dismisses it for that run.
  */
 export function usePromptSuggestion(
   environmentId: EnvironmentId,
   thread: Thread | undefined,
   runs: ReadonlyArray<OrchestrationV2Run>,
+  quickPrompt: string,
+  running: boolean,
 ): { readonly suggestion: string | null; readonly dismiss: () => void } {
   // Older servers decode the missing setting as false, so true also proves the method exists.
   const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
@@ -42,13 +46,19 @@ export function usePromptSuggestion(
       : null,
   );
   const dismissed = useSyncExternalStore(subscribeDismissed, readDismissed);
-  const offered = offeredPromptSuggestion(data, thread?.latestRun, runs);
+  const shown = promptSuggestionToShow({
+    environmentId,
+    predicted: offeredPromptSuggestion(data, thread?.latestRun, runs),
+    running,
+    latestRunId: thread?.latestRun?.runId,
+    quickPrompt,
+    dismissed,
+  });
   return {
-    suggestion:
-      offered && !dismissed.has(dismissKey(environmentId, offered.runId)) ? offered.text : null,
+    suggestion: shown?.text ?? null,
     dismiss: () => {
-      if (offered === null) return;
-      dismissedKeys = new Set(dismissedKeys).add(dismissKey(environmentId, offered.runId));
+      if (shown === null) return;
+      dismissedKeys = new Set(dismissedKeys).add(shown.key);
       for (const listener of listeners) listener();
     },
   };

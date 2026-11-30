@@ -1,28 +1,22 @@
 import { assert, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  OrchestratorMcpFailure,
-  ScheduledTask,
-  type HostResourcesSnapshot,
-} from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
+import { EnvironmentId, OrchestratorMcpFailure, ScheduledTask, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as HostPlacement from "../peer/HostPlacement.ts";
+import { hostMocks, load, type PeerCall } from "../peer/HostPlacement.testkit.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
-import * as ProjectService from "../project/ProjectService.ts";
-import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ScheduledTaskPlacement from "./ScheduledTaskPlacement.ts";
 
-const REPOSITORY = "github.com/acme/app";
-const GiB = 1024 ** 3;
+/** Which machine is chosen is HostPlacement's to test; these cover what a fire does with the choice. */
+const placement = (input: Parameters<typeof hostMocks>[0]) =>
+  ScheduledTaskPlacement.layer.pipe(
+    Layer.provide(HostPlacement.layer),
+    Layer.provide(hostMocks(input)),
+  );
 
 const task = Schema.decodeSync(ScheduledTask)({
   id: "scheduled-task:auto-dead-code",
@@ -54,187 +48,6 @@ const task = Schema.decodeSync(ScheduledTask)({
   runCount: 0,
 });
 
-const load = (cpuUtilization: number, availableGiB: number): HostResourcesSnapshot => ({
-  // Placement compares receipt times, not the sampling clock.
-  sampledAt: 0,
-  cpuUtilization,
-  cpuCount: 32,
-  availableMemoryBytes: availableGiB * GiB,
-  totalMemoryBytes: 128 * GiB,
-});
-
-interface Peer {
-  readonly environmentId: string;
-  readonly resources: HostResourcesSnapshot | undefined;
-  readonly projects?: ReadonlyArray<{ id: string; canonicalKey: string }>;
-  readonly launch?: "ok" | "refuse" | "drop";
-  readonly access?: "read-only" | "full-access";
-  readonly status?: "reachable" | "unreachable";
-}
-
-const project = (id: string, canonicalKey: string) => ({
-  id,
-  title: id,
-  workspaceRoot: `/home/user/${id}`,
-  repositoryIdentity: {
-    canonicalKey,
-    locator: { source: "git-remote", remoteName: "origin", remoteUrl: `https://${canonicalKey}` },
-  },
-  defaultModelSelection: null,
-  scripts: [],
-  createdAt: "2026-11-28T00:00:00.000Z",
-  updatedAt: "2026-11-28T00:00:00.000Z",
-  deletedAt: null,
-});
-
-const placement = (input: {
-  readonly here: HostResourcesSnapshot;
-  readonly peers: ReadonlyArray<Peer>;
-  readonly calls: Ref.Ref<ReadonlyArray<{ environmentId: string; tool: string; args: unknown }>>;
-  readonly enabled?: boolean;
-}) => {
-  const byId = new Map(input.peers.map((peer) => [peer.environmentId, peer]));
-  return ScheduledTaskPlacement.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.mock(PeerLinks.PeerLinks)({
-          enabled: Effect.succeed(input.enabled ?? true),
-          list: Effect.succeed(
-            input.peers.map((peer) => ({
-              environmentId: EnvironmentId.make(peer.environmentId),
-              label: peer.environmentId,
-              urls: [`https://${peer.environmentId}`],
-              access: peer.access ?? "full-access",
-              linkedAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
-              expiresAt: DateTime.makeUnsafe("2026-12-27T00:00:00.000Z"),
-              lastReachedAt: null,
-              lastError: null,
-              status: peer.status ?? "reachable",
-            })),
-          ),
-        }),
-        Layer.mock(PeerMcpClient.PeerMcpClient)({
-          call: ({ environmentId, tool, arguments: args, success }) =>
-            Effect.gen(function* () {
-              yield* Ref.update(input.calls, (calls) => [...calls, { environmentId, tool, args }]);
-              const peer = byId.get(environmentId)!;
-              const result = (() => {
-                switch (tool) {
-                  case "t3_environment_read":
-                    return {
-                      environmentId,
-                      label: environmentId,
-                      serverVersion: "0.1.149",
-                      platform: { os: "linux", arch: "x64" },
-                      preferences: {
-                        defaultThreadEnvMode: "local",
-                        newWorktreesStartFromOrigin: true,
-                        enableProviderUpdateChecks: true,
-                        backgroundActivity: { profile: "balanced" },
-                        sourceControlWritingStyle: {
-                          mode: "default",
-                          followChangeRequestTemplates: true,
-                          customInstructions: "",
-                          truncated: false,
-                        },
-                      },
-                      ...(peer.resources === undefined ? {} : { resources: peer.resources }),
-                    };
-                  case "t3_project_list":
-                    return {
-                      projects: (
-                        peer.projects ?? [
-                          { id: `project-${environmentId}`, canonicalKey: REPOSITORY },
-                        ]
-                      ).map(({ id, canonicalKey }) => project(id, canonicalKey)),
-                      nextCursor: null,
-                    };
-                  case "orchestrator_capabilities":
-                    return {
-                      parentThreadId: null,
-                      inheritedProviderInstanceId: null,
-                      inheritedModel: null,
-                      runtimeMode: "full-access",
-                      interactionMode: "default",
-                      providers: [
-                        {
-                          providerInstanceId: `codex_${environmentId}`,
-                          driverKind: "codex",
-                          displayName: null,
-                          models: [],
-                          canRunChildTask: true,
-                          canRunCrossProviderChildTask: true,
-                          constraints: [],
-                        },
-                        {
-                          providerInstanceId: `claude_${environmentId}`,
-                          driverKind: "claudeAgent",
-                          displayName: null,
-                          models: [],
-                          canRunChildTask: true,
-                          canRunCrossProviderChildTask: true,
-                          constraints: [],
-                        },
-                      ],
-                      features: {
-                        appOwnedSubagents: true,
-                        asyncPolling: true,
-                        cancellation: true,
-                        batchThreadCreation: true,
-                        threadManagement: true,
-                        incrementalThreadRead: true,
-                        scheduledTasks: true,
-                        maxBatchThreads: 10,
-                      },
-                    };
-                  case "t3_thread_launch":
-                    if (peer.launch !== undefined && peer.launch !== "ok") return peer.launch;
-                    return {
-                      threadId: `thread-on-${environmentId}`,
-                      projectId: `project-${environmentId}`,
-                      modelSelection: {
-                        instanceId: `claude_${environmentId}`,
-                        model: "claude-opus-5-5",
-                      },
-                      runId: null,
-                      status: null,
-                    };
-                }
-                throw new Error(`unexpected tool ${tool}`);
-              })();
-              if (result === "refuse")
-                return yield* new OrchestratorMcpFailure({
-                  code: "model_unavailable",
-                  message: "That model is not available there.",
-                });
-              if (result === "drop")
-                return yield* new OrchestratorMcpFailure({
-                  code: "orchestration_error",
-                  message: "The linked environment stopped answering.",
-                });
-              return yield* Schema.decodeEffect(success)(result).pipe(Effect.orDie);
-            }),
-        }),
-        Layer.mock(HostResources.HostResources)({ read: Effect.succeed(input.here) }),
-        Layer.mock(ProjectService.ProjectService)({
-          getById: () => Effect.succeedSome({ workspaceRoot: "/home/user/app" } as never),
-        }),
-        Layer.mock(RepositoryIdentityResolver)({
-          resolve: () => Effect.succeed({ canonicalKey: REPOSITORY } as never),
-        }),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed([
-            { instanceId: "claude_here", driver: "claudeAgent" } as never,
-          ]),
-        }),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({
-          getEnvironmentId: Effect.succeed(EnvironmentId.make("here")),
-        }),
-      ),
-    ),
-  );
-};
-
 const place = Effect.gen(function* () {
   const { launchElsewhere } = yield* ScheduledTaskPlacement.ScheduledTaskPlacement;
   return yield* launchElsewhere({
@@ -246,9 +59,7 @@ const place = Effect.gen(function* () {
 
 it.effect("starts the chat on the least busy linked machine with the task's repository", () =>
   Effect.gen(function* () {
-    const calls = yield* Ref.make<
-      ReadonlyArray<{ environmentId: string; tool: string; args: unknown }>
-    >([]);
+    const calls = yield* Ref.make<ReadonlyArray<PeerCall>>([]);
     const placed = yield* place.pipe(
       Effect.provide(
         placement({
@@ -286,74 +97,17 @@ it.effect("starts the chat on the least busy linked machine with the task's repo
           message: "Find dead code.",
           clientRequestId: "scheduled-task:auto-dead-code:1:scheduled",
         },
+        // The thread there lists as an automation.
+        scheduledTaskId: task.id,
       },
     ]);
   }),
 );
 
-it.effect("runs here when this server is the least busy", () =>
-  Effect.gen(function* () {
-    const calls = yield* Ref.make<
-      ReadonlyArray<{ environmentId: string; tool: string; args: unknown }>
-    >([]);
-    const placed = yield* place.pipe(
-      Effect.provide(
-        placement({
-          here: load(0.1, 110),
-          peers: [{ environmentId: "box-2", resources: load(0.7, 40) }],
-          calls,
-        }),
-      ),
-    );
-    assert.isTrue(Option.isNone(placed));
-    assert.isFalse((yield* Ref.get(calls)).some((call) => call.tool === "t3_thread_launch"));
-  }),
-);
-
-it.effect("leaves out machines that cannot take the run, and runs here if none can", () =>
-  Effect.gen(function* () {
-    const calls = yield* Ref.make<
-      ReadonlyArray<{ environmentId: string; tool: string; args: unknown }>
-    >([]);
-    const placed = yield* place.pipe(
-      Effect.provide(
-        placement({
-          here: load(0.9, 10),
-          peers: [
-            // An older server reports no load.
-            { environmentId: "old", resources: undefined },
-            {
-              environmentId: "other-repo",
-              resources: load(0, 120),
-              projects: [{ id: "p", canonicalKey: "github.com/acme/other" }],
-            },
-            {
-              environmentId: "two-clones",
-              resources: load(0, 120),
-              projects: [
-                { id: "a", canonicalKey: REPOSITORY },
-                { id: "b", canonicalKey: REPOSITORY },
-              ],
-            },
-            { environmentId: "read-only", resources: load(0, 120), access: "read-only" },
-            { environmentId: "asleep", resources: load(0, 120), status: "unreachable" },
-          ],
-          calls,
-        }),
-      ),
-    );
-    assert.isTrue(Option.isNone(placed));
-    const asked = new Set((yield* Ref.get(calls)).map((call) => call.environmentId));
-    assert.isFalse(asked.has("read-only"));
-    assert.isFalse(asked.has("asleep"));
-  }),
-);
-
+/** Fires one after another through one service, as a task schedule would. */
 it.effect("runs here when the machine there refuses, and when linked environments are off", () =>
   Effect.gen(function* () {
-    const calls = yield* Ref.make<
-      ReadonlyArray<{ environmentId: string; tool: string; args: unknown }>
-    >([]);
+    const calls = yield* Ref.make<ReadonlyArray<PeerCall>>([]);
     const refused = yield* place.pipe(
       Effect.provide(
         placement({
@@ -384,9 +138,7 @@ it.effect("runs here when the machine there refuses, and when linked environment
 
 it.effect("fails the fire rather than run it twice when the launch there may have started", () =>
   Effect.gen(function* () {
-    const calls = yield* Ref.make<
-      ReadonlyArray<{ environmentId: string; tool: string; args: unknown }>
-    >([]);
+    const calls = yield* Ref.make<ReadonlyArray<PeerCall>>([]);
     const failure = yield* place.pipe(
       Effect.provide(
         placement({
@@ -409,5 +161,137 @@ it.effect("fails the fire rather than run it twice when the launch there may hav
         .size,
       1,
     );
+  }),
+);
+
+it.effect("reads a placed fire's chat on its machine, and reports none when it cannot", () =>
+  Effect.gen(function* () {
+    const calls = yield* Ref.make<ReadonlyArray<{ tool: string; args: unknown }>>([]);
+    const read = (answer: "settled" | "running" | "unreachable") =>
+      Effect.gen(function* () {
+        const { readPlacedRun } = yield* ScheduledTaskPlacement.ScheduledTaskPlacement;
+        return yield* readPlacedRun({
+          task,
+          environmentId: EnvironmentId.make("box-2"),
+          threadId: ThreadId.make("thread-on-box-2"),
+        });
+      }).pipe(
+        Effect.provide(
+          ScheduledTaskPlacement.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(HostPlacement.HostPlacement)({}),
+                Layer.mock(PeerMcpClient.PeerMcpClient)({
+                  call: ({ tool, arguments: args, success }) =>
+                    Ref.update(calls, (made) => [...made, { tool, args }]).pipe(
+                      Effect.andThen(
+                        answer === "unreachable"
+                          ? Effect.fail(
+                              new OrchestratorMcpFailure({
+                                code: "orchestration_error",
+                                message: "The linked environment stopped answering.",
+                              }),
+                            )
+                          : Schema.decodeEffect(success)({
+                              thread: {
+                                ...peerThread,
+                                settled: answer === "settled",
+                                activeRunId: answer === "running" ? "run-2" : null,
+                              },
+                              recentRuns: [
+                                {
+                                  runId: "run-2",
+                                  ordinal: 2,
+                                  status: answer === "running" ? "running" : "completed",
+                                  providerInstanceId: "claude_box-2",
+                                  model: "claude-opus-5-5",
+                                  requestedAt: "2026-11-30T10:00:00.000Z",
+                                  startedAt: "2026-11-30T10:00:05.000Z",
+                                  completedAt:
+                                    answer === "running" ? null : "2026-11-30T12:00:00.000Z",
+                                },
+                              ],
+                              items: [],
+                              nextPosition: null,
+                              hasMore: false,
+                            }).pipe(Effect.orDie),
+                      ),
+                    ),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+    assert.deepEqual(Option.getOrUndefined(yield* read("running")), {
+      closed: false,
+      running: true,
+      lastActivityAtMs: Date.parse("2026-11-30T10:00:05.000Z"),
+    });
+    assert.deepEqual(Option.getOrUndefined(yield* read("settled")), {
+      closed: true,
+      running: false,
+      lastActivityAtMs: Date.parse("2026-11-30T12:00:00.000Z"),
+    });
+    assert.isTrue(Option.isNone(yield* read("unreachable")));
+    const threadRead = {
+      tool: "t3_thread_read",
+      args: { threadId: "thread-on-box-2", limit: 1, runLimit: 1 },
+    };
+    assert.deepEqual(yield* Ref.get(calls), [threadRead, threadRead, threadRead]);
+  }),
+);
+
+const peerThread = {
+  threadId: "thread-on-box-2",
+  projectId: "project-box-2",
+  title: "auto: Dead code",
+  createdBy: "user",
+  creationSource: "web",
+  status: "idle",
+  latestRunId: "run-2",
+  providerInstanceId: "claude_box-2",
+  model: "claude-opus-5-5",
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  linkedPullRequest: null,
+  titleRegeneration: null,
+  branch: null,
+  worktreePath: null,
+  parentThreadId: null,
+  relationshipToParent: null,
+  runCount: 2,
+  itemCount: 4,
+  pendingRequestCount: 0,
+  archived: false,
+  settledAt: null,
+  snoozed: false,
+  snoozedUntil: null,
+  createdAt: "2026-11-30T10:00:00.000Z",
+  updatedAt: "2026-11-30T12:00:00.000Z",
+};
+
+it.effect("runs a fire that needs a worktree on this machine here without asking anyone", () =>
+  Effect.gen(function* () {
+    const calls = yield* Ref.make<ReadonlyArray<PeerCall>>([]);
+    const { launchElsewhere } = yield* ScheduledTaskPlacement.ScheduledTaskPlacement;
+    const placed = yield* launchElsewhere({
+      task: {
+        ...task,
+        workspaceStrategy: { type: "existing_worktree", worktreePath: "/home/user/app-wt" },
+      },
+      prompt: task.prompt,
+      fireKey: "auto-dead-code:1:scheduled",
+    }).pipe(
+      Effect.provide(
+        placement({
+          here: load(0.9, 10),
+          peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
+          calls,
+        }),
+      ),
+    );
+    assert.isTrue(Option.isNone(placed));
+    assert.deepEqual(yield* Ref.get(calls), []);
   }),
 );

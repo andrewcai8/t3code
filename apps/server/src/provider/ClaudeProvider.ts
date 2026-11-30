@@ -19,6 +19,7 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
@@ -230,6 +231,16 @@ function claudeAuthStatus(
 
 // Bedrock initialization includes backend startup and awsAuthRefresh, taking longer than first-party auth.
 const CAPABILITIES_PROBE_TIMEOUT_MS = 25_000;
+// Each probe is a ~200 MB Claude Code process, and a limits refresh probes every account
+// at once: 27 accounts ran a 2 GB host out of memory.
+const claudeProbeSlots = Semaphore.makeUnsafe(4);
+/**
+ * Runs a background Claude process, a probe or a status check, in one of the shared slots.
+ * Never wrap a user's turn, and never wait for another slot inside one: a holder that waits on a
+ * second permit can deadlock the rest.
+ */
+export const withClaudeProbeSlot = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  claudeProbeSlots.withPermits(1)(effect);
 // Native CLI startup on Windows can exceed the shared probe deadline.
 const CLAUDE_VERSION_CHECK_TIMEOUT_MS = 20_000;
 
@@ -620,6 +631,7 @@ const probeClaudeCapabilities = (
     Effect.tapError((error) =>
       Effect.logWarning("Claude capability probe failed.", { errorTag: error._tag }),
     ),
+    withClaudeProbeSlot,
   );
 };
 
@@ -720,6 +732,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("claude", CLAUDE_VERSION_CHECK_TIMEOUT_MS, resolvedEnvironment),
     ),
+    // Outside the timeout, so waiting for a slot never counts against the check.
+    withClaudeProbeSlot,
     Effect.result,
   );
 

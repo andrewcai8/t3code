@@ -134,6 +134,8 @@ export interface ThreadLaunchInput {
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  /** The scheduled task that started this thread, when its first message does not name it. */
+  readonly scheduledTaskId?: ScheduledTaskId;
 }
 
 type PreparationInput = Pick<
@@ -265,6 +267,13 @@ export class ThreadLaunchService extends Context.Service<
     >;
     /** True only when the project's folder is known not to be a Git repository. */
     readonly isNonGitProject: (projectId: ProjectId) => Effect.Effect<boolean>;
+    /**
+     * A person's worktree request runs in the folder when the project is a plain folder with no
+     * repository to check out; agents keep the not-a-repository error from `checkWorktreeBase`.
+     */
+    readonly resolveClientWorkspaceStrategy: (
+      input: Pick<ThreadLaunchInput, "projectId" | "workspaceStrategy">,
+    ) => Effect.Effect<ThreadLaunchWorkspaceStrategy>;
     readonly retryPreparation: (
       input: ThreadLaunchPreparationInput,
     ) => Effect.Effect<
@@ -277,6 +286,19 @@ export class ThreadLaunchService extends Context.Service<
 >()("t3/orchestration-v2/ThreadLaunchService") {}
 
 const isThreadLaunchError = Schema.is(ThreadLaunchError);
+
+/** A message that already leads with a skill or command keeps it as its first word. */
+function potetoModeText(text: string): string {
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("/") || trimmed.startsWith("$")) return text;
+  return trimmed.length === 0 ? "/poteto-mode" : `/poteto-mode ${text}`;
+}
+
+const startedByPerson = (input: ThreadLaunchInput) =>
+  input.createdBy === "user" &&
+  (input.creationSource === "web" || input.creationSource === "mobile") &&
+  input.importedNativeThread === undefined &&
+  input.initialMessage?.scheduledTaskId === undefined;
 
 function failureDetail(error: unknown): string {
   if (isThreadLaunchError(error)) {
@@ -1552,6 +1574,7 @@ const make = Effect.gen(function* () {
         );
         const initialWorktreePath =
           workspaceStrategy.type === "existing_worktree" ? workspaceStrategy.worktreePath : null;
+        const scheduledTaskId = input.scheduledTaskId ?? input.initialMessage?.scheduledTaskId;
         const initialMessage =
           input.initialMessage === undefined
             ? undefined
@@ -1561,7 +1584,16 @@ const make = Effect.gen(function* () {
                   (yield* ids.allocate
                     .message({ threadId: candidateThreadId, ordinal: 1 })
                     .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
-                text: input.initialMessage.text,
+                text: startedByPerson(input)
+                  ? yield* serverSettings.getSettings.pipe(
+                      Effect.map((settings) =>
+                        settings.startNewChatsInPotetoMode
+                          ? potetoModeText(input.initialMessage!.text)
+                          : input.initialMessage!.text,
+                      ),
+                      Effect.orElseSucceed(() => input.initialMessage!.text),
+                    )
+                  : input.initialMessage.text,
                 ...(input.initialMessage.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: input.initialMessage.scheduledTaskId }),
@@ -1606,6 +1638,7 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { delegatedFrom: input.delegatedFrom }),
                 ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+                ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
                 ...(initialMessage === undefined
@@ -1699,22 +1732,26 @@ const make = Effect.gen(function* () {
               return yield* releasePreparation(input.commandId);
             }
             const boundWorktreePath = current?.thread.worktreePath ?? null;
-            // A retry prepares the worktree the accepted launch asked for, not the
+            // A retry prepares the workspace the accepted launch asked for, not the
             // retry's own strategy, whose defaults may resolve differently.
             const accepted = current?.runs.find((run) => run.id === runId)?.workspacePreparation;
+            const retryStrategy =
+              Option.isSome(launchReceipt) && accepted?.type === "root"
+                ? accepted
+                : workspaceStrategy;
             const preparationStrategy: ThreadLaunchWorkspaceStrategy =
               Option.isSome(launchReceipt) &&
               (accepted?.type === "worktree" || accepted?.type === "existing_worktree")
                 ? accepted
                 : Option.isSome(launchReceipt) &&
-                    workspaceStrategy.type === "root" &&
+                    retryStrategy.type === "root" &&
                     boundWorktreePath !== null
                   ? {
                       type: "existing_worktree",
                       worktreePath: boundWorktreePath,
-                      branch: workspaceStrategy.branch,
+                      branch: retryStrategy.branch,
                     }
-                  : workspaceStrategy;
+                  : retryStrategy;
             // The thread's link decides, as it does when preparation is retried: a request
             // that reuses a thread names none.
             const { linkOrigin: _requestLinkOrigin, ...preparation } = input;
@@ -1860,10 +1897,22 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const resolveClientWorkspaceStrategy: ThreadLaunchService["Service"]["resolveClientWorkspaceStrategy"] =
+    Effect.fn("ThreadLaunchService.resolveClientWorkspaceStrategy")(function* (input) {
+      const strategy = input.workspaceStrategy;
+      if (strategy.type !== "worktree" || (strategy.repositories ?? []).length > 0) return strategy;
+      if (!(yield* isNonGitProject(input.projectId))) return strategy;
+      const taskPlan = yield* taskFolders
+        .plan({ projectId: input.projectId })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      return taskPlan === null ? { type: "root" } : strategy;
+    });
+
   return ThreadLaunchService.of({
     launch,
     checkWorktreeBase,
     isNonGitProject,
+    resolveClientWorkspaceStrategy,
     retryPreparation,
     prepareRun,
   });

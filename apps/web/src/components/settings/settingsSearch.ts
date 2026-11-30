@@ -430,6 +430,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "sidebar-row-layout",
+    title: msg("Sidebar thread rows"),
+    to: "/settings/appearance",
+    searchTerms: [
+      msg(
+        "customize layout sidebar thread row card line branch worktree environment machine project pull request issues terminals agents hide move",
+      ),
+    ],
+  },
+  {
     id: "effort-display",
     title: msg("Effort display"),
     to: "/settings/appearance",
@@ -545,6 +555,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/threads",
     searchTerms: [msg("usage quota rate limit rotate account cloud machine continue")],
     environmentControlOnly: true,
+  },
+  {
+    id: "start-new-chats-in-poteto-mode",
+    title: msg("Start new chats in poteto-mode"),
+    to: "/settings/threads",
+    searchTerms: [
+      msg("new chat thread first message prefix skill slash command poteto mode pstack"),
+    ],
   },
   {
     id: "continuation-prompt",
@@ -885,6 +903,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Rich text composer"),
     to: "/settings/chat",
     searchTerms: [msg("composer rich text tiptap bold italic markdown styled wysiwyg")],
+  },
+  {
+    id: "quick-prompt",
+    title: msg("Quick prompt"),
+    to: "/settings/chat",
+    searchTerms: [msg("tab shortcut saved prompt status check progress empty composer insert")],
   },
   {
     id: "send-shortcut",

@@ -195,6 +195,7 @@ import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1Threa
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { projectIdentitiesDigest } from "./orchestration-v2/ShellStream.ts";
+import { v2PullRequestThread } from "./orchestration-v2/testkit/pullRequestFixtures.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -460,6 +461,129 @@ it.live("shell resume skips unknown types, synchronizes, and receives the live t
   resumeSkipsUnknownTypes("shell"),
 );
 
+// A busy shell resends thread rows every few seconds though only a few fields change, and a lead
+// thread's rows carry hundreds of pull request links.
+it.live.each([true, false])(
+  "a shell subscriber that opts in (%s) is sent a thread once, then only what changed",
+  (optIn) =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-01-05T00:00:00.000Z";
+      const threadId = ThreadId.make("thread:links");
+      const insert = (version: number) => sql<{ sequence: number }>`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          ${`links:${version}`}, 'thread', ${threadId}, ${version}, 'provider-session.detached',
+          ${now}, 'server', ${JSON.stringify({ providerSessionId: "session:links", detachedAt: now })},
+          '{}', 2
+        ) RETURNING sequence
+      `;
+      const publish = (sequence: number) =>
+        store
+          .readApplicationEvents({ afterSequence: sequence - 1, throughSequence: sequence })
+          .pipe(Stream.runCollect, Effect.flatMap(store.publishCommitted));
+      const link = (number: number) =>
+        ({
+          host: "github.com",
+          repository: "t3/code",
+          number,
+          url: `https://github.com/t3/code/pull/${number}`,
+          source: "manual",
+          linkedAt: now,
+          snapshot: null,
+          stack: null,
+        }) as const;
+      const shell = (title: string, numbers: ReadonlyArray<number>) =>
+        v2PullRequestThread({
+          id: threadId,
+          projectId: ProjectId.make("project:links"),
+          title,
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          pullRequests: numbers.map(link),
+          latestUserMessageAt: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+        });
+      // The replayed event reads the first shell; each live event reads the next one.
+      const shells = [shell("Lead", [1]), shell("Renamed", [1]), shell("Renamed", [1, 2])];
+      let read = 0;
+      const [before] = yield* insert(0);
+      yield* insert(1);
+      const live: Array<number> = [];
+      const sendNext = Effect.gen(function* () {
+        read += 1;
+        const [event] = yield* insert(read + 1);
+        live.push(event!.sequence);
+        yield* publish(event!.sequence);
+      });
+      const items = yield* subscribeOrchestrationV2Shell({
+        afterSequence: before!.sequence,
+        requestCompletionMarker: true,
+        ...(optIn ? { patchThreadUpdates: true as const } : {}),
+      }).pipe(
+        Effect.flatMap((stream) =>
+          stream.pipe(
+            Stream.tap((item) =>
+              item.kind === "synchronized" ||
+              ((item.kind === "thread.updated" || item.kind === "thread.patched") &&
+                item.sequence === live[0])
+                ? sendNext
+                : Effect.void,
+            ),
+            Stream.filter(
+              (item) => item.kind === "thread.updated" || item.kind === "thread.patched",
+            ),
+            Stream.takeUntil((item) => item.sequence === live[1]),
+            Stream.runCollect,
+          ),
+        ),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadShell: () => Effect.succeed(shells[read]!),
+          listActiveSubagentThreadIds: () => Effect.succeed([]),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        Effect.provideService(ProjectStore.ProjectStoreV2, {
+          listShells: () => Effect.succeed([]),
+        } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+        Effect.provideService(
+          ProjectService.ProjectService,
+          {} as ProjectService.ProjectService["Service"],
+        ),
+        Effect.provideService(ProjectEnrichment.ProjectEnrichmentService, {
+          subscribeChanges: PubSub.subscribe(yield* PubSub.unbounded()),
+        } as ProjectEnrichment.ProjectEnrichmentService["Service"]),
+      );
+      assert.deepEqual(
+        Array.from(items, (item) => [
+          item.kind,
+          item.thread.title,
+          item.thread.pullRequests?.map((pullRequest) => pullRequest.number),
+        ]),
+        optIn
+          ? [
+              ["thread.updated", "Lead", [1]],
+              ["thread.patched", "Renamed", undefined],
+              ["thread.patched", undefined, [1, 2]],
+            ]
+          : [
+              ["thread.updated", "Lead", [1]],
+              ["thread.updated", "Renamed", [1]],
+              ["thread.updated", "Renamed", [1, 2]],
+            ],
+      );
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
 it.effect("coalesces streaming replay before synchronization and the live tail", () =>
   Effect.gen(function* () {
     const store = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -650,6 +774,63 @@ it.effect("shell groups read distinct threads once and keep each event's own seq
       ["scalar:thread:active"],
       ["scalar:thread:missing"],
     ]);
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("shell resume keeps a repeated unpin receipt from a later replay batch", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-10-27T00:00:00.000Z";
+    const threadId = ThreadId.make("thread:unpin-replay");
+    const payload = `{"id":"${threadId}","projectId":"project:unpin-replay","title":"Unpin",
+      "createdBy":"user","creationSource":"web","providerInstanceId":"codex","branch":null,
+      "modelSelection":{"instanceId":"codex","model":"default"},"worktreePath":null,
+      "runtimeMode":"full-access","interactionMode":"default","activeProviderThreadId":null,
+      "lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":"${threadId}"},
+      "forkedFrom":null,"createdAt":"${now}","updatedAt":"${now}","archivedAt":null,
+      "deletedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null}`;
+    const sequences = yield* Effect.forEach(
+      Array.from({ length: 514 }, (_, version) => version),
+      (version) =>
+        sql<{ sequence: number }>`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          ${`unpin-replay:${version}`}, 'thread', ${threadId}, ${version}, 'thread.unpinned',
+          ${now}, 'user', ${payload}, '{}', 2
+        ) RETURNING sequence
+      `.pipe(Effect.map(([row]) => row!.sequence)),
+    );
+    const shell = { id: threadId, archivedAt: null } as unknown as OrchestrationV2ThreadShell;
+    const items = yield* subscribeOrchestrationV2Shell({
+      afterSequence: sequences[0]!,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(
+          Stream.takeUntil((item) => item.kind === "synchronized"),
+          Stream.runCollect,
+        ),
+      ),
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        listActiveSubagentThreadIds: () => Effect.succeed([]),
+        getThreadShell: () => Effect.succeed(shell),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.provideService(ProjectStore.ProjectStoreV2, {
+        listShells: () => Effect.succeed([]),
+      } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+      Effect.provideService(ProjectService.ProjectService, {
+        getShell: () => Effect.succeedNone,
+      } as unknown as ProjectService.ProjectService["Service"]),
+      Effect.provideService(ProjectEnrichment.ProjectEnrichmentService, {
+        subscribeChanges: PubSub.subscribe(yield* PubSub.unbounded()),
+      } as unknown as ProjectEnrichment.ProjectEnrichmentService["Service"]),
+    );
+    assert.deepEqual(
+      items.flatMap((item) => (item.kind === "thread.updated" ? [item.sequence] : [])),
+      [sequences[512], sequences[513]],
+    );
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 

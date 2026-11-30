@@ -35,6 +35,10 @@ Enabled by default (**Settings → General → Working section**, per device). U
 
 While enabled, Active is sorted by most recent return (manual reordering is paused until you turn it off).
 
+### Automations section
+
+While a thread a scheduled task started (including one it started on a linked machine) is working, it sits in a collapsed **Automations** section instead of Working, so recurring runs stay out of the way. When it finishes or needs your answer or approval, it joins your other threads. Settle one to move it to **Settled**; pin or snooze it to move it to Pinned or Snoozed. Threads you pick for a task to continue stay where they are.
+
 ### Group threads by project (beta)
 
 Enable **Settings → Labs → Boring sidebar (group by project)** on web/desktop (per device) to group active threads into collapsible project folders. Pinned threads stay above; Snoozed and Settled stay below. In this mode, the Working section and sidebar drag-reordering are disabled (dragging a thread onto the composer still works).
