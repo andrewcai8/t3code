@@ -123,21 +123,10 @@ routable() {
 }
 # A fork drops the host identity. Run the actual command there, including nested tests.
 if [ "\${T3_FORK_COPY-}" = 1 ]; then exec "$real" "$@"; fi
-if [ -n "$required_platform" ] && [ -n "\${T3CODE_HOME-}" ]; then
-  # Keep the original argv for dispatch. Global runtime flags may name local inputs.
-  action() {
-    while [ $# -gt 0 ]; do
-      case $1 in
-        --cwd|--config|-c|--env-file|--preload|-r) [ $# -ge 2 ] || break; shift 2 ;;
-        --*=*|--no-env-file|--bun|--silent|--smol) shift ;;
-        run) shift; [ $# -gt 0 ] || break ;;
-        *) printf '%s\\n' "$1"; return ;;
-      esac
-    done
-  }
-  case $(action "$@") in
+if [ -n "$required_platform" ] && [ -n "\${T3CODE_THREAD_ID-}\${T3CODE_HOME-}" ]; then
+  case \${1-} in
     test)
-      if [ ! -S "$T3CODE_HOME/fork.sock" ] || [ ! -x "$t3" ]; then
+      if [ -z "\${T3CODE_HOME-}" ] || [ ! -S "$T3CODE_HOME/fork.sock" ] || [ ! -x "$t3" ]; then
         echo "bun: the required $required_platform runner is unavailable" >&2
         exit 75
       fi
@@ -146,9 +135,17 @@ if [ -n "$required_platform" ] && [ -n "\${T3CODE_HOME-}" ]; then
         exec env -i HOME="$HOME" PATH="$PATH" T3CODE_HOME="$T3CODE_HOME" "$t3" fork-exec --platform "$required_platform" -- bun "$@"
       fi
       ;;
-    build|check|lint|install|i|ci|add|update) ;;
-    test:*|build:*|typecheck|typecheck:*|check:*|lint:*) ;;
-    *) exec "$real" "$@" ;;
+    --version|-v|--revision|--help|-h|help) exec "$real" "$@" ;;
+    --no-env-file)
+      case \${2-} in
+        */*) if [ -f "$2" ]; then exec "$real" "$@"; fi ;;
+      esac
+      ;;
+    -*|run) ;;
+    */*)
+      # A project launcher invoked by path can dispatch its own work.
+      if [ -f "$1" ]; then exec "$real" "$@"; fi
+      ;;
   esac
   echo "bun: run this command with your project's $required_platform launcher; declare any files to bring back" >&2
   exit 78

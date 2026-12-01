@@ -241,6 +241,10 @@ describe("routing", () => {
         executable(command, original);
       }
       expect(bun(one, { T3CODE_HOME: home })).toEqual({ code: 75, calls: [] });
+      expect(bun(one, { T3CODE_HOME: undefined, T3CODE_THREAD_ID: "agent" })).toEqual({
+        code: 75,
+        calls: [],
+      });
     });
 
     it("requires an explicit launcher for output-producing work and local-only test options", () => {
@@ -248,10 +252,24 @@ describe("routing", () => {
         ["test", "-u"],
         ["--cwd", "packages", "test"],
         ["run", "build"],
+        ["run", "tc"],
+        ["type-check"],
+        ["--filter", "api", "test"],
+        ["x", "tsc"],
         ["install"],
         ["--no-env-file", "run", "test:unit"],
       ]) {
         expect(bun(args)).toEqual({ code: 78, calls: [] });
+      }
+    });
+
+    it("keeps version queries and explicit project entry points available", () => {
+      for (const args of [
+        ["--version"],
+        ["packages/small/helper.ts"],
+        ["--no-env-file", "packages/small/helper.ts"],
+      ]) {
+        expect(bun(args)).toEqual({ code: 0, calls: [`real ${args.join(" ")}`] });
       }
     });
 
