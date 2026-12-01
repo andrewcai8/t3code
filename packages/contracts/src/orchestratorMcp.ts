@@ -740,7 +740,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   newAgentOn: Schema.optional(
     Schema.Literals(["linked", ...ScheduledTaskTarget.literals]).annotate({
       description:
-        "Independent coding job: new thread and checkout each run. linked picks the least busy eligible machine, local stays here, cloud needs a configured provider.",
+        "New thread and checkout each run. linked uses the least busy eligible machine. Cloud requires setup.",
     }),
   ),
   bindToCurrentThread: Schema.optional(
