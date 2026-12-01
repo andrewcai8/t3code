@@ -70,6 +70,10 @@ it.effect("fires a cloud task on a machine without holding the caller, and a loc
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const cloud = (yield* service.upsert(taskInput("cloud", "e2b"))).task;
+      const unavailable = yield* service
+        .upsert(taskInput("unconfigured", "modal"))
+        .pipe(Effect.flip);
+      assert.include(unavailable.message, "not configured to start modal");
       const local = (yield* service.upsert(taskInput("local"))).task;
       assert.equal(cloud.target, "e2b");
       assert.equal(local.target, "local");
@@ -166,6 +170,8 @@ it.effect("keeps a new task here on a host that runs no agents and has no cloud 
   Effect.gen(function* () {
     const service = yield* ScheduledTaskService.ScheduledTaskService;
     assert.equal((yield* service.upsert(taskInput("default"))).task.target, "local");
+    const local = yield* service.upsert(taskInput("explicit", "local")).pipe(Effect.flip);
+    assert.include(local.message, "does not run agents");
   }).pipe(Effect.provide(cloudOnlyHostService([]))),
 );
 

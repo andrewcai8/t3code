@@ -1795,9 +1795,19 @@ export const layer = Layer.effect(
         localAgentRuns,
         provisionProviders: yield* cloudFire.providers,
       });
-      if (input.target === "local" && !offeredTargets.includes("local")) {
+      if (input.target === "local" && !localAgentRuns) {
         return yield* taskError(
           "This server does not run agents. Run the task on a cloud machine.",
+          { taskId: id },
+        );
+      }
+      if (
+        input.target !== undefined &&
+        input.target !== existingTask?.target &&
+        !offeredTargets.includes(input.target)
+      ) {
+        return yield* taskError(
+          `This server is not configured to start ${input.target} machines.`,
           { taskId: id },
         );
       }

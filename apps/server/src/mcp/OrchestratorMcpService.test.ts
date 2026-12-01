@@ -4961,6 +4961,56 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
+    it.effect("places independent agents in fresh worktrees on create and edit", () =>
+      Effect.gen(function* () {
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(
+              masterRepository,
+              yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]),
+              existing,
+              inputs,
+            ),
+          ),
+        );
+        yield* mcp.scheduleTask(client, {
+          projectId,
+          prompt: "Fix a bug",
+          schedule,
+          newAgentOn: "linked",
+        });
+        yield* mcp.updateScheduledTask(client, {
+          scheduledTaskId: existing.id,
+          newAgentOn: "modal",
+        });
+        for (const input of yield* Ref.get(inputs)) {
+          assert.equal(input.threadId, null);
+          assert.equal(input.threadMode, "new_thread");
+          assert.deepEqual(input.workspaceStrategy, {
+            type: "worktree",
+            baseRef: "origin/master",
+            startFromOrigin: true,
+          });
+        }
+        assert.deepEqual(
+          (yield* Ref.get(inputs)).map(({ target, loadBalance }) => [target, loadBalance]),
+          [
+            ["local", true],
+            ["modal", false],
+          ],
+        );
+        const invalid = yield* mcp
+          .updateScheduledTask(client, {
+            scheduledTaskId: existing.id,
+            newAgentOn: "linked",
+            freshSession: true,
+          })
+          .pipe(Effect.flip);
+        assert.equal(invalid.code, "invalid_request");
+      }),
+    );
+
     it.effect("keeps one thread when fresh sessions are turned off before the first run", () =>
       Effect.gen(function* () {
         const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
