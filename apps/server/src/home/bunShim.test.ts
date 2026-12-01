@@ -203,6 +203,65 @@ describe("routing", () => {
     });
   });
 
+  describe("with a required platform", () => {
+    const shimPath = NodePath.join(bin, "bun");
+    let previous: string;
+    beforeAll(() => {
+      previous = NodeFS.readFileSync(shimPath, "utf8");
+      reconcileBunShim(bin, OWNER, {
+        skipWhenSet: ["LOCAL_SLOT"],
+        minTestFiles: 20,
+        requiredPlatform: "e2b",
+      });
+    });
+    afterAll(() => {
+      executable(shimPath, previous);
+    });
+
+    const one = ["test", "packages/api/a.test.ts"];
+
+    it("sends one test to the configured platform and strips the host environment", () => {
+      expect(bun(one, { LOCAL_SLOT: "1", T3CODE_FORK_CALLER: "light", FAKE_T3_EXIT: "9" })).toEqual(
+        {
+          code: 0,
+          calls: [`t3() fork-exec --platform e2b -- bun ${one.join(" ")}`],
+        },
+      );
+    });
+
+    it("propagates an unavailable or lost copy without running the test on the host", () => {
+      const command = NodePath.join(bin, "t3");
+      const original = NodeFS.readFileSync(command, "utf8");
+      try {
+        for (const code of [75, 70]) {
+          executable(command, `#!/bin/sh\necho attempted >> '${log}'\nexit ${code}\n`);
+          expect(bun(one)).toEqual({ code, calls: ["attempted"] });
+        }
+      } finally {
+        executable(command, original);
+      }
+      expect(bun(one, { T3CODE_HOME: home })).toEqual({ code: 75, calls: [] });
+    });
+
+    it("requires an explicit launcher for output-producing work and local-only test options", () => {
+      for (const args of [
+        ["test", "-u"],
+        ["--cwd", "packages", "test"],
+        ["run", "build"],
+        ["install"],
+        ["--no-env-file", "run", "test:unit"],
+      ]) {
+        expect(bun(args)).toEqual({ code: 78, calls: [] });
+      }
+    });
+
+    it("executes once inside the copy and leaves an ordinary terminal alone", () => {
+      for (const env of [{ T3_FORK_COPY: "1" }, { T3CODE_HOME: undefined }]) {
+        expect(bun(one, env)).toEqual({ code: 0, calls: [`real ${one.join(" ")}`] });
+      }
+    });
+  });
+
   describe("with a floor of one test file", () => {
     beforeAll(() => {
       reconcileBunShim(bin, OWNER, { skipWhenSet: ["MEGPT_HEAVY_SLOT"], minTestFiles: 1 });
