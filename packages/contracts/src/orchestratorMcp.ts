@@ -23,6 +23,7 @@ import {
 import {
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
+  ScheduledTaskTarget,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
@@ -736,6 +737,12 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   schedule: OrchestratorMcpSchedule,
   title: Schema.optional(OrchestratorMcpTitle),
   enabled: Schema.optional(Schema.Boolean.annotate({ description: "Default true." })),
+  newAgentOn: Schema.optional(
+    Schema.Literals(["linked", ...ScheduledTaskTarget.literals]).annotate({
+      description:
+        "Independent coding job: new thread and checkout each run. linked picks the least busy eligible machine, local stays here, cloud needs a configured provider.",
+    }),
+  ),
   bindToCurrentThread: Schema.optional(
     Schema.Boolean.annotate({
       description:
@@ -769,6 +776,8 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   enabled: Schema.Boolean,
   projectId: ProjectId,
   boundThreadId: Schema.NullOr(ThreadId),
+  target: Schema.optional(ScheduledTaskTarget),
+  loadBalance: Schema.optional(Schema.Boolean),
   freshSession: Schema.Boolean,
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
@@ -812,6 +821,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   title: Schema.optional(OrchestratorMcpTitle),
   schedule: Schema.optional(OrchestratorMcpSchedule),
   enabled: Schema.optional(Schema.Boolean),
+  newAgentOn: OrchestratorMcpScheduleTaskInput.fields.newAgentOn,
   bindToCurrentThread: Schema.optional(Schema.Boolean),
   freshSession: Schema.optional(Schema.Boolean),
 });
