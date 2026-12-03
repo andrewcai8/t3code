@@ -283,6 +283,7 @@ interface CopyJob {
   readonly outputs: JobRecord["outputs"];
   readonly batch: JobRecord["batch"];
   readonly logs: JobRecord["logs"];
+  readonly before?: JobRecord["before"];
 }
 
 /** A checkout's state shipped against the base its copies boot from. */
@@ -459,6 +460,7 @@ const readLog = (path: string) => {
 /** A `t3 fork-exec` job this run adopted, kept for its caller to re-attach. */
 interface Adopted {
   readonly logs: string;
+  readonly before: NonNullable<JobRecord["before"]>;
   readonly listeners: Set<OutputSink>;
   readonly outcome: Deferred.Deferred<ExecOutcome>;
   readonly cancel: Deferred.Deferred<void>;
@@ -857,6 +859,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
       timeoutMs: job.timeoutMs,
       outputs: job.outputs,
       logs: job.logs,
+      ...(job.before === undefined ? {} : { before: job.before }),
     };
     yield* Effect.acquireRelease(
       Effect.try({
@@ -927,7 +930,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
   const learnSize = (job: CopyJob, sandboxId: string, exited: Exited) => {
     const { sizes, sandboxes } = job.lane;
     if (sizes === null || sandboxes.sizing === null) return Effect.void;
-    if (exited.timedOut)
+    if (exited.timedOut || exited.exitCode === KILLED)
       return Effect.sync(() => sizes.observe(job.command, null, exited.exitCode));
     const { usage } = sandboxes.sizing;
     return Effect.tryPromise({
@@ -1088,7 +1091,11 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
         Effect.provideService(ProcessRunner.ProcessRunner, runner),
       );
       const id = NodeCrypto.randomUUID();
-      const runAt = (jobSize: SandboxSize, jobObserver: JobObserver) =>
+      const runAt = (
+        jobSize: SandboxSize,
+        jobObserver: JobObserver,
+        before?: NonNullable<JobRecord["before"]>,
+      ) =>
         runJob(
           {
             id,
@@ -1114,30 +1121,39 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
                   },
             batch: null,
             logs: NodePath.join(scratchRoot, `job-${id}`),
+            ...(before === undefined ? {} : { before }),
           },
           shipment,
           base,
           jobObserver,
         );
-      const first = yield* runAt(size, observer);
+      // What the caller got, so a re-attach to a rerun counts on from it.
+      const sent = { stdout: 0, stderr: 0 };
+      const counted: JobObserver = {
+        ...observer,
+        output: (stream, text) => {
+          sent[stream] += Buffer.byteLength(text, "utf8");
+          observer.output(stream, text);
+        },
+      };
+      let exited = yield* runAt(size, counted);
       const ceiling = lane.sandboxes.sizing?.ceiling;
       // Copies start small, so one killed for memory runs once more, as the same job, at the most.
-      const exited =
-        first.exitCode === KILLED && ceiling !== undefined && size.memoryMiB < ceiling.memoryMiB
-          ? yield* Effect.sync(() =>
-              observer.output(
-                "stderr",
-                "[t3] The copy ran out of memory, so the command runs again in a larger one.\n",
-              ),
-            ).pipe(
-              Effect.andThen(
-                runAt(
-                  { ...ceiling, cpuRequest: ceiling.cpu, memoryRequestMiB: ceiling.memoryMiB },
-                  { ...observer, started: () => Effect.void },
-                ),
-              ),
-            )
-          : first;
+      if (
+        exited.exitCode === KILLED &&
+        ceiling !== undefined &&
+        size.memoryMiB < ceiling.memoryMiB
+      ) {
+        counted.output(
+          "stderr",
+          "[t3] The copy ran out of memory, so the command runs again in a larger one.\n",
+        );
+        exited = yield* runAt(
+          { ...ceiling, cpuRequest: ceiling.cpu, memoryRequestMiB: ceiling.memoryMiB },
+          { ...observer, started: () => Effect.void },
+          { ...sent },
+        );
+      }
       return execOutcome(exited, (request.outputs ?? []).length > 0, observer.output);
     },
     (effect, request) =>
@@ -1455,6 +1471,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
   ) {
     const entry: Adopted = {
       logs: record.logs,
+      before: record.before ?? { stdout: 0, stderr: 0 },
       listeners: new Set(),
       outcome: Deferred.makeUnsafe(),
       cancel: Deferred.makeUnsafe(),
@@ -1524,8 +1541,8 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
           entry.attached = true;
           for (const stream of ["stdout", "stderr"] as const) {
             const log = readLog(NodePath.join(entry.logs, `${stream}.log`));
-            send(stream, log, 0);
-            logged[stream] = log.length;
+            send(stream, log, entry.before[stream]);
+            logged[stream] = entry.before[stream] + log.length;
           }
           entry.listeners.add(listener);
         }),
