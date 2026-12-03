@@ -38,7 +38,6 @@ export const makeSlots = (initial: number) => {
     handOut();
   };
   return {
-    /** Whether `withSlot` would take a slot at once: none is owed to an earlier waiter. */
     hasRoom: Effect.sync(() => waiting.size === 0 && used < size),
     resize: (next: number) =>
       Effect.sync(() => {
@@ -87,12 +86,7 @@ export const makeSlots = (initial: number) => {
 
 export type Slots = ReturnType<typeof makeSlots>;
 
-/**
- * Sizes `slots` to what the E2B account has left once every sandbox that is not this host's copy
- * is counted (`sizeFor`). False is a provider whose copies share no limit (null from
- * `countOthers`); a count that fails leaves the size as it was.
- */
-const recountRoom = <CE>(
+const recountIfShared = <CE>(
   slots: Slots,
   sizeFor: (others: number) => number,
   countOthers: Effect.Effect<number | null, CE>,
@@ -104,13 +98,12 @@ const recountRoom = <CE>(
     Effect.orElseSucceed(() => true),
   );
 
-/** Whether `withSharedRoom` would start its effect at once, counted as it counts, without waiting. */
 export const hasRoomNow = <CE>(
   slots: Slots,
   sizeFor: (others: number) => number,
   countOthers: Effect.Effect<number | null, CE>,
 ) =>
-  recountRoom(slots, sizeFor, countOthers).pipe(
+  recountIfShared(slots, sizeFor, countOthers).pipe(
     Effect.flatMap((shared) => (shared ? slots.hasRoom : Effect.succeed(true))),
   );
 
@@ -128,7 +121,7 @@ export const withSharedRoom = <A, E, R, CE, ET = never>(
   limit?: { readonly after: Duration.Input; readonly fail: ET },
 ) => {
   // The count logs its own failure, once per listing rather than once per waiter.
-  const recount = recountRoom(slots, sizeFor, countOthers);
+  const recount = recountIfShared(slots, sizeFor, countOthers);
   const recounting = Effect.forever(Effect.sleep(E2B_RECOUNT).pipe(Effect.andThen(recount)));
   const waiting: Effect.Effect<never, ET> =
     limit === undefined

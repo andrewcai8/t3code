@@ -93,8 +93,9 @@ const setup = (
     readonly e2bRoom?: number;
     readonly localFirst?: LocalFirstSettings;
     readonly services?: ReadonlyArray<string>;
-    /** Adds a fake E2B after Modal, or with "default" ahead of it, as a host whose `platform` is e2b has it. */
-    readonly e2b?: true | "default";
+    readonly e2b?: true;
+    /** Lists E2B before Modal, so it is the host's default, as when its `platform` is e2b. */
+    readonly e2bDefault?: true;
     /** Makes the fake E2B bill each copy's own size, as a resizable template does. */
     readonly e2bUsage?: (sandboxId: string) => CopyUsage;
   } = {},
@@ -120,7 +121,7 @@ const setup = (
     ship: [],
   };
   const host: WorktreeForksHost = {
-    platforms: options.e2b === "default" ? [e2b, modal] : options.e2b ? [modal, e2b] : [modal],
+    platforms: !options.e2b ? [modal] : options.e2bDefault ? [e2b, modal] : [modal, e2b],
     sizes: new Map([
       ["default", { cpu: 8, memoryMiB: 16384, cpuRequest: 2, memoryRequestMiB: 8192 }],
       ["large", { cpu: 16, memoryMiB: 32768, cpuRequest: 4, memoryRequestMiB: 16384 }],
@@ -1790,16 +1791,22 @@ it.effect(
   },
 );
 
-/** Other sandboxes on the E2B account take every slot a host with `e2bRoom: 3` may use. */
+const E2B_ROOM = 3;
+
 const fillE2b = (e2bFake: ReturnType<typeof makeFakeSandboxes>) => {
-  plantOthers(e2bFake);
-  e2bFake.plant({ purpose: "t3-chat" });
+  for (let taken = 0; taken < E2B_ROOM; taken++) e2bFake.plant({ purpose: "t3-chat" });
 };
+
+const pastCountCache = "11 seconds";
 
 it.effect(
   "a job that names no platform starts on another platform with room when the default's has none, and logs the move",
   () => {
-    const { root, fake, e2bFake, layer, start } = setup({ e2b: "default", e2bRoom: 3 });
+    const { root, fake, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bDefault: true,
+      e2bRoom: E2B_ROOM,
+    });
     const { logs, layer: logging } = capturedLogs();
     return Effect.gen(function* () {
       fillE2b(e2bFake);
@@ -1818,7 +1825,11 @@ it.effect(
 );
 
 it.effect("a job that names a platform never moves to another, however full its own is", () => {
-  const { root, fake, e2bFake, layer, start } = setup({ e2b: "default", e2bRoom: 3 });
+  const { root, fake, e2bFake, layer, start } = setup({
+    e2b: true,
+    e2bDefault: true,
+    e2bRoom: E2B_ROOM,
+  });
   return Effect.gen(function* () {
     fillE2b(e2bFake);
     const forks = yield* start;
@@ -1840,7 +1851,11 @@ it.effect("a job that names a platform never moves to another, however full its 
 it.effect(
   "a job that names no platform waits for the default's room when no other platform has a base",
   () => {
-    const { root, stateDir, fake, e2bFake, layer, start } = setup({ e2b: "default", e2bRoom: 1 });
+    const { root, stateDir, fake, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bDefault: true,
+      e2bRoom: 1,
+    });
     const { logs, layer: logging } = capturedLogs();
     return Effect.gen(function* () {
       NodeFS.rmSync(NodePath.join(stateDir, "worktree-forks", "acme__widgets.modal.json"));
@@ -1852,8 +1867,7 @@ it.effect(
         .exec(request(root, { platform: "e2b" }), holding.observer)
         .pipe(Effect.forkChild);
       yield* Deferred.await(holding.started);
-      // The copy running holds this host's one E2B slot, and the next job counts the account afresh.
-      yield* TestClock.adjust("11 seconds");
+      yield* TestClock.adjust(pastCountCache);
       const counted = e2bFake.next("count");
       const waiter = yield* forks.exec(request(root), watcher().observer).pipe(Effect.forkChild);
       yield* Effect.promise(() => counted);
@@ -1868,7 +1882,7 @@ it.effect(
 );
 
 it("a job that names no platform takes the default's lane while it has room, else the first other with room, else the default's to wait on", () => {
-  const lane = (kind: string, room: boolean) => ({ kind, room });
+  const lane = (kind: string, startsNow: boolean) => ({ kind, startsNow });
   type TestLane = ReturnType<typeof lane>;
   const pick = (...lanes: readonly [TestLane, ...Array<TestLane>]) =>
     WorktreeForks.laneForUnnamedJob(lanes).kind;

@@ -242,14 +242,9 @@ type ForkCaller = "bun-shim" | "light" | "fork-exec" | "fork-run";
 /** Callers that run here while the host is calm and take a copy only when it is busy. */
 const isLocalFirst = (caller: ForkCaller) => caller === "bun-shim" || caller === "light";
 
-/**
- * Where a job that names no platform starts: the default lane (listed first) when a copy would
- * start there at once, else the first other lane where one would, else the default lane, where the
- * job waits for room.
- */
-export const laneForUnnamedJob = <L extends { readonly room: boolean }>(
+export const laneForUnnamedJob = <L extends { readonly startsNow: boolean }>(
   lanes: readonly [L, ...Array<L>],
-): L => lanes.find((lane) => lane.room) ?? lanes[0];
+): L => lanes.find((lane) => lane.startsNow) ?? lanes[0];
 
 /** An unknown value is `fork-exec`, so callers and servers of different versions still work together. */
 const callerOf = (request: ForkExecRequest): ForkCaller => {
@@ -589,37 +584,30 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
    * gives up quickly and a job that can only run in a copy waits much longer.
    */
   const withRoom = <A, E, R>(lane: Lane, caller: ForkCaller, effect: Effect.Effect<A, E, R>) =>
-    withSharedRoom(
-      e2bSlots,
-      e2bRoomLeft,
-      lane.othersRunning ?? Effect.succeed(null),
-      effect,
-      {
-        after: isLocalFirst(caller) ? SHIM_ROOM_WAIT : ROOM_WAIT,
-        fail: new NotStarted({
-          reason: `${platformLabel(lane.kind)} has no room for another copy right now.`,
-        }),
-      },
-    );
+    withSharedRoom(e2bSlots, e2bRoomLeft, lane.othersRunning ?? Effect.succeed(null), effect, {
+      after: isLocalFirst(caller) ? SHIM_ROOM_WAIT : ROOM_WAIT,
+      fail: new NotStarted({
+        reason: `${platformLabel(lane.kind)} has no room for another copy right now.`,
+      }),
+    });
   const laneList: readonly [Lane, ...Array<Lane>] = [
     defaultLane,
     ...[...lanes.values()].filter((lane) => lane !== defaultLane),
   ];
-  /**
-   * The lane a job that names no platform starts on, chosen without waiting for room, from the
-   * counts `withRoom` waits on. Another platform also needs a base for the checkout, which a run
-   * would not wait for.
-   */
   const unnamedLane = Effect.fn("WorktreeForks.unnamedLane")(function* (checkout: Checkout) {
-    const rooms = yield* Effect.forEach(laneList, (lane) =>
-      hasRoomNow(e2bSlots, e2bRoomLeft, lane.othersRunning ?? Effect.succeed(null)).pipe(
-        Effect.flatMap((room) =>
-          room && lane !== defaultLane ? lane.bases.ready(checkout) : Effect.succeed(room),
-        ),
-        Effect.map((room) => ({ lane, room })),
-      ),
+    const candidates = yield* Effect.forEach(laneList, (lane) =>
+      Effect.gen(function* () {
+        const hasRoom = yield* hasRoomNow(
+          e2bSlots,
+          e2bRoomLeft,
+          lane.othersRunning ?? Effect.succeed(null),
+        );
+        const startsNow =
+          hasRoom && (lane === defaultLane || (yield* lane.bases.hasBase(checkout)));
+        return { lane, startsNow };
+      }),
     );
-    return laneForUnnamedJob(rooms).lane;
+    return laneForUnnamedJob(candidates).lane;
   });
   /** What a copy already running holds in the pool, however full it is. */
   const holdRoom = <A, E, R>(lane: Lane, effect: Effect.Effect<A, E, R>) =>

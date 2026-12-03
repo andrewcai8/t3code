@@ -182,8 +182,7 @@ export interface Bases {
     checkout: Checkout,
     waitForFirst: boolean,
   ) => Effect.Effect<ForkBase, BaseUnavailable>;
-  /** Whether `current` would return a base now, without starting a build or a refresh. */
-  readonly ready: (checkout: Checkout) => Effect.Effect<boolean>;
+  readonly hasBase: (checkout: Checkout) => Effect.Effect<boolean>;
   /** Waits for every build and refresh in flight now to end, however it ends. */
   readonly idle: Effect.Effect<void>;
   /** The images the records hold. Fails when a record cannot be read, so nothing is pruned on a guess. */
@@ -526,7 +525,7 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
     },
   );
 
-  const ready: Bases["ready"] = Effect.fn("WorktreeForks.baseReady")(function* (checkout) {
+  const hasBase: Bases["hasBase"] = Effect.fn("WorktreeForks.hasBase")(function* (checkout) {
     const record = yield* readRecord(checkout.repository);
     return pickBase(record, keyOf(checkout.repository), yield* Clock.currentTimeMillis) !== null;
   });
@@ -547,5 +546,5 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
     catch: (cause) => new BaseDeleteFailed({ cause }),
   });
 
-  return { current, ready, idle, kept } satisfies Bases;
+  return { current, hasBase, idle, kept } satisfies Bases;
 });
