@@ -819,7 +819,7 @@ it.effect(
 );
 
 it.effect(
-  "on a resizable E2B a command measured before gets what it used, an unseen one or one naming a size what it asked, and each finished copy's usage is read",
+  "on a resizable E2B a command measured before gets what it used, an unseen one the least memory, one naming a size what it asked, and each finished copy's usage is read",
   () => {
     const { root, stateDir, e2bFake, layer, start } = setup({
       e2b: true,
@@ -843,6 +843,46 @@ it.effect(
       yield* run({ size: "large" });
       expect(creates().map((call) => [call.cpu, call.memoryMiB])).toEqual([
         [2, 8192],
+        [8, 8192],
+        [16, 32768],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "on a resizable E2B a copy killed for memory runs its command once more at the most, as the same job, and one already at the most does not",
+  () => {
+    const { root, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bUsage: () => ({ samples: 0, cpu: 8, memoryMiB: 8000, peakCpu: 0, peakMemoryMiB: 0 }),
+    });
+    return Effect.gen(function* () {
+      let runs = 0;
+      e2bFake.onExec(isCommand("bun run hog"), { run: () => (++runs === 1 ? 137 : 0) });
+      e2bFake.onExec(isCommand("bun run huge"), { exitCode: 137 });
+      const forks = yield* start;
+      const { seen, observer } = watcher();
+      const outcome = yield* forks.exec(
+        request(root, { platform: "e2b", command: "bun run hog" }),
+        observer,
+      );
+      expect(outcome).toMatchObject({ _tag: "Exited", exitCode: 0 });
+      expect(seen).toEqual([
+        "started true",
+        "stderr [t3] The copy ran out of memory, so the command runs again in a larger one.\n",
+      ]);
+      const huge = yield* forks.exec(
+        request(root, { platform: "e2b", command: "bun run huge", size: "large" }),
+        watcher().observer,
+      );
+      expect(huge).toMatchObject({ _tag: "Exited", exitCode: 137 });
+      expect(
+        e2bFake.calls
+          .filter((call) => call.op === "create")
+          .map((call) => [call.cpu, call.memoryMiB]),
+      ).toEqual([
+        [8, 8192],
         [8, 16384],
         [16, 32768],
       ]);

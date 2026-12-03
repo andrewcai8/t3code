@@ -85,7 +85,7 @@ import {
   writeJob,
 } from "./worktreeForkJobs.ts";
 import { placeOutputs, refusedPath } from "./worktreeForkPaths.ts";
-import { type CopySizes, makeCopySizes } from "./worktreeForkSizes.ts";
+import { type CopySizes, KILLED, makeCopySizes } from "./worktreeForkSizes.ts";
 
 /** Time a copy keeps beyond its job's timeout for applying, services and outputs. */
 const SETUP_MS = 20 * 60_000;
@@ -1088,36 +1088,56 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
         Effect.provideService(ProcessRunner.ProcessRunner, runner),
       );
       const id = NodeCrypto.randomUUID();
-      const exited: Exited = yield* runJob(
-        {
-          id,
-          lane,
-          caller,
-          command: request.command,
-          cwd: checkout.cwd,
-          environment: sandboxEnvironment(request.environment, checkout.root, hostHome),
-          size,
-          timeoutMs: timeoutOf(request.timeoutSeconds),
-          inputs,
-          // Absolute paths, so they pack from the copy's root and unpack at this host's. They
-          // stage in the job's own directory, so a run that adopts the job stages them there too.
-          outputs:
-            (request.outputs ?? []).length === 0
-              ? null
-              : {
-                  paths: request.outputs!,
-                  root: "/",
-                  into: NodePath.join(jobDir(jobsDir, id), "outputs"),
-                  archive: NodePath.join(jobDir(jobsDir, id), "outputs.tgz"),
-                  place: true,
-                },
-          batch: null,
-          logs: NodePath.join(scratchRoot, `job-${id}`),
-        },
-        shipment,
-        base,
-        observer,
-      );
+      const runAt = (jobSize: SandboxSize, jobObserver: JobObserver) =>
+        runJob(
+          {
+            id,
+            lane,
+            caller,
+            command: request.command,
+            cwd: checkout.cwd,
+            environment: sandboxEnvironment(request.environment, checkout.root, hostHome),
+            size: jobSize,
+            timeoutMs: timeoutOf(request.timeoutSeconds),
+            inputs,
+            // Absolute paths, so they pack from the copy's root and unpack at this host's. They
+            // stage in the job's own directory, so a run that adopts the job stages them there too.
+            outputs:
+              (request.outputs ?? []).length === 0
+                ? null
+                : {
+                    paths: request.outputs!,
+                    root: "/",
+                    into: NodePath.join(jobDir(jobsDir, id), "outputs"),
+                    archive: NodePath.join(jobDir(jobsDir, id), "outputs.tgz"),
+                    place: true,
+                  },
+            batch: null,
+            logs: NodePath.join(scratchRoot, `job-${id}`),
+          },
+          shipment,
+          base,
+          jobObserver,
+        );
+      const first = yield* runAt(size, observer);
+      const ceiling = lane.sandboxes.sizing?.ceiling;
+      // Copies start small, so one killed for memory runs once more, as the same job, at the most.
+      const exited =
+        first.exitCode === KILLED && ceiling !== undefined && size.memoryMiB < ceiling.memoryMiB
+          ? yield* Effect.sync(() =>
+              observer.output(
+                "stderr",
+                "[t3] The copy ran out of memory, so the command runs again in a larger one.\n",
+              ),
+            ).pipe(
+              Effect.andThen(
+                runAt(
+                  { ...ceiling, cpuRequest: ceiling.cpu, memoryRequestMiB: ceiling.memoryMiB },
+                  { ...observer, started: () => Effect.void },
+                ),
+              ),
+            )
+          : first;
       return execOutcome(exited, (request.outputs ?? []).length > 0, observer.output);
     },
     (effect, request) =>
