@@ -1867,6 +1867,17 @@ it.effect(
   },
 );
 
+it("a job that names no platform takes the default's lane while it has room, else the first other with room, else the default's to wait on", () => {
+  const lane = (kind: string, room: boolean) => ({ kind, room });
+  type TestLane = ReturnType<typeof lane>;
+  const pick = (...lanes: readonly [TestLane, ...Array<TestLane>]) =>
+    WorktreeForks.laneForUnnamedJob(lanes).kind;
+  expect(pick(lane("e2b", true), lane("modal", true))).toBe("e2b");
+  expect(pick(lane("e2b", false), lane("modal", true))).toBe("modal");
+  expect(pick(lane("e2b", false), lane("modal", false))).toBe("e2b");
+  expect(pick(lane("e2b", false), lane("modal", false), lane("gcp", true))).toBe("gcp");
+});
+
 it.effect("a copy retrying a busy start gives up the host-wide slot while it waits", () => {
   const { root, fake, e2bFake, layer, start } = setup({ e2b: true, maxConcurrent: 1 });
   return Effect.gen(function* () {

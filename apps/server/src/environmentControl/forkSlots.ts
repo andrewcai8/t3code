@@ -38,6 +38,8 @@ export const makeSlots = (initial: number) => {
     handOut();
   };
   return {
+    /** Whether `withSlot` would take a slot at once: none is owed to an earlier waiter. */
+    hasRoom: Effect.sync(() => waiting.size === 0 && used < size),
     resize: (next: number) =>
       Effect.sync(() => {
         size = next;
@@ -86,6 +88,33 @@ export const makeSlots = (initial: number) => {
 export type Slots = ReturnType<typeof makeSlots>;
 
 /**
+ * Sizes `slots` to what the E2B account has left once every sandbox that is not this host's copy
+ * is counted (`sizeFor`). False is a provider whose copies share no limit (null from
+ * `countOthers`); a count that fails leaves the size as it was.
+ */
+const recountRoom = <CE>(
+  slots: Slots,
+  sizeFor: (others: number) => number,
+  countOthers: Effect.Effect<number | null, CE>,
+) =>
+  countOthers.pipe(
+    Effect.flatMap((others) =>
+      others === null ? Effect.succeed(false) : slots.resize(sizeFor(others)).pipe(Effect.as(true)),
+    ),
+    Effect.orElseSucceed(() => true),
+  );
+
+/** Whether `withSharedRoom` would start its effect at once, counted as it counts, without waiting. */
+export const hasRoomNow = <CE>(
+  slots: Slots,
+  sizeFor: (others: number) => number,
+  countOthers: Effect.Effect<number | null, CE>,
+) =>
+  recountRoom(slots, sizeFor, countOthers).pipe(
+    Effect.flatMap((shared) => (shared ? slots.hasRoom : Effect.succeed(true))),
+  );
+
+/**
  * Runs `effect` in its turn for one of `slots`, sized to what the E2B account has left once every
  * sandbox that is not this host's copy is counted (`sizeFor`), and counted again while it waits.
  * Null from `countOthers` is a provider whose copies share no limit, so `effect` runs at once; a
@@ -99,12 +128,7 @@ export const withSharedRoom = <A, E, R, CE, ET = never>(
   limit?: { readonly after: Duration.Input; readonly fail: ET },
 ) => {
   // The count logs its own failure, once per listing rather than once per waiter.
-  const recount = countOthers.pipe(
-    Effect.flatMap((others) =>
-      others === null ? Effect.succeed(false) : slots.resize(sizeFor(others)).pipe(Effect.as(true)),
-    ),
-    Effect.orElseSucceed(() => true),
-  );
+  const recount = recountRoom(slots, sizeFor, countOthers);
   const recounting = Effect.forever(Effect.sleep(E2B_RECOUNT).pipe(Effect.andThen(recount)));
   const waiting: Effect.Effect<never, ET> =
     limit === undefined

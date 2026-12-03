@@ -36,7 +36,12 @@ import * as Scope from "effect/Scope";
 import { ServerConfig } from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { othersOf } from "../environmentControl/ForkMachines.ts";
-import { makeSlots, NO_ROOM_RETRY, withSharedRoom } from "../environmentControl/forkSlots.ts";
+import {
+  hasRoomNow,
+  makeSlots,
+  NO_ROOM_RETRY,
+  withSharedRoom,
+} from "../environmentControl/forkSlots.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -236,6 +241,15 @@ type ForkCaller = "bun-shim" | "light" | "fork-exec" | "fork-run";
 
 /** Callers that run here while the host is calm and take a copy only when it is busy. */
 const isLocalFirst = (caller: ForkCaller) => caller === "bun-shim" || caller === "light";
+
+/**
+ * Where a job that names no platform starts: the default lane (listed first) when a copy would
+ * start there at once, else the first other lane where one would, else the default lane, where the
+ * job waits for room.
+ */
+export const laneForUnnamedJob = <L extends { readonly room: boolean }>(
+  lanes: readonly [L, ...Array<L>],
+): L => lanes.find((lane) => lane.room) ?? lanes[0];
 
 /** An unknown value is `fork-exec`, so callers and servers of different versions still work together. */
 const callerOf = (request: ForkExecRequest): ForkCaller => {
@@ -567,6 +581,8 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
     host.localFirst === null
       ? null
       : makeLocalAdmission(host.localFirst, readPressure ?? readPressureFor(hostPlatform));
+  const e2bRoomLeft = (others: number) =>
+    Math.min(host.maxConcurrent, Math.max(0, host.e2bRoom - others));
   /**
    * Runs `effect` once the lane's copy fits: at once where copies share no limit, else in its turn
    * for an E2B slot. The wait is bounded, so a local-first caller, which can run its command here,
@@ -575,7 +591,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
   const withRoom = <A, E, R>(lane: Lane, caller: ForkCaller, effect: Effect.Effect<A, E, R>) =>
     withSharedRoom(
       e2bSlots,
-      (others) => Math.min(host.maxConcurrent, Math.max(0, host.e2bRoom - others)),
+      e2bRoomLeft,
       lane.othersRunning ?? Effect.succeed(null),
       effect,
       {
@@ -585,6 +601,26 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
         }),
       },
     );
+  const laneList: readonly [Lane, ...Array<Lane>] = [
+    defaultLane,
+    ...[...lanes.values()].filter((lane) => lane !== defaultLane),
+  ];
+  /**
+   * The lane a job that names no platform starts on, chosen without waiting for room, from the
+   * counts `withRoom` waits on. Another platform also needs a base for the checkout, which a run
+   * would not wait for.
+   */
+  const unnamedLane = Effect.fn("WorktreeForks.unnamedLane")(function* (checkout: Checkout) {
+    const rooms = yield* Effect.forEach(laneList, (lane) =>
+      hasRoomNow(e2bSlots, e2bRoomLeft, lane.othersRunning ?? Effect.succeed(null)).pipe(
+        Effect.flatMap((room) =>
+          room && lane !== defaultLane ? lane.bases.ready(checkout) : Effect.succeed(room),
+        ),
+        Effect.map((room) => ({ lane, room })),
+      ),
+    );
+    return laneForUnnamedJob(rooms).lane;
+  });
   /** What a copy already running holds in the pool, however full it is. */
   const holdRoom = <A, E, R>(lane: Lane, effect: Effect.Effect<A, E, R>) =>
     lane.othersRunning === null ? effect : e2bSlots.withSlotNow(effect);
@@ -1060,19 +1096,28 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
           return { _tag: "Local" } satisfies ExecOutcome;
         }
       }
-      const lane = lanes.get(request.platform ?? defaultLane.kind);
-      if (lane === undefined) {
+      const requested = lanes.get(request.platform ?? defaultLane.kind);
+      if (requested === undefined) {
         const message = `This host has no ${request.platform} platform for fork jobs; it has ${[...lanes.keys()].join(", ")}.`;
         yield* Effect.logWarning("worktree fork job refused", { cwd: request.cwd, message });
         return { _tag: "Refused", message } satisfies ExecOutcome;
       }
       const asked = sizeOf(request.size);
       if (asked === undefined) return yield* new NotStarted({ reason: unknownSize(request.size) });
+      const checkout = yield* inspect(request.cwd);
+      const lane = request.platform === undefined ? yield* unnamedLane(checkout) : requested;
+      if (lane !== requested)
+        yield* Effect.logInfo("worktree fork job overflowed", {
+          caller,
+          from: requested.kind,
+          to: lane.kind,
+          cwd: request.cwd,
+          command: commandSummary(request.command),
+        });
       const size =
         lane.sizes === null
           ? asked
           : lane.sizes.sizeFor(request.command, asked, request.size !== undefined);
-      const checkout = yield* inspect(request.cwd);
       const refused = [
         ...(request.inputs ?? []).map((path) =>
           refusedPath(path, "input", t3Home, hostHome, checkout.root),
