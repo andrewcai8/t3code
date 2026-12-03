@@ -1,5 +1,5 @@
 import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { mergeAgentProcessEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as Effect from "effect/Effect";
 
 /**
@@ -13,7 +13,7 @@ export const resolveCodexProviderEnvironment = Effect.fn(function* (
   homeLayout: { readonly effectiveHomePath: string | undefined; readonly sharedHomePath: string },
 ) {
   const { CODEX_HOME: _ambientHome, ...ambient } = ambientEnvironment;
-  const environment = yield* mergeProviderInstanceEnvironment(instanceEnvironment, ambient);
+  const environment = yield* mergeAgentProcessEnvironment(instanceEnvironment, ambient);
   return {
     ...environment,
     CODEX_HOME: homeLayout.effectiveHomePath ?? environment.CODEX_HOME ?? homeLayout.sharedHomePath,

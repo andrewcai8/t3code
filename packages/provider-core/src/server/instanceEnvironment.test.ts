@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { SecretProviderId } from "@t3tools/contracts";
@@ -5,7 +9,11 @@ import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { mergeProviderInstanceEnvironment } from "./instanceEnvironment.ts";
+import {
+  agentGitEnvironment,
+  mergeAgentProcessEnvironment,
+  mergeProviderInstanceEnvironment,
+} from "./instanceEnvironment.ts";
 
 describe("mergeProviderInstanceEnvironment", () => {
   it.effect.each([
@@ -161,6 +169,64 @@ describe("mergeProviderInstanceEnvironment", () => {
         Https_Proxy: "http://gateway",
         PATH: "/bin",
       });
+    }),
+  );
+});
+
+describe("agent Git maintenance", () => {
+  it.effect("a fetch in an agent skips automatic maintenance without changing the clone", () =>
+    Effect.gen(function* () {
+      const cwd = mkdtempSync(join(tmpdir(), "t3-agent-fetch-"));
+      try {
+        const base = {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: join(cwd, "empty.gitconfig"),
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_COUNT: "0",
+          GIT_TRACE: "0",
+          GIT_CONFIG_PARAMETERS: "'t3.probe=a b'",
+        };
+        const git = (args: string[], env: NodeJS.ProcessEnv = base) =>
+          execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+        git(["init", "--quiet"]);
+        git([
+          "-c",
+          "user.name=T3",
+          "-c",
+          "user.email=t3@example.com",
+          "commit",
+          "--allow-empty",
+          "-qm",
+          "root",
+        ]);
+        git(["config", "maintenance.auto", "true"]);
+        // Let the control fetch launch maintenance without doing any packing.
+        git(["config", "gc.auto", "0"]);
+        git(["config", "maintenance.autoDetach", "false"]);
+        const env = yield* mergeAgentProcessEnvironment(undefined, base);
+        const fetch = (env: NodeJS.ProcessEnv) => {
+          const trace = join(cwd, env === base ? "control.trace" : "agent.trace");
+          git(["fetch", "--no-write-fetch-head", "--no-tags", ".", "HEAD"], {
+            ...env,
+            GIT_TRACE2_EVENT: trace,
+          });
+          return readFileSync(trace, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as { event: string; argv?: string[] })
+            .some((event) => event.event === "child_start" && event.argv?.includes("maintenance"));
+        };
+        expect(fetch(base)).toBe(true);
+        expect(fetch(env)).toBe(false);
+        expect(git(["config", "t3.probe"], env)).toBe("a b");
+        expect(git(["config", "--local", "maintenance.auto"])).toBe("true");
+        expect(git(["config", "maintenance.auto"], env)).toBe("false");
+        expect(git(["config", "gc.auto"], env)).toBe("0");
+        expect(git(["-c", "gc.auto=42", "config", "gc.auto"], env)).toBe("42");
+        expect(agentGitEnvironment(env)).toEqual(env);
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
     }),
   );
 });

@@ -1,3 +1,4 @@
+import { agentGitEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as Channel from "effect/Channel";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -255,11 +256,13 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             ),
           );
           const sessionEnvironment = options.environmentForSession?.(request.sessionId);
-          const environment = mergeEnvironments(isWindows, [
-            Object.entries(inheritedEnvironment),
-            Object.entries(sessionEnvironment ?? {}),
-            (request.env ?? []).map((variable) => [variable.name, variable.value] as const),
-          ]);
+          const environment = agentGitEnvironment(
+            mergeEnvironments(isWindows, [
+              Object.entries(inheritedEnvironment),
+              Object.entries(sessionEnvironment ?? {}),
+              (request.env ?? []).map((variable) => [variable.name, variable.value] as const),
+            ]),
+          );
           // Agents that send shell source write bash; Node's shell on Windows is cmd.exe.
           const gitExecutable =
             isWindows && options.shellCommands === true
