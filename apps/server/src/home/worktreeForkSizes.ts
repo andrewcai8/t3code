@@ -116,7 +116,7 @@ export const makeCopySizes = (
       );
       return { ...fit, cpuRequest: fit.cpu, memoryRequestMiB: fit.memoryMiB };
     },
-    /** `usage` null is a copy that ran out of time, which may have been too small for it. */
+    /** `usage` null is a copy that ran out of time or was killed for memory: it may have been too small. */
     observe: (command: string, usage: CopyUsage | null, exitCode: number) => {
       if (usage !== null && usage.samples < MIN_SAMPLES && exitCode !== KILLED) return;
       const key = commandKey(command);
