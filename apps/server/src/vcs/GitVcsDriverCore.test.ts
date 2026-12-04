@@ -7100,11 +7100,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
             const status = yield* (yield* GitVcsDriver.GitVcsDriver).statusDetailsRemote(cwd);
 
-            // Git 2.51+ applies each ref move on its own; older Git's one transaction fails on the
-            // moved ref and moves none, so the next poll downloads everything again.
+            // Only Git 2.51+ can apply each ref move on its own.
             const [, minor] = /^git version 2\.(\d+)/.exec(yield* git(cwd, ["version"])) ?? [];
-            const batchUpdates = minor === undefined || Number(minor) >= 51;
-            assert.equal(status.behindCount, batchUpdates ? 1 : 0);
+            if (minor !== undefined && Number(minor) < 51) return;
+            assert.equal(status.behindCount, 1);
             assert.equal(yield* git(cwd, ["rev-parse", "refs/remotes/origin/side"]), elsewhere);
           }),
         );
