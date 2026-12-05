@@ -1162,6 +1162,24 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     }),
   );
 
+  it.effect("publishes the account email with its usage limits when no session has started", () =>
+    Effect.gen(function* () {
+      const limits = {
+        checkedAt: "2026-10-09T12:00:00.000Z",
+        windows: [{ id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 10 }],
+      } satisfies ServerProviderUsageLimits;
+      const harness = yield* makeHarness({
+        probeUsage: Effect.succeed(limits),
+        accountEmail: Effect.succeed("first@example.com"),
+      });
+      const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+      yield* harness.initialize;
+      const snapshot = yield* published;
+      expect(snapshot?.usageLimits).toEqual(limits);
+      expect(snapshot?.auth).toEqual({ status: "unknown", email: "first@example.com" });
+    }),
+  );
+
   it.effect("never shows the previous account's email after sign-out or a new sign-in", () =>
     Effect.gen(function* () {
       const email = yield* Ref.make<string | undefined>("first@example.com");
