@@ -105,6 +105,7 @@ const WorktreeForksFile = Schema.Struct({
           Schema.Array(Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/))),
         ),
         minTestFiles: Schema.optional(Bounded(100_000)),
+        requiredPlatform: Schema.optional(Schema.Literals(["modal", "e2b"])),
       }),
     ]),
   ),
@@ -409,6 +410,9 @@ const platformsOf = (file: typeof WorktreeForksFile.Type): WorktreeForksHost["pl
 /** Applies defaults and the rules a schema cannot state; throws on a file that breaks one. */
 const hostOf = (file: typeof WorktreeForksFile.Type): WorktreeForksHost => {
   const platforms = platformsOf(file);
+  const requiredPlatform = file.bunShim && file.bunShim.requiredPlatform;
+  if (requiredPlatform && !platforms.some((platform) => platform.kind === requiredPlatform))
+    throw new Error(`bunShim.requiredPlatform names an unconfigured platform: ${requiredPlatform}`);
   const sizes = new Map<string, SandboxSize>(
     Object.entries({ ...BUILT_IN_SIZES, ...file.sizes }).map(([name, size]) => [
       name,
@@ -453,6 +457,7 @@ const hostOf = (file: typeof WorktreeForksFile.Type): WorktreeForksHost => {
         ? null
         : {
             skipWhenSet: file.bunShim?.skipWhenSet ?? [],
+            ...(requiredPlatform ? { requiredPlatform } : {}),
             // A copy takes about ten seconds to start, which a run of a few files does not earn back.
             // With localFirst, pressure decides whether a run leaves, so any test run may go.
             minTestFiles: file.bunShim?.minTestFiles ?? (file.localFirst === undefined ? 20 : 1),
