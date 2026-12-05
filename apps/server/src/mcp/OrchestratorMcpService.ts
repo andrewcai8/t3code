@@ -3401,6 +3401,9 @@ const make = Effect.gen(function* () {
         };
       }
       if (baseCommitSha !== undefined && input.target?.environmentId === undefined) {
+        const requestKey = input.clientRequestId === undefined ? undefined : commandId;
+        const settle = (outcome: Option.Option<HostPlacement.HostOffer>) =>
+          requestKey === undefined ? Effect.void : hostPlacement.settle(requestKey, outcome);
         const chosen = yield* hostPlacement.choose({
           projectId: parent.thread.projectId,
           instanceId: target.modelSelection.instanceId,
@@ -3408,10 +3411,10 @@ const make = Effect.gen(function* () {
           interactionMode,
           probeTimeout: PLACEMENT_PROBE_TIMEOUT,
           reuseProbesFor: PLACEMENT_REUSE_PROBES_FOR,
-          ...(input.clientRequestId === undefined ? {} : { requestKey: commandId }),
+          ...(requestKey === undefined ? {} : { requestKey }),
         });
         if (Option.isSome(chosen)) {
-          const { link, projectId, instanceId } = chosen.value;
+          const { link, projectId, instanceId, mayBeRunning } = chosen.value;
           // The same path as a task the agent sent there itself.
           const placed = yield* remoteDelegation
             .delegate(
@@ -3434,17 +3437,31 @@ const make = Effect.gen(function* () {
             )
             .pipe(
               Effect.asSome,
-              // A refusal there started nothing, so the child starts here instead.
+              // A refusal there of a first attempt started nothing, so the child starts here instead.
               Effect.catchIf(
-                (error) => !HostPlacement.mayHaveStarted(error),
+                (error) => mayBeRunning !== true && !HostPlacement.mayHaveStarted(error),
                 (error) =>
                   Effect.logWarning("host-placement.refused", {
                     environmentId: link.environmentId,
                     failure: error,
-                  }).pipe(Effect.as(Option.none<{ readonly taskId: NodeId }>())),
+                  }).pipe(
+                    Effect.andThen(settle(Option.none())),
+                    Effect.as(Option.none<{ readonly taskId: NodeId }>()),
+                  ),
+              ),
+              Effect.mapError((error) =>
+                mayBeRunning === true
+                  ? failure(
+                      error.code,
+                      `${error.message} A first attempt with this clientRequestId may already be running in ${link.label}. Read that machine's threads before retrying.`,
+                    )
+                  : error,
               ),
             );
-          if (Option.isSome(placed)) return yield* taskResult(scope, placed.value.taskId, input);
+          if (Option.isSome(placed)) {
+            yield* settle(chosen);
+            return yield* taskResult(scope, placed.value.taskId, input);
+          }
         }
       }
       const parentNodeId = parentRun.rootNodeId;

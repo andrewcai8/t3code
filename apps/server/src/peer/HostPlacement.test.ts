@@ -166,19 +166,74 @@ it.effect("gives calls that share a request key and choose together one answer",
   }).pipe(Effect.provide(layer));
 });
 
-it.effect("forgets a request key an hour after its first call", () => {
-  const { layer, calls } = placement({
+const busyHere = () =>
+  placement({
     here: load(0.9, 10),
     peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
   });
+
+it.effect("forgets a settled request key an hour after it settled", () => {
+  const { layer, calls } = busyHere();
   return Effect.gen(function* () {
-    yield* choose({ requestKey: "retry-safe" });
+    const first = yield* choose({ requestKey: "retry-safe" });
+    yield* (yield* HostPlacement.HostPlacement).settle("retry-safe", first);
     const probed = (yield* Ref.get(calls)).length;
     yield* TestClock.adjust("59 minutes");
     yield* choose({ requestKey: "retry-safe" });
     assert.equal((yield* Ref.get(calls)).length, probed);
     yield* TestClock.adjust("2 minutes");
     yield* choose({ requestKey: "retry-safe" });
+    assert.isAbove((yield* Ref.get(calls)).length, probed);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("keeps an answer whose launch has not settled, flagged, however long it takes", () => {
+  const { layer, calls } = busyHere();
+  return Effect.gen(function* () {
+    const first = yield* choose({ requestKey: "retry-safe" });
+    assert.isUndefined(Option.getOrUndefined(first)?.mayBeRunning);
+    const probed = (yield* Ref.get(calls)).length;
+    yield* TestClock.adjust("3 hours");
+    const again = yield* choose({ requestKey: "retry-safe" });
+    assert.equal(Option.getOrUndefined(again)?.link.environmentId, "box-2");
+    assert.isTrue(Option.getOrUndefined(again)?.mayBeRunning);
+    assert.equal((yield* Ref.get(calls)).length, probed);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "treats a launch that settled on the machine, or here, as no longer running there",
+  () => {
+    const { layer } = busyHere();
+    return Effect.gen(function* () {
+      const placement = yield* HostPlacement.HostPlacement;
+      const first = yield* choose({ requestKey: "ran" });
+      yield* placement.settle("ran", first);
+      const again = yield* choose({ requestKey: "ran" });
+      assert.equal(Option.getOrUndefined(again)?.link.environmentId, "box-2");
+      assert.isUndefined(Option.getOrUndefined(again)?.mayBeRunning);
+      yield* choose({ requestKey: "refused" });
+      yield* placement.settle("refused", Option.none());
+      assert.isTrue(Option.isNone(yield* choose({ requestKey: "refused" })));
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("keeps at most a thousand answers, dropping settled ones before unsettled ones", () => {
+  const { layer, calls } = placement({
+    here: load(0.9, 10),
+    // Cores enough that a thousand starts pending on it never make it the busier one.
+    peers: [{ environmentId: "box-2", resources: { ...load(0.1, 100), cpuCount: 4_096 } }],
+  });
+  return Effect.gen(function* () {
+    const placement = yield* HostPlacement.HostPlacement;
+    yield* choose({ requestKey: "settled" });
+    yield* placement.settle("settled", Option.none());
+    for (let key = 0; key < 1_000; key += 1) yield* choose({ requestKey: `unsettled-${key}` });
+    const probed = (yield* Ref.get(calls)).length;
+    yield* choose({ requestKey: "unsettled-0" });
+    assert.equal((yield* Ref.get(calls)).length, probed);
+    assert.isTrue(Option.isSome(yield* choose({ requestKey: "settled" })));
     assert.isAbove((yield* Ref.get(calls)).length, probed);
   }).pipe(Effect.provide(layer));
 });
