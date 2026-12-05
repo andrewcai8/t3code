@@ -3194,9 +3194,12 @@ describe("OrchestratorMcpService provider resolution", () => {
       readonly peers: ReadonlyArray<Peer>;
       /** How the machine there answers a task sent to it. */
       readonly remote?: OrchestratorMcpFailure;
+      /** The same, for the first task sent only: a later one is accepted. */
+      readonly remoteOnce?: OrchestratorMcpFailure;
     }) =>
       Effect.gen(function* () {
         const dispatched: Array<unknown> = [];
+        let recorded = 0;
         const sent: Array<{
           readonly input: Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1];
           readonly placed: Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[2];
@@ -3225,11 +3228,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 threadId === parentThreadId
                   ? (() => {
                       const parent = parentProjection(
-                        sent.length > 0 && input.remote === undefined
-                          ? [remoteTask]
-                          : dispatched.length > 0
-                            ? [localTask]
-                            : [],
+                        recorded > 0 ? [remoteTask] : dispatched.length > 0 ? [localTask] : [],
                       );
                       return {
                         ...parent,
@@ -3269,9 +3268,10 @@ describe("OrchestratorMcpService provider resolution", () => {
             delegate: (_scope, delegated, where) =>
               Effect.suspend(() => {
                 sent.push({ input: delegated, placed: where });
-                return input.remote === undefined
-                  ? Effect.succeed({ taskId })
-                  : Effect.fail(input.remote);
+                const refusal = input.remote ?? (sent.length === 1 ? input.remoteOnce : undefined);
+                if (refusal !== undefined) return Effect.fail(refusal);
+                recorded += 1;
+                return Effect.succeed({ taskId });
               }),
             runStatus: () => Effect.succeed("running"),
           }),
@@ -3298,10 +3298,11 @@ describe("OrchestratorMcpService provider resolution", () => {
       input: Partial<
         Parameters<OrchestratorMcpService.OrchestratorMcpService["Service"]["delegateTask"]>[1]
       > = {},
+      caller: McpInvocationScope = scope,
     ) =>
       Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        return yield* service.delegateTask(scope, {
+        return yield* service.delegateTask(caller, {
           task: "Change a and b together.",
           isolation: "worktree",
           mode: "async",
@@ -3375,15 +3376,89 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
-    it.effect("keeps a call with a request id here, since a retry cannot know where it went", () =>
+    it.effect("starts a call with a request id on a less loaded linked machine too", () =>
       Effect.gen(function* () {
         const harness = yield* placed({
           here: load(0.9, 10),
           peers: [{ environmentId: "box-2", resources: load(0.2, 100) }],
         });
+        yield* delegate({ clientRequestId: "fp5-owner-connector-runs" }).pipe(
+          Effect.provide(harness.service),
+        );
+        assert.deepEqual(harness.dispatched, []);
+        assert.equal(harness.sent.length, 1);
+        assert.equal(harness.sent[0]?.input.target.environmentId, "box-2");
+        assert.equal(harness.sent[0]?.input.clientRequestId, "fp5-owner-connector-runs");
+      }),
+    );
+
+    it.effect(
+      "sends a retry to the machine the first call chose, though another is now less busy",
+      () =>
+        Effect.gen(function* () {
+          // Two equal machines: a call placed afresh would avoid the one with a start pending.
+          const harness = yield* placed({
+            here: load(0.9, 10),
+            peers: [
+              { environmentId: "box-2", resources: load(0.1, 100) },
+              { environmentId: "box-3", resources: load(0.1, 100) },
+            ],
+            remoteOnce: new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "The linked environment stopped answering.",
+            }),
+          });
+          const first = yield* delegate({ clientRequestId: "retry-safe" }).pipe(
+            Effect.provide(harness.service),
+            Effect.flip,
+          );
+          assert.equal(first.code, "orchestration_error");
+          yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
+          // Both calls went to the box the first chose, which dedupes on the request id.
+          assert.deepEqual(
+            harness.sent.map((call) => call.input.target.environmentId),
+            ["box-2", "box-2"],
+          );
+          assert.deepEqual(harness.dispatched, []);
+        }),
+    );
+
+    it.effect("keeps a retry here when the first call started here", () =>
+      Effect.gen(function* () {
+        const harness = yield* placed({
+          here: load(0.1, 100),
+          peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
+        });
         yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
-        assert.equal(harness.dispatched.length, 1);
+        yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
+        // A fresh placement would now send it to the box, whose start is not pending.
         assert.deepEqual(harness.sent, []);
+        assert.equal(harness.dispatched.length, 2);
+        assert.equal(
+          (harness.dispatched[0] as { commandId: string }).commandId,
+          (harness.dispatched[1] as { commandId: string }).commandId,
+        );
+      }),
+    );
+
+    it.effect("places the same request id from two sessions on its own", () =>
+      Effect.gen(function* () {
+        const harness = yield* placed({
+          here: load(0.9, 10),
+          peers: [
+            { environmentId: "box-2", resources: load(0.1, 100) },
+            { environmentId: "box-3", resources: load(0.1, 100) },
+          ],
+        });
+        yield* delegate({ clientRequestId: "shared-id" }).pipe(Effect.provide(harness.service));
+        yield* delegate(
+          { clientRequestId: "shared-id" },
+          { ...scope, requestNamespace: "provider-session:another" },
+        ).pipe(Effect.provide(harness.service));
+        assert.deepEqual(
+          harness.sent.map((call) => call.input.target.environmentId),
+          ["box-2", "box-3"],
+        );
       }),
     );
 
