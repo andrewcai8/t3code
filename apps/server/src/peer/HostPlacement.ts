@@ -35,11 +35,6 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 /** How long a start counts against the machine it went to: its load takes about this long to show. */
 const PENDING_WINDOW_MS = Duration.toMillis(Duration.seconds(60));
 
-/**
- * How long a retry of a call that names a request key still goes where the first call went. The
- * first call's record answers a retry once it lands, so this only covers a launch whose record
- * has not: a call that failed after the machine may have started it, or is still running.
- */
 const REQUEST_KEY_MEMORY_MS = Duration.toMillis(Duration.hours(1));
 
 /**
@@ -106,10 +101,8 @@ const make = Effect.gen(function* () {
     ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly at: number }>
   >([]);
   const readings = yield* Ref.make<ReadonlyMap<string, Reading>>(new Map());
-  // The answer each request key got; `offer` is undefined when the chat started here. Entries
-  // older than REQUEST_KEY_MEMORY_MS go whenever a keyed call looks one up.
   const answers = yield* Ref.make<
-    ReadonlyMap<string, { readonly offer: HostOffer | undefined; readonly at: number }>
+    ReadonlyMap<string, { readonly offer: Option.Option<HostOffer>; readonly at: number }>
   >(new Map());
   // Listing links pings each one for its status, which takes seconds when one is down.
   const listing = yield* Ref.make<
@@ -321,14 +314,13 @@ const make = Effect.gen(function* () {
       const live = new Map([...stored].filter(([, kept]) => now - kept.at < REQUEST_KEY_MEMORY_MS));
       return [live.get(key), live];
     });
-    if (earlier !== undefined) return Option.fromNullishOr(earlier.offer);
-    const decided = Option.getOrUndefined(yield* decide(input));
-    // Calls that share a key and decided together keep the answer recorded first.
+    if (earlier !== undefined) return earlier.offer;
+    const decided = yield* decide(input);
     const kept = yield* Ref.modify(answers, (stored) => {
       const first = stored.get(key) ?? { offer: decided, at: now };
       return [first, new Map(stored).set(key, first)];
     });
-    return Option.fromNullishOr(kept.offer);
+    return kept.offer;
   });
 
   return { choose };

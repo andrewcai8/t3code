@@ -2504,7 +2504,15 @@ const make = Effect.gen(function* () {
     return yield* restore(readTask(scope, taskId, Option.isNone(waited), true));
   });
 
-  /** What a `delegate_task` call returns for a task already started: its state, or its result for `wait`. */
+  const recordedRemoteTaskId = Effect.fn("OrchestratorMcpService.recordedRemoteTaskId")(function* (
+    scope: McpThreadInvocationScope,
+    key: string,
+  ) {
+    const taskId = RemoteDelegation.recordedTaskId(scope, key);
+    const tasks = yield* loadTasks(scope.thread.threadId, [taskId]);
+    return tasks.find((task) => task.id === taskId && task.remoteChild !== undefined)?.id;
+  });
+
   const taskResult = (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
@@ -3277,19 +3285,14 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      // A first call placed on a linked machine recorded its task there, under a command of its
-      // own, and no receipt for this one; the record answers the retry.
       if (
         input.clientRequestId !== undefined &&
         input.isolation === "worktree" &&
         input.target?.environmentId === undefined &&
         !isRetryOfAcceptedDelegation
       ) {
-        const recordedId = RemoteDelegation.recordedTaskId(scope, key);
-        const recorded = (yield* loadTasks(scope.thread.threadId, [recordedId])).find(
-          (task) => task.id === recordedId && task.remoteChild !== undefined,
-        );
-        if (recorded !== undefined) return yield* taskResult(scope, recorded.id, input);
+        const recordedId = yield* recordedRemoteTaskId(scope, key);
+        if (recordedId !== undefined) return yield* taskResult(scope, recordedId, input);
       }
       const target = yield* resolveTargetRechecking({
         parent,
@@ -3397,10 +3400,6 @@ const make = Effect.gen(function* () {
           startFromOrigin: false,
         };
       }
-      // A child in a new worktree has no files here to stay for, so it starts on the least loaded
-      // linked machine unless the agent named one. A request id is placed once: a retry replays
-      // the task its first call recorded, else HostPlacement repeats its answer, so the retry
-      // reaches the machine that dedupes the launch on that id, or starts here under one command.
       if (baseCommitSha !== undefined && input.target?.environmentId === undefined) {
         const chosen = yield* hostPlacement.choose({
           projectId: parent.thread.projectId,

@@ -129,7 +129,6 @@ it.effect("gives a repeated request key the machine its first call got, here inc
     const first = yield* choose({ requestKey: "retry-safe" });
     const probed = (yield* Ref.get(calls)).length;
     const again = yield* choose({ requestKey: "retry-safe" });
-    // A pick made afresh would now avoid box-2, which has a start pending.
     assert.deepEqual(chosenIds([first, again]), ["box-2", "box-2"]);
     assert.equal((yield* Ref.get(calls)).length, probed);
     assert.deepEqual(chosenIds([yield* choose({ requestKey: "another" })]), ["box-3"]);
@@ -144,7 +143,6 @@ it.effect("keeps a start that stayed here with a repeated request key", () => {
   return Effect.gen(function* () {
     const first = yield* choose({ requestKey: "retry-safe" });
     const again = yield* choose({ requestKey: "retry-safe" });
-    // The tie went here; a pick made afresh would now go to box-2.
     assert.deepEqual(chosenIds([first, again]), ["here", "here"]);
     assert.deepEqual(chosenIds([yield* choose()]), ["box-2"]);
   }).pipe(Effect.provide(layer));

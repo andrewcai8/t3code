@@ -77,16 +77,11 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
 
-/** The command that records the task a call with this key sent to a linked machine, as `delegate` dispatches it. */
 const remoteDelegateCommandId = (scope: Pick<ThreadScope, "requestNamespace">, key: string) =>
   CommandId.make(
     `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(key)}`,
   );
 
-/**
- * The id of the task `delegate` records for a call with this key: the record's node id comes from
- * its command id, so a retry finds the task by reading it, without asking the machine again.
- */
 export const recordedTaskId = (scope: Pick<ThreadScope, "requestNamespace">, key: string): NodeId =>
   IdAllocator.derive.delegatedTaskNode({ commandId: remoteDelegateCommandId(scope, key) });
 

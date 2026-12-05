@@ -3194,9 +3194,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       readonly peers: ReadonlyArray<Peer>;
       /** How the machine there answers a task sent to it. */
       readonly remote?: OrchestratorMcpFailure;
-      /** The same, for the first task sent only: a later one is accepted. */
       readonly remoteOnce?: OrchestratorMcpFailure;
-      /** Request ids whose tasks an earlier run of this server already recorded as sent there. */
       readonly recordedBefore?: ReadonlyArray<string>;
     }) =>
       Effect.gen(function* () {
@@ -3408,7 +3406,6 @@ describe("OrchestratorMcpService provider resolution", () => {
       "sends a retry to the machine the first call chose, though another is now less busy",
       () =>
         Effect.gen(function* () {
-          // Two equal machines: a call placed afresh would avoid the one with a start pending.
           const harness = yield* placed({
             here: load(0.9, 10),
             peers: [
@@ -3426,7 +3423,6 @@ describe("OrchestratorMcpService provider resolution", () => {
           );
           assert.isTrue(isOrchestratorMcpFailure(first) && first.code === "orchestration_error");
           yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
-          // Both calls went to the box the first chose, which dedupes on the request id.
           assert.deepEqual(
             harness.sent.map((call) => call.input.target.environmentId),
             ["box-2", "box-2"],
@@ -3485,7 +3481,6 @@ describe("OrchestratorMcpService provider resolution", () => {
         });
         yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
         yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
-        // A fresh placement would now send it to the box, whose start is not pending.
         assert.deepEqual(harness.sent, []);
         assert.equal(harness.dispatched.length, 2);
         assert.equal(
