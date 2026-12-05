@@ -34,3 +34,38 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
   }
   return next;
 });
+
+// Git passes these shell-quoted entries to descendants of "git -c". Unlike
+// GIT_CONFIG_KEY_n, this variable survives the default Codex shell key filter.
+const maintenanceParameters = "'maintenance.auto=false' 'gc.auto=0'";
+
+export function agentGitEnvironment(
+  env: NodeJS.ProcessEnv,
+  platform = process.platform,
+): NodeJS.ProcessEnv {
+  const key = "GIT_CONFIG_PARAMETERS";
+  const keys =
+    platform === "win32"
+      ? Object.keys(env)
+          .filter((name) => name.toUpperCase() === key)
+          .sort()
+      : [key];
+  const current = env[keys[0] ?? key] ?? "";
+  const value =
+    current === maintenanceParameters || current.endsWith(" " + maintenanceParameters)
+      ? current
+      : current
+        ? current + " " + maintenanceParameters
+        : maintenanceParameters;
+  return { ...env, ...Object.fromEntries([...keys, key].map((name) => [name, value])) };
+}
+
+export const mergeAgentProcessEnvironment = Effect.fn(function* (
+  environment: ProviderInstanceEnvironment | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+) {
+  return agentGitEnvironment(
+    yield* mergeProviderInstanceEnvironment(environment, baseEnv),
+    yield* HostProcess.Platform,
+  );
+});

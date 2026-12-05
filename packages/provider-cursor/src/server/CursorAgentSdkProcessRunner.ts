@@ -1,3 +1,4 @@
+import { agentGitEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import type { AgentMessage, InteractionUpdate, RunResult, SteerAckOutcome } from "@cursor/sdk";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -169,11 +170,11 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           Effect.onError(() => teardownScope()),
           Effect.mapError((cause) => toRunnerError("worker.launch", cause)),
         );
-        const env: NodeJS.ProcessEnv = {
+        const env = agentGitEnvironment({
           ...hostEnvironment,
           ...launch.env,
           ELECTRON_RUN_AS_NODE: "1",
-        };
+        });
         const wrapped = yield* agentScope.wrap({
           command: launch.command,
           args: launch.args,
