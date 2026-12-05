@@ -141,6 +141,8 @@ const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
+/** A deletions sweep examines only deleted threads' worktrees; a full sweep applies every rule. */
+type SweepScope = "full" | "deletions";
 const isGitCommandError = Schema.is(GitCommandError);
 const errorCode = (error: PlatformError) =>
   error.cause instanceof Error && "code" in error.cause ? error.cause.code : undefined;
@@ -1446,6 +1448,7 @@ const make = Effect.gen(function* () {
     now: number,
     entries: StorageCleanupReportEntry[],
     trigger: StorageCleanupReport["trigger"],
+    scope: SweepScope,
   ) {
     if (
       !anyWorktreePolicy(serverSettings, worktreeCleanupEnabled) &&
@@ -1678,7 +1681,7 @@ const make = Effect.gen(function* () {
           group[0]!,
       ),
       ...deletedThreads.filter((_thread, index) => !groups.has(deletedKeys[index]!)),
-    ];
+    ].filter((thread) => scope === "full" || "workspaceRoot" in thread);
     for (const thread of candidates) {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings)) continue;
@@ -2236,14 +2239,15 @@ const make = Effect.gen(function* () {
         ),
       );
     }
-    yield* reportOrphanWorktrees(
-      roots,
-      yield* projectStore.list({ includeDeleted: true }),
-      serverSettings,
-      entries,
-      scratchRoot,
-      trigger,
-    );
+    if (scope === "full")
+      yield* reportOrphanWorktrees(
+        roots,
+        yield* projectStore.list({ includeDeleted: true }),
+        serverSettings,
+        entries,
+        scratchRoot,
+        trigger,
+      );
     return { waiting, kept };
   });
 
@@ -2612,7 +2616,8 @@ const make = Effect.gen(function* () {
   let deletions = 0;
   let sweptDeletions = 0;
   let lastSubagentPruneAt = 0;
-  // The last sweep's entries without the subagent rule, so a finished pass can restate its result.
+  // The last published entries, untruncated and without the subagent rule, so a deletions sweep can
+  // update them in place and a finished pass can restate its result.
   let lastSweep: {
     readonly trigger: StorageCleanupReport["trigger"];
     readonly startedAtMs: number;
@@ -2703,36 +2708,45 @@ const make = Effect.gen(function* () {
   );
   const sweep = Effect.fn("StorageCleanup.sweep")(function* (
     trigger: StorageCleanupReport["trigger"],
+    scope: SweepScope,
   ) {
     const deletionsAtStart = deletions;
     const now = yield* Clock.currentTimeMillis;
     const serverSettings = yield* settingsService.getSettings;
     const settings = serverSettings.storageCleanup;
     const entries: StorageCleanupReportEntry[] = [];
-    yield* cleanCheckpointRefs().pipe(
-      Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
-    );
-    yield* retryLeftovers(entries).pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          entries.push({
-            kind: "worktree",
-            outcome: "failed",
-            reason: `Could not read the record of leftover git metadata: ${cleanupFailureReason(error)}`,
-            path: leftoversPath,
-            projectPath: null,
-            threadId: null,
-            threadTitle: null,
-            bytes: null,
-            files: null,
-          });
-          yield* Effect.logWarning("storage cleanup could not read leftover git metadata", {
-            error,
-          });
-        }),
-      ),
-    );
-    const deletedWorktrees = yield* cleanWorktrees(serverSettings, now, entries, trigger).pipe(
+    if (scope === "full") {
+      yield* cleanCheckpointRefs().pipe(
+        Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
+      );
+      yield* retryLeftovers(entries).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            entries.push({
+              kind: "worktree",
+              outcome: "failed",
+              reason: `Could not read the record of leftover git metadata: ${cleanupFailureReason(error)}`,
+              path: leftoversPath,
+              projectPath: null,
+              threadId: null,
+              threadTitle: null,
+              bytes: null,
+              files: null,
+            });
+            yield* Effect.logWarning("storage cleanup could not read leftover git metadata", {
+              error,
+            });
+          }),
+        ),
+      );
+    }
+    const deletedWorktrees = yield* cleanWorktrees(
+      serverSettings,
+      now,
+      entries,
+      trigger,
+      scope,
+    ).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           entries.push({
@@ -2754,6 +2768,24 @@ const make = Effect.gen(function* () {
     deletedWorktreeWaits = deletedWorktrees.waiting;
     keptDeletedWorktrees = deletedWorktrees.kept;
     sweptDeletions = deletionsAtStart;
+    if (scope === "deletions") {
+      // The report keeps what the last sweep found; only the paths this pass examined change.
+      const examined = new Set(entries.map((entry) => entry.path));
+      lastSweep = {
+        trigger,
+        startedAtMs: now,
+        entries: [
+          ...(lastSweep?.entries ?? []).filter(
+            (entry) => entry.kind !== "worktree" || !examined.has(entry.path),
+          ),
+          ...entries,
+        ],
+      };
+      return yield* publishReport(trigger, now, [
+        ...lastSweep.entries,
+        ...(settings.subagentChatsAfterDays === null ? [] : [subagentChatsEntry()]),
+      ]);
+    }
     for (const category of [
       {
         kind: "browser-artifacts" as const,
@@ -2807,23 +2839,27 @@ const make = Effect.gen(function* () {
         ),
       );
     }
-    // Deletions request sweeps of their own, so only the hourly cadence or a manual run starts a pass.
+    lastSweep = { trigger, startedAtMs: now, entries: [...entries] };
+    // Deletions sweeps never start a pass, so only the hourly cadence or a manual run does.
     // The pass runs in its own fiber; this sweep reports where it stands and moves on.
     if (settings.subagentChatsAfterDays !== null) {
       if (trigger === "manual" || now - lastSubagentPruneAt >= SUBAGENT_PRUNE_INTERVAL_MS) {
         lastSubagentPruneAt = now;
         yield* requestSubagentPass;
       }
-      lastSweep = { trigger, startedAtMs: now, entries: [...entries] };
       entries.push(subagentChatsEntry());
     }
     return yield* publishReport(trigger, now, entries);
   });
-  const automaticSweepQueued = yield* Ref.make(false);
+  const pendingScope = yield* Ref.make<SweepScope | null>(null);
   const worker = yield* makeDrainableWorker(
     (completion: Deferred.Deferred<StorageCleanupReport, ServerSettingsError> | undefined) =>
-      (completion === undefined ? Ref.set(automaticSweepQueued, false) : Effect.void).pipe(
-        Effect.andThen(sweep(completion === undefined ? "automatic" : "manual")),
+      (completion === undefined
+        ? Ref.getAndSet(pendingScope, null).pipe(
+            Effect.flatMap((scope) => sweep("automatic", scope ?? "full")),
+          )
+        : sweep("manual", "full")
+      ).pipe(
         Effect.exit,
         Effect.flatMap((exit) =>
           completion === undefined
@@ -2837,9 +2873,12 @@ const make = Effect.gen(function* () {
         ),
       ),
   );
-  const requestSweep = Ref.getAndSet(automaticSweepQueued, true).pipe(
-    Effect.flatMap((queued) => (queued ? Effect.void : worker.enqueue(undefined))),
-  );
+  // At most one automatic sweep waits; a full request outranks a deletions one.
+  const requestSweep = (scope: SweepScope) =>
+    Ref.modify(pendingScope, (pending): readonly [boolean, SweepScope] => [
+      pending === null,
+      pending === "full" ? pending : scope,
+    ]).pipe(Effect.flatMap((idle) => (idle ? worker.enqueue(undefined) : Effect.void)));
   const runNow = Effect.gen(function* () {
     const completion = yield* Deferred.make<StorageCleanupReport, ServerSettingsError>();
     yield* worker.enqueue(completion);
@@ -2860,7 +2899,7 @@ const make = Effect.gen(function* () {
     const parkedWork = yield* ParkedWork;
     if (parkedWork !== undefined) yield* FiberSet.add(parkedWork, passFiber);
     yield* forkParked(
-      requestSweep.pipe(
+      requestSweep("full").pipe(
         Effect.andThen(worker.drain),
         Effect.repeat(Schedule.spaced("1 hour")),
         Effect.asVoid,
@@ -2875,7 +2914,7 @@ const make = Effect.gen(function* () {
         )
           return Effect.void;
         lastSettings = settings;
-        return requestSweep;
+        return requestSweep("full");
       }),
     );
     yield* forkParked(
@@ -2895,13 +2934,12 @@ const make = Effect.gen(function* () {
           )
             return Effect.void;
         }
-        if (event.type === "thread.deleted") return requestSweep;
         if (!anyWorktreePolicy(lastSettings, (rules) => rules.worktreeOnDelete)) return Effect.void;
         return event.type === "provider-session.updated" && event.payload.status === "error"
           ? providerSessions
               .isLive(event.payload.id)
-              .pipe(Effect.flatMap((live) => (live ? Effect.void : requestSweep)))
-          : requestSweep;
+              .pipe(Effect.flatMap((live) => (live ? Effect.void : requestSweep("deletions"))))
+          : requestSweep("deletions");
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Storage cleanup event stream failed", { cause }),
