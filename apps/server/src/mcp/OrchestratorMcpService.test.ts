@@ -3194,7 +3194,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       readonly peers: ReadonlyArray<Peer>;
       /** How the machine there answers a task sent to it. */
       readonly remote?: OrchestratorMcpFailure;
-      readonly remoteOnce?: OrchestratorMcpFailure;
+      readonly replies?: ReadonlyArray<OrchestratorMcpFailure | undefined>;
       readonly recordedBefore?: ReadonlyArray<string>;
     }) =>
       Effect.gen(function* () {
@@ -3274,7 +3274,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             delegate: (caller, delegated, where) =>
               Effect.suspend(() => {
                 sent.push({ input: delegated, placed: where });
-                const refusal = input.remote ?? (sent.length === 1 ? input.remoteOnce : undefined);
+                const refusal = input.remote ?? input.replies?.[sent.length - 1];
                 if (refusal !== undefined) return Effect.fail(refusal);
                 const recordedId =
                   delegated.clientRequestId === undefined
@@ -3412,10 +3412,12 @@ describe("OrchestratorMcpService provider resolution", () => {
               { environmentId: "box-2", resources: load(0.1, 100) },
               { environmentId: "box-3", resources: load(0.1, 100) },
             ],
-            remoteOnce: new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: "The linked environment stopped answering.",
-            }),
+            replies: [
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "The linked environment stopped answering.",
+              }),
+            ],
           });
           const first = yield* delegate({ clientRequestId: "retry-safe" }).pipe(
             Effect.provide(harness.service),
@@ -3428,6 +3430,94 @@ describe("OrchestratorMcpService provider resolution", () => {
             ["box-2", "box-2"],
           );
           assert.deepEqual(harness.dispatched, []);
+        }),
+    );
+
+    it.effect(
+      "fails a retry rather than start here when the machine that may run the first call refuses it",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* placed({
+            here: load(0.9, 10),
+            peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
+            replies: [
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "The linked environment stopped answering.",
+              }),
+              new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: "Linked environments are turned off.",
+              }),
+            ],
+          });
+          yield* delegate({ clientRequestId: "retry-safe" }).pipe(
+            Effect.provide(harness.service),
+            Effect.flip,
+          );
+          const retry = yield* delegate({ clientRequestId: "retry-safe" }).pipe(
+            Effect.provide(harness.service),
+            Effect.flip,
+          );
+          assert.isTrue(isOrchestratorMcpFailure(retry));
+          assert.include(retry.message, "may already be running in box-2");
+          assert.deepEqual(harness.dispatched, []);
+          assert.equal(harness.sent.length, 2);
+        }),
+    );
+
+    it.effect("sends a retry to the machine that may run the first call, however long after", () =>
+      Effect.gen(function* () {
+        let boxIsBusy = false;
+        const harness = yield* placed({
+          here: load(0.9, 10),
+          peers: [
+            {
+              environmentId: "box-2",
+              resources: () => (boxIsBusy ? load(0.9, 10) : load(0.1, 100)),
+            },
+            { environmentId: "box-3", resources: load(0.5, 60) },
+          ],
+          replies: [
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "The linked environment stopped answering.",
+            }),
+          ],
+        });
+        yield* delegate({ clientRequestId: "retry-safe" }).pipe(
+          Effect.provide(harness.service),
+          Effect.flip,
+        );
+        boxIsBusy = true;
+        yield* TestClock.adjust("3 hours");
+        yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
+        assert.deepEqual(
+          harness.sent.map((call) => call.input.target.environmentId),
+          ["box-2", "box-2"],
+        );
+        assert.deepEqual(harness.dispatched, []);
+      }),
+    );
+
+    it.effect(
+      "keeps a retry here once the machine refused the first call and it started here",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* placed({
+            here: load(0.9, 10),
+            peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
+            replies: [
+              new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "Pass a branch, tag, or commit that exists there",
+              }),
+            ],
+          });
+          yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
+          yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
+          assert.equal(harness.sent.length, 1);
+          assert.equal(harness.dispatched.length, 2);
         }),
     );
 
