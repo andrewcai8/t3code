@@ -3196,10 +3196,14 @@ describe("OrchestratorMcpService provider resolution", () => {
       readonly remote?: OrchestratorMcpFailure;
       /** The same, for the first task sent only: a later one is accepted. */
       readonly remoteOnce?: OrchestratorMcpFailure;
+      /** Request ids whose tasks an earlier run of this server already recorded as sent there. */
+      readonly recordedBefore?: ReadonlyArray<string>;
     }) =>
       Effect.gen(function* () {
         const dispatched: Array<unknown> = [];
-        let recorded = 0;
+        const recorded = (input.recordedBefore ?? []).map((key) =>
+          RemoteDelegation.recordedTaskId(scope, key),
+        );
         const sent: Array<{
           readonly input: Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1];
           readonly placed: Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[2];
@@ -3228,7 +3232,11 @@ describe("OrchestratorMcpService provider resolution", () => {
                 threadId === parentThreadId
                   ? (() => {
                       const parent = parentProjection(
-                        recorded > 0 ? [remoteTask] : dispatched.length > 0 ? [localTask] : [],
+                        recorded.length > 0
+                          ? recorded.map((id) => ({ ...remoteTask, id }))
+                          : dispatched.length > 0
+                            ? [localTask]
+                            : [],
                       );
                       return {
                         ...parent,
@@ -3265,13 +3273,17 @@ describe("OrchestratorMcpService provider resolution", () => {
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({
-            delegate: (_scope, delegated, where) =>
+            delegate: (caller, delegated, where) =>
               Effect.suspend(() => {
                 sent.push({ input: delegated, placed: where });
                 const refusal = input.remote ?? (sent.length === 1 ? input.remoteOnce : undefined);
                 if (refusal !== undefined) return Effect.fail(refusal);
-                recorded += 1;
-                return Effect.succeed({ taskId });
+                const recordedId =
+                  delegated.clientRequestId === undefined
+                    ? taskId
+                    : RemoteDelegation.recordedTaskId(caller, delegated.clientRequestId);
+                recorded.push(recordedId);
+                return Effect.succeed({ taskId: recordedId });
               }),
             runStatus: () => Effect.succeed("running"),
           }),
@@ -3412,7 +3424,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Effect.provide(harness.service),
             Effect.flip,
           );
-          assert.equal(first.code, "orchestration_error");
+          assert.isTrue(isOrchestratorMcpFailure(first) && first.code === "orchestration_error");
           yield* delegate({ clientRequestId: "retry-safe" }).pipe(Effect.provide(harness.service));
           // Both calls went to the box the first chose, which dedupes on the request id.
           assert.deepEqual(
@@ -3421,6 +3433,48 @@ describe("OrchestratorMcpService provider resolution", () => {
           );
           assert.deepEqual(harness.dispatched, []);
         }),
+    );
+
+    it.effect(
+      "answers a retry from the task its first call recorded, not by asking a machine",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* placed({
+            here: load(0.9, 10),
+            peers: [
+              { environmentId: "box-2", resources: load(0.1, 100) },
+              { environmentId: "box-3", resources: load(0.1, 100) },
+            ],
+          });
+          const first = yield* delegate({ clientRequestId: "retry-safe" }).pipe(
+            Effect.provide(harness.service),
+          );
+          const probed = (yield* Ref.get(harness.probes)).length;
+          const retry = yield* delegate({ clientRequestId: "retry-safe" }).pipe(
+            Effect.provide(harness.service),
+          );
+          assert.equal(retry.taskId, first.taskId);
+          assert.equal(harness.sent.length, 1);
+          assert.deepEqual(harness.dispatched, []);
+          assert.equal((yield* Ref.get(harness.probes)).length, probed);
+        }),
+    );
+
+    it.effect("answers a retry from a task recorded before this server started", () =>
+      Effect.gen(function* () {
+        const harness = yield* placed({
+          here: load(0.1, 110),
+          peers: [{ environmentId: "box-2", resources: load(0.7, 40) }],
+          recordedBefore: ["retry-safe"],
+        });
+        const retry = yield* delegate({ clientRequestId: "retry-safe" }).pipe(
+          Effect.provide(harness.service),
+        );
+        assert.equal(retry.taskId, RemoteDelegation.recordedTaskId(scope, "retry-safe"));
+        assert.deepEqual(harness.dispatched, []);
+        assert.deepEqual(harness.sent, []);
+        assert.deepEqual(yield* Ref.get(harness.probes), []);
+      }),
     );
 
     it.effect("keeps a retry here when the first call started here", () =>

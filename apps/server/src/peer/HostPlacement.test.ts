@@ -117,6 +117,74 @@ it.effect("stops counting a pick against its machine after a minute", () => {
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("gives a repeated request key the machine its first call got, here included", () => {
+  const { layer, calls } = placement({
+    here: load(0.9, 10),
+    peers: [
+      { environmentId: "box-2", resources: load(0.1, 100) },
+      { environmentId: "box-3", resources: load(0.1, 100) },
+    ],
+  });
+  return Effect.gen(function* () {
+    const first = yield* choose({ requestKey: "retry-safe" });
+    const probed = (yield* Ref.get(calls)).length;
+    const again = yield* choose({ requestKey: "retry-safe" });
+    // A pick made afresh would now avoid box-2, which has a start pending.
+    assert.deepEqual(chosenIds([first, again]), ["box-2", "box-2"]);
+    assert.equal((yield* Ref.get(calls)).length, probed);
+    assert.deepEqual(chosenIds([yield* choose({ requestKey: "another" })]), ["box-3"]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("keeps a start that stayed here with a repeated request key", () => {
+  const { layer } = placement({
+    here: load(0.1, 100),
+    peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
+  });
+  return Effect.gen(function* () {
+    const first = yield* choose({ requestKey: "retry-safe" });
+    const again = yield* choose({ requestKey: "retry-safe" });
+    // The tie went here; a pick made afresh would now go to box-2.
+    assert.deepEqual(chosenIds([first, again]), ["here", "here"]);
+    assert.deepEqual(chosenIds([yield* choose()]), ["box-2"]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("gives calls that share a request key and choose together one answer", () => {
+  const { layer } = placement({
+    here: load(0.1, 100),
+    peers: [
+      { environmentId: "box-2", resources: load(0.1, 100) },
+      { environmentId: "box-3", resources: load(0.1, 100) },
+    ],
+  });
+  return Effect.gen(function* () {
+    const picks = yield* Effect.all(
+      [choose({ requestKey: "retry-safe" }), choose({ requestKey: "retry-safe" })],
+      { concurrency: "unbounded" },
+    );
+    const [one, other] = chosenIds(picks);
+    assert.equal(one, other);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("forgets a request key an hour after its first call", () => {
+  const { layer, calls } = placement({
+    here: load(0.9, 10),
+    peers: [{ environmentId: "box-2", resources: load(0.1, 100) }],
+  });
+  return Effect.gen(function* () {
+    yield* choose({ requestKey: "retry-safe" });
+    const probed = (yield* Ref.get(calls)).length;
+    yield* TestClock.adjust("59 minutes");
+    yield* choose({ requestKey: "retry-safe" });
+    assert.equal((yield* Ref.get(calls)).length, probed);
+    yield* TestClock.adjust("2 minutes");
+    yield* choose({ requestKey: "retry-safe" });
+    assert.isAbove((yield* Ref.get(calls)).length, probed);
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect("leaves out machines that cannot take the chat, and starts here if none can", () => {
   const { layer, calls } = placement({
     here: load(0.9, 10),

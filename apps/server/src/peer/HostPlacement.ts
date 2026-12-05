@@ -36,6 +36,13 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 const PENDING_WINDOW_MS = Duration.toMillis(Duration.seconds(60));
 
 /**
+ * How long a retry of a call that names a request key still goes where the first call went. The
+ * first call's record answers a retry once it lands, so this only covers a launch whose record
+ * has not: a call that failed after the machine may have started it, or is still running.
+ */
+const REQUEST_KEY_MEMORY_MS = Duration.toMillis(Duration.hours(1));
+
+/**
  * Whether a failed launch may still have started the chat there. Transport trouble and server
  * errors come back as `orchestration_error`; every other code is a refusal that started nothing.
  */
@@ -65,13 +72,18 @@ export interface PlacementRequest {
   readonly probeTimeout: Duration.Duration;
   /** A machine probed, or the link list read, within this long ago is not asked again; the answer stands. */
   readonly reuseProbesFor: Duration.Duration;
+  /**
+   * Names the call that asks, scoped to its caller. A call that repeats a key gets the answer the
+   * first one got, a machine or this one, so a retry cannot start a second chat elsewhere.
+   */
+  readonly requestKey?: string;
 }
 
 /**
  * Picks the machine for a chat that could start on any linked one. Scheduled fires and delegated
  * children share one pending-starts count, so they do not herd onto one machine. It returns the
  * linked machine, or nothing when the chat should start here, and never fails: a probe that fails
- * or times out leaves that machine out.
+ * or times out leaves that machine out. A `requestKey`'s answer lives in memory for an hour.
  */
 export class HostPlacement extends Context.Reference<{
   readonly choose: (input: PlacementRequest) => Effect.Effect<Option.Option<HostOffer>>;
@@ -94,6 +106,11 @@ const make = Effect.gen(function* () {
     ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly at: number }>
   >([]);
   const readings = yield* Ref.make<ReadonlyMap<string, Reading>>(new Map());
+  // The answer each request key got; `offer` is undefined when the chat started here. Entries
+  // older than REQUEST_KEY_MEMORY_MS go whenever a keyed call looks one up.
+  const answers = yield* Ref.make<
+    ReadonlyMap<string, { readonly offer: HostOffer | undefined; readonly at: number }>
+  >(new Map());
   // Listing links pings each one for its status, which takes seconds when one is down.
   const listing = yield* Ref.make<
     { readonly links: ReadonlyArray<PeerLinkSummary>; readonly at: number } | undefined
@@ -216,7 +233,7 @@ const make = Effect.gen(function* () {
     return fresh;
   });
 
-  const choose = Effect.fn("HostPlacement.choose")(
+  const decide = Effect.fn("HostPlacement.decide")(
     function* (input: PlacementRequest) {
       if (!(yield* links.enabled)) return Option.none<HostOffer>();
       const usable = (yield* listLinks(input.reuseProbesFor)).filter(
@@ -295,6 +312,24 @@ const make = Effect.gen(function* () {
         ),
       ),
   );
+
+  const choose = Effect.fn("HostPlacement.choose")(function* (input: PlacementRequest) {
+    const key = input.requestKey;
+    if (key === undefined) return yield* decide(input);
+    const now = yield* Clock.currentTimeMillis;
+    const earlier = yield* Ref.modify(answers, (stored) => {
+      const live = new Map([...stored].filter(([, kept]) => now - kept.at < REQUEST_KEY_MEMORY_MS));
+      return [live.get(key), live];
+    });
+    if (earlier !== undefined) return Option.fromNullishOr(earlier.offer);
+    const decided = Option.getOrUndefined(yield* decide(input));
+    // Calls that share a key and decided together keep the answer recorded first.
+    const kept = yield* Ref.modify(answers, (stored) => {
+      const first = stored.get(key) ?? { offer: decided, at: now };
+      return [first, new Map(stored).set(key, first)];
+    });
+    return Option.fromNullishOr(kept.offer);
+  });
 
   return { choose };
 });

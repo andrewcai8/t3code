@@ -2504,6 +2504,16 @@ const make = Effect.gen(function* () {
     return yield* restore(readTask(scope, taskId, Option.isNone(waited), true));
   });
 
+  /** What a `delegate_task` call returns for a task already started: its state, or its result for `wait`. */
+  const taskResult = (
+    scope: McpThreadInvocationScope,
+    taskId: NodeId,
+    input: Pick<OrchestratorMcpDelegateTaskInput, "mode" | "timeoutMs">,
+  ) =>
+    input.mode === "wait"
+      ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+      : readTask(scope, taskId, false, true);
+
   /**
    * A task that runs in a linked environment, answered from its row here:
    * the follower records its result once its thread there ends.
@@ -3234,9 +3244,7 @@ const make = Effect.gen(function* () {
           ...(title === undefined ? {} : { title }),
           target: { ...input.target, environmentId },
         });
-        return yield* input.mode === "wait"
-          ? awaitTask(scope, taskId, taskId, input.timeoutMs)
-          : readTask(scope, taskId, false, true);
+        return yield* taskResult(scope, taskId, input);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
       if (
@@ -3269,6 +3277,20 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      // A first call placed on a linked machine recorded its task there, under a command of its
+      // own, and no receipt for this one; the record answers the retry.
+      if (
+        input.clientRequestId !== undefined &&
+        input.isolation === "worktree" &&
+        input.target?.environmentId === undefined &&
+        !isRetryOfAcceptedDelegation
+      ) {
+        const recordedId = RemoteDelegation.recordedTaskId(scope, key);
+        const recorded = (yield* loadTasks(scope.thread.threadId, [recordedId])).find(
+          (task) => task.id === recordedId && task.remoteChild !== undefined,
+        );
+        if (recorded !== undefined) return yield* taskResult(scope, recorded.id, input);
+      }
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
@@ -3375,14 +3397,11 @@ const make = Effect.gen(function* () {
           startFromOrigin: false,
         };
       }
-      // A child in a new worktree has no files here to stay for, so it starts on the least
-      // loaded linked machine unless the agent named one. A retry with a request id could not
-      // tell whether the first call placed it elsewhere, so it keeps the machine it names.
-      if (
-        baseCommitSha !== undefined &&
-        input.target?.environmentId === undefined &&
-        input.clientRequestId === undefined
-      ) {
+      // A child in a new worktree has no files here to stay for, so it starts on the least loaded
+      // linked machine unless the agent named one. A request id is placed once: a retry replays
+      // the task its first call recorded, else HostPlacement repeats its answer, so the retry
+      // reaches the machine that dedupes the launch on that id, or starts here under one command.
+      if (baseCommitSha !== undefined && input.target?.environmentId === undefined) {
         const chosen = yield* hostPlacement.choose({
           projectId: parent.thread.projectId,
           instanceId: target.modelSelection.instanceId,
@@ -3390,6 +3409,7 @@ const make = Effect.gen(function* () {
           interactionMode,
           probeTimeout: PLACEMENT_PROBE_TIMEOUT,
           reuseProbesFor: PLACEMENT_REUSE_PROBES_FOR,
+          ...(input.clientRequestId === undefined ? {} : { requestKey: commandId }),
         });
         if (Option.isSome(chosen)) {
           const { link, projectId, instanceId } = chosen.value;
@@ -3425,12 +3445,7 @@ const make = Effect.gen(function* () {
                   }).pipe(Effect.as(Option.none<{ readonly taskId: NodeId }>())),
               ),
             );
-          if (Option.isSome(placed)) {
-            const { taskId } = placed.value;
-            return yield* input.mode === "wait"
-              ? awaitTask(scope, taskId, taskId, input.timeoutMs)
-              : readTask(scope, taskId, false, true);
-          }
+          if (Option.isSome(placed)) return yield* taskResult(scope, placed.value.taskId, input);
         }
       }
       const parentNodeId = parentRun.rootNodeId;
