@@ -222,7 +222,7 @@ interface AntigravityProviderOptions {
   /** Republishes the snapshot when something `stampIdentity` reads besides the draft changes. */
   readonly snapshotInputChanges?: Stream.Stream<unknown>;
   readonly auth?: { readonly type: string; readonly label: string };
-  /** The signed-in Google account's email, read each time a session starts. */
+  /** The signed-in Google account's email, read when a session starts and with each quota read. */
   readonly accountEmail?: Effect.Effect<string | undefined>;
   /** Modes the last session advertised, saved because initialize alone does not report them. */
   readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
@@ -346,12 +346,16 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     lastUsageReadAt = now;
     yield* FiberHandle.run(
       usageRead,
-      options.probeUsage.pipe(
-        Effect.flatMap((probed) =>
+      Effect.all([
+        options.probeUsage,
+        options.accountEmail ? options.accountEmail : Effect.undefined,
+      ]).pipe(
+        Effect.flatMap(([probed, email]) =>
           SubscriptionRef.update(metadata, (state) => ({
             ...state,
             draft: {
               ...state.draft,
+              auth: email ? { ...state.draft.auth, email } : state.draft.auth,
               usageLimits: resolveUsageLimitsAfterProbe({
                 published: state.draft.usageLimits,
                 probed,
