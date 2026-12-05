@@ -1454,9 +1454,10 @@ const make = Effect.gen(function* () {
       !anyWorktreePolicy(serverSettings, worktreeCleanupEnabled) &&
       serverSettings.storageCleanup.orphanWorktreeAfterDays === null
     )
-      return { waiting: false, kept: [] };
+      return { waiting: false, kept: [], examined: [] };
     let waiting = false;
     const kept: string[] = [];
+    const examined: string[] = [];
     const roots: Array<string> = [];
     // A git worktree's dev home is seeded from real data, so its threads and any
     // copied settings can point at the developer's real worktrees.
@@ -1683,9 +1684,10 @@ const make = Effect.gen(function* () {
       ...deletedThreads.filter((_thread, index) => !groups.has(deletedKeys[index]!)),
     ].filter((thread) => scope === "full" || "workspaceRoot" in thread);
     for (const thread of candidates) {
+      const worktreePath = path.resolve(thread.worktreePath!);
+      examined.push(worktreePath);
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings)) continue;
-      const worktreePath = path.resolve(thread.worktreePath!);
       const worktreeKey = yield* canonical(worktreePath);
       const worktreePaths = [worktreePath, worktreeKey];
       const group = groups.get(worktreeKey) ?? [];
@@ -2248,7 +2250,7 @@ const make = Effect.gen(function* () {
         scratchRoot,
         trigger,
       );
-    return { waiting, kept };
+    return { waiting, kept, examined };
   });
 
   // A deleted thread's base provider log is never rotated, so only its tombstone marks it as expired.
@@ -2617,7 +2619,7 @@ const make = Effect.gen(function* () {
   let sweptDeletions = 0;
   let lastSubagentPruneAt = 0;
   // The last published entries, untruncated and without the subagent rule, so a deletions sweep can
-  // update them in place and a finished pass can restate its result.
+  // carry the kept ones forward and a finished pass can restate its result.
   let lastSweep: {
     readonly trigger: StorageCleanupReport["trigger"];
     readonly startedAtMs: number;
@@ -2761,7 +2763,7 @@ const make = Effect.gen(function* () {
             files: null,
           });
           yield* Effect.logWarning("worktree cleanup failed", { error });
-          return { waiting: true, kept: [] };
+          return { waiting: true, kept: [], examined: [] };
         }),
       ),
     );
@@ -2769,14 +2771,19 @@ const make = Effect.gen(function* () {
     keptDeletedWorktrees = deletedWorktrees.kept;
     sweptDeletions = deletionsAtStart;
     if (scope === "deletions") {
-      // The report keeps what the last sweep found; only the paths this pass examined change.
-      const examined = new Set(entries.map((entry) => entry.path));
+      // Kept rows still describe the disk. Removals and failures belong to the run that made them,
+      // so the totals cover this pass alone, and a path it examined is restated by this pass.
+      const examined = new Set([
+        ...deletedWorktrees.examined,
+        ...entries.map((entry) => entry.path),
+      ]);
       lastSweep = {
         trigger,
         startedAtMs: now,
         entries: [
           ...(lastSweep?.entries ?? []).filter(
-            (entry) => entry.kind !== "worktree" || !examined.has(entry.path),
+            (entry) =>
+              entry.outcome === "kept" && (entry.kind !== "worktree" || !examined.has(entry.path)),
           ),
           ...entries,
         ],
@@ -2899,11 +2906,7 @@ const make = Effect.gen(function* () {
     const parkedWork = yield* ParkedWork;
     if (parkedWork !== undefined) yield* FiberSet.add(parkedWork, passFiber);
     yield* forkParked(
-      requestSweep("full").pipe(
-        Effect.andThen(worker.drain),
-        Effect.repeat(Schedule.spaced("1 hour")),
-        Effect.asVoid,
-      ),
+      requestSweep("full").pipe(Effect.repeat(Schedule.spaced("1 hour")), Effect.asVoid),
     );
     yield* forkParked(
       Stream.runForEach(changes, (settings) => {
