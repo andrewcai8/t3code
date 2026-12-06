@@ -32,7 +32,7 @@ index 8d4fbd9ac654d24110de00a3a50ed6b8668f8cb1..cebce918b00077ee7c7505bd80aead6f
      readonly currentPid: Effect.Effect<Option.Option<ProcessId>>;
  }>;
 diff --git a/dist/NodeChildProcessSpawner.js b/dist/NodeChildProcessSpawner.js
-index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..ef0fb67d80213bbebc95dd4df65240c8f38e3939 100644
+index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..9cd5c503db2f7d935f6f10b8f6787c42cf6f30ac 100644
 --- a/dist/NodeChildProcessSpawner.js
 +++ b/dist/NodeChildProcessSpawner.js
 @@ -103,14 +103,30 @@ const isProcessAlive = (command, childProcess) => {
@@ -78,20 +78,22 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..ef0fb67d80213bbebc95dd4df65240c8
    const fs = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
    const resolveWorkingDirectory = Effect.fnUntraced(function* (options) {
-@@ -240,6 +256,12 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
+@@ -240,6 +256,14 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
    const feedUnforwardedSink = (readable, stream, sink, pipeline) => Stream.run(stream, sink).pipe(Effect.catchCause(cause => Deferred.failCause(pipeline.failure, cause)), Effect.ensuring(Effect.sync(() => readable.unpipe().resume())), Effect.forkScoped, Effect.map(fiber => {
      pipeline.feeders.push(fiber);
    }));
-+  // Output nobody read backs up behind its pipe, so its socket never reaches EOF and never closes.
-+  const flushOutputs = childProcess => {
-+    childProcess.stdio.forEach((stream, fd) => {
-+      if (fd > 0 && stream?.readable) stream.unpipe().resume();
-+    });
++  // Nobody reads the output after release, and an unread pipe never reaches EOF, so close the sockets.
++  const closeOutputs = (childProcess, additionalFds) => {
++    const outputFds = additionalFds.flatMap(({
++      config,
++      fd
++    }) => typeof config === "object" && config.type !== "input" ? [fd] : []);
++    for (const fd of [1, 2, ...outputFds]) childProcess.stdio[fd]?.destroy();
 +  };
    const setupAdditionalFds = Effect.fnUntraced(function* (command, childProcess, additionalFds, pipeline, forwarded) {
      const inputFailure = pipeline.failure;
      if (additionalFds.length === 0) {
-@@ -418,7 +440,7 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
+@@ -418,7 +442,7 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
    const killProcessGroup = (command, childProcess, signal) => {
      if (globalThis.process.platform === "win32") {
        return Effect.callback(resume => {
@@ -100,18 +102,18 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..ef0fb67d80213bbebc95dd4df65240c8
            if (error) {
              resume(Effect.fail(toPlatformError("kill", toError(error), command)));
            } else {
-@@ -561,7 +583,9 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
+@@ -561,7 +585,9 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
            }, process.platform), halfOpen), ([childProcess, exitSignal], exit) => Effect.all([Scope.close(inputScope, exit), releaseProcess(childProcess, exitSignal)], {
              concurrency: "unbounded",
              discard: true
 -          }));
 +          }).pipe(Effect.ensuring(Effect.sync(() => {
-+            if (isReferenced) flushOutputs(childProcess);
++            if (isReferenced && childProcess.lost !== true) closeOutputs(childProcess, resolvedAdditionalFds);
 +          }))));
            const pid = ProcessId(childProcess.pid);
            if (ownsProcessGroup(cmd)) {
              childProcess.on("exit", code => {
-@@ -854,6 +878,7 @@ export class ProxyProcess extends /*#__PURE__*/Context.Service()("@effect/platfo
+@@ -854,6 +880,7 @@ export class ProxyProcess extends /*#__PURE__*/Context.Service()("@effect/platfo
   * @category layers
   * @since 4.1.6
   */
