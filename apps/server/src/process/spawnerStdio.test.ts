@@ -15,10 +15,9 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-// More than the sockets and streams between the child and a reader can hold.
-const OUTPUT_BYTES = 1_000_000;
+const MORE_THAN_THE_STREAM_BUFFERS_BYTES = 1_000_000;
+const NO_SUCH_PID = 2_147_483_647;
 
-/** A command that has written `OUTPUT_BYTES` to its piped stdout and exited. */
 const exitedCommand = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -28,12 +27,13 @@ const exitedCommand = Effect.gen(function* () {
     Effect.sync(() => NodeNet.createServer().listen(socketPath)),
     (server) => Effect.sync(() => server.close()),
   );
-  const accepted = NodeEvents.once(listener, "connection") as Promise<[NodeNet.Socket]>;
+  const accepted = NodeEvents.EventEmitter.once(listener, "connection") as Promise<
+    [NodeNet.Socket]
+  >;
   const writer = NodeNet.connect(socketPath);
   const [stdout] = yield* Effect.promise(() => accepted);
   const child = Object.assign(new NodeEvents.EventEmitter(), {
-    // No process has this ID, so nothing the spawner signals can reach one.
-    pid: 2_147_483_647,
+    pid: NO_SUCH_PID,
     exitCode: null,
     signalCode: null,
     stdin: null,
@@ -54,7 +54,7 @@ const exitedCommand = Effect.gen(function* () {
     stdout,
     spawner: Context.get(context, ChildProcessSpawner.ChildProcessSpawner),
     exit: () => {
-      writer.end(Buffer.alloc(OUTPUT_BYTES));
+      writer.end(Buffer.alloc(MORE_THAN_THE_STREAM_BUFFERS_BYTES));
       child.emit("exit", 0, null);
     },
   };
@@ -64,7 +64,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("spawner stdio"
   it.live("closes the stdout of a command whose output nobody read", () =>
     Effect.gen(function* () {
       const command = yield* exitedCommand;
-      const closed = NodeEvents.once(command.stdout, "close");
+      const closed = NodeEvents.EventEmitter.once(command.stdout, "close");
       yield* Effect.gen(function* () {
         const handle = yield* command.spawner.spawn(ChildProcess.make("fake"));
         command.exit();
@@ -88,7 +88,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("spawner stdio"
           (bytes, chunk) => bytes + chunk.length,
         );
       }).pipe(Effect.scoped);
-      expect(output).toBe(OUTPUT_BYTES);
+      expect(output).toBe(MORE_THAN_THE_STREAM_BUFFERS_BYTES);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
