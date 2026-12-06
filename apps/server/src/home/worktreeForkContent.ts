@@ -98,7 +98,6 @@ export const contentKey = Effect.fnUntraced(function* (
 const readArchive = async (archive: string, unpackedAt: (name: string) => string) => {
   const entries: Entries = new Map();
   const contentByName = new Map<string, string>();
-  // `pipe` would leave the file open once `source` is destroyed; `pipeline` closes both.
   const source = NodeStream.pipeline(
     NodeFS.createReadStream(archive),
     NodeZlib.createGunzip(),

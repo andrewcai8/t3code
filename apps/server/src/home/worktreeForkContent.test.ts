@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - a real tar and a real file descriptor table are the subject.
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -30,7 +30,6 @@ it.skipIf(!NodeFS.existsSync("/proc/self/fd"))(
         NodeChildProcess.execFileSync("tar", ["-czf", archive, "-C", dir, "src"]);
         const real = NodeFS.realpathSync(archive);
 
-        // The leak is a race on a small archive, so one call can pass by luck.
         for (let run = 0; run < 25; run += 1) yield* archiveKey(["input"], archive);
 
         expect(openFds(real)).toBe(0);
