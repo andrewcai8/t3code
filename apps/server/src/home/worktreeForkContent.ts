@@ -7,7 +7,6 @@
  * @module worktreeForkContent
  */
 import * as NodeCrypto from "node:crypto";
-import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
@@ -194,7 +193,7 @@ const readArchive = async (archive: string, unpackedAt: (name: string) => string
   } finally {
     source.destroy();
     file.destroy();
-    if (!file.closed) await NodeEvents.once(file, "close");
+    if (!file.closed) await new Promise<void>((resolve) => file.once("close", resolve));
   }
   return entries;
 };
