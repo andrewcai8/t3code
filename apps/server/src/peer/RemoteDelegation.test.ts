@@ -1463,14 +1463,15 @@ it.effect("a task named only by environment inherits the parent's model, within 
       // delegate_task no longer takes a runtimeMode. The tool layer names it instead of dropping it,
       // so a caller that still sends one learns the child inherits, and nothing launches.
       yield* Ref.set(thread.launchedWith, null);
-      const stale = yield* a.call("delegate_task", {
-        task: "Run the linter on the box.",
-        target: { environmentId: box.environmentId },
-        runtimeMode: "full-access",
-        clientRequestId: "stale-runtime-mode",
-      });
-      expect(stale.isError).toBe(true);
-      expect(JSON.stringify(stale.content)).toContain('Unknown argument \\"runtimeMode\\"');
+      const stale = yield* a
+        .call("delegate_task", {
+          task: "Run the linter on the box.",
+          target: { environmentId: box.environmentId },
+          runtimeMode: "full-access",
+          clientRequestId: "stale-runtime-mode",
+        })
+        .pipe(Effect.flip);
+      expect(stale.message).toContain('Unknown argument "runtimeMode"');
       expect(yield* Ref.get(thread.launchedWith)).toBeNull();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
