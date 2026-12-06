@@ -11069,7 +11069,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     // A wake continues the follow-up whose run started the held work, else the latest, while it
-    // is open, as it continues the original task.
+    // is open, as it continues the original task. A Monitor update continues only the follow-up
+    // awaiting a Monitor, never one that awaits other work or none.
+    const monitorUpdate = intake === "continues";
     const latestFollowupId =
       command.notification === undefined
         ? undefined
@@ -11080,7 +11082,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const workRunIds = new Set(
               records.providerThreads.flatMap((thread) =>
                 (thread.pendingBackgroundTasks ?? []).flatMap((task) =>
-                  task.runId !== undefined && backgroundWorkHoldsCompletion([task])
+                  task.runId !== undefined &&
+                  (!monitorUpdate || task.kind === "monitor") &&
+                  backgroundWorkHoldsCompletion([task])
                     ? [task.runId]
                     : [],
                 ),
@@ -11089,8 +11093,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const followups = records.runs
               .filter((row) => row.id !== run.id && row.delegatedTaskId !== undefined)
               .toSorted((a, b) => b.ordinal - a.ordinal);
-            return (followups.find((row) => workRunIds.has(row.id)) ?? followups[0])
-              ?.delegatedTaskId;
+            return (
+              followups.find((row) => workRunIds.has(row.id)) ??
+              (monitorUpdate ? undefined : followups[0])
+            )?.delegatedTaskId;
           });
     const parent = yield* projectionStore
       .getThreadRecords(parentThreadId, ["runs", "subagents"], {
@@ -11131,7 +11137,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return;
     }
-    if (intake === "continues") return;
+    if (monitorUpdate) return;
     const owner = followUpOwnerRun(parent.runs);
     if (owner === null || owner.rootNodeId === null) return;
     const ownerRecords = yield* projectionStore
