@@ -381,8 +381,9 @@ const make = Effect.gen(function* () {
   const pendingSettleScripts = yield* PendingSettleScripts.PendingSettleScripts;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const processRunner = yield* ProcessRunner.ProcessRunner;
   const processUse = yield* makeProcessUseProbe.pipe(
-    Effect.provideService(ProcessRunner.ProcessRunner, yield* ProcessRunner.ProcessRunner),
+    Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
   );
   const taskFolders = yield* TaskFolders.TaskFolders;
   const orphanSizes = new Map<string, number | null>();
@@ -724,10 +725,15 @@ const make = Effect.gen(function* () {
       }
       return result;
     });
+    const isBareRepository = Effect.fnUntraced(function* (directory: string) {
+      const names = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []));
+      const markers = new Set(names.map((name) => name.toLowerCase()));
+      return markers.has("head") && markers.has("objects") && markers.has("refs");
+    });
     const now = yield* Clock.currentTimeMillis;
     const reported = new Map<
       string,
-      { path: string; reason: string; linked: boolean; scratch: boolean }
+      { path: string; reason: string; linked: boolean; unregistered: boolean; scratch: boolean }
     >();
     const report = Effect.fnUntraced(
       function* (worktreePath: string, scratch = false) {
@@ -742,20 +748,22 @@ const make = Effect.gen(function* () {
         const modified = Option.getOrNull((yield* fs.stat(worktreePath)).mtime);
         if (modified !== null && modified.getTime() > now - ORPHAN_WORKTREE_GRACE_MS) return;
         const gitPath = path.join(worktreePath, ".git");
-        // A gitfile whose admin folder was pruned is a plain folder: Git fails in it.
-        const linked =
-          (yield* fs.exists(gitPath)) &&
-          (yield* isLinkedWorktree(worktreePath)) &&
-          !(yield* isDanglingGitfile(worktreePath, ".git"));
+        const hasGitEntry = yield* fs.exists(gitPath);
+        // A gitfile whose admin folder was pruned is an unregistered worktree: Git fails in it.
+        const unregistered = hasGitEntry && (yield* isDanglingGitfile(worktreePath, ".git"));
+        const linked = hasGitEntry && !unregistered && (yield* isLinkedWorktree(worktreePath));
         reported.set(key, {
           path: worktreePath,
           linked,
+          unregistered,
           scratch,
           reason: linked
             ? "No thread uses this worktree"
-            : scratch
-              ? "No thread uses this folder"
-              : "No thread uses this folder, and it isn't a git worktree",
+            : unregistered
+              ? "No thread uses this worktree, and Git no longer tracks it"
+              : scratch
+                ? "No thread uses this folder"
+                : "No thread uses this folder, and it isn't a git worktree",
         });
       },
       Effect.orElseSucceed(() => undefined),
@@ -812,6 +820,8 @@ const make = Effect.gen(function* () {
             if (yield* isLinkedWorktree(projectDirectory)) yield* report(projectDirectory);
             return;
           }
+          // Do not descend into a bare repository's objects/refs directories.
+          if (yield* isBareRepository(projectDirectory)) return;
           for (const worktreePath of yield* directories(projectDirectory, root)) {
             const nested = yield* nestedWorktrees(worktreePath, root);
             for (const target of nested.length > 0 ? nested : [worktreePath]) yield* report(target);
@@ -847,7 +857,7 @@ const make = Effect.gen(function* () {
       orphanSizes.delete(key);
       orphanSizes.set(key, Option.getOrUndefined(measured)?.bytes ?? bytes);
     }
-    for (const [key, { linked, scratch, ...found }] of reported) {
+    for (const [key, { linked, unregistered, scratch, ...found }] of reported) {
       const bytes = orphanSizes.get(key) ?? null;
       const orphan: StorageCleanupReportEntry = {
         ...found,
@@ -859,7 +869,7 @@ const make = Effect.gen(function* () {
         bytes,
         files: null,
       };
-      if (scratch || orphanAfterDays === null) {
+      if (scratch || (!linked && !unregistered) || orphanAfterDays === null) {
         entries.push(orphan);
         continue;
       }
@@ -1435,11 +1445,24 @@ const make = Effect.gen(function* () {
     return null;
   });
 
+  const directoryIdentity = Effect.fnUntraced(
+    function* (target: string) {
+      const stat = yield* Effect.tryPromise({
+        try: () => NodeFSP.lstat(target),
+        catch: (cause) => new WorktreeLstatError({ cause }),
+      });
+      if (!stat.isDirectory()) return null;
+      if (pathKey(yield* fs.realPath(target)) !== pathKey(target)) return null;
+      return { dev: stat.dev, ino: stat.ino };
+    },
+    Effect.orElseSucceed(() => null),
+  );
+
   /**
-   * Removes a linked worktree or plain folder no thread uses once nothing in it has changed
-   * for `afterDays`. A kept result says why in words that follow "but". A worktree's branch
-   * stays in its repository, so commits on it survive the removal. A plain folder that holds
-   * a repository stays.
+   * Removes a linked or unregistered git worktree no thread uses once nothing in it has changed
+   * for `afterDays`. A kept result says why in words that follow "but". A linked worktree's branch
+   * stays in its repository, so commits on it survive the removal. An unregistered worktree that
+   * holds a nested repository stays.
    */
   const removeOrphanWorktree = Effect.fn("StorageCleanup.removeOrphanWorktree")(function* (
     worktreePath: string,
@@ -1451,13 +1474,19 @@ const make = Effect.gen(function* () {
   ) {
     const keep = (reason: string) => ({ outcome: "kept" as const, reason });
     return yield* Effect.gen(function* () {
+      const initialIdentity = yield* directoryIdentity(worktreePath);
+      if (initialIdentity === null) return keep("its path changed before cleanup");
       if (yield* hasOpenTerminal(worktreePath)) return keep("it has an open terminal");
-      // The slow check goes first so the quick ones below are as fresh as possible when removal starts.
+      // The slow walks go first so process, terminal, and identity checks are fresh right before removal.
       const recent = yield* findRecentChange(worktreePath, now - afterDays * DAY_MS);
       if (recent.status === "recent")
         return keep(`something in it changed in the last ${afterDays} days`);
       if (recent.status === "unknown")
         return keep("its files could not all be checked for changes");
+      if (!linked) {
+        const inspection = yield* measureWorktreeBounded(worktreePath, "plain-folder");
+        if (inspection.reason !== null) return keep(inspection.reason);
+      }
       const use = yield* processUse(worktreePath);
       if (use.status === "busy") return keep(`a running process (${use.pid}) is using it`);
       if (use.status === "unknown") return keep(use.reason);
@@ -1473,9 +1502,6 @@ const make = Effect.gen(function* () {
           maxOutputBytes: 1024,
         });
         if (stranded.stdout.trim() !== "") return keep("it has commits that are not on any branch");
-      } else {
-        const inspection = yield* measureWorktreeBounded(worktreePath, "plain-folder");
-        if (inspection.reason !== null) return keep(inspection.reason);
       }
       const current = yield* settingsService.getSettings;
       if (
@@ -1492,6 +1518,13 @@ const make = Effect.gen(function* () {
         [...claimed].some((referenced) => inside(worktreePath, referenced))
       )
         return keep("a thread started using it during cleanup");
+      const currentIdentity = yield* directoryIdentity(worktreePath);
+      if (
+        currentIdentity === null ||
+        currentIdentity.dev !== initialIdentity.dev ||
+        currentIdentity.ino !== initialIdentity.ino
+      )
+        return keep("its path changed during cleanup");
       if (repository === null) {
         yield* fs.remove(worktreePath, { recursive: true });
       } else {
@@ -1502,7 +1535,7 @@ const make = Effect.gen(function* () {
       yield* Effect.logInfo("storage cleanup removed orphan worktree", { path: worktreePath });
       return {
         outcome: "removed" as const,
-        reason: `No thread uses this ${linked ? "worktree" : "folder"}, and nothing in it changed in the last ${afterDays} days`,
+        reason: `No thread uses this worktree, and nothing in it changed in the last ${afterDays} days`,
       };
     }).pipe((effect) => withWorkspaceLease(worktreePath, effect));
   });
@@ -2692,42 +2725,100 @@ const make = Effect.gen(function* () {
         // Listing only deleted scopes keeps live threads' refs, which can print far past
         // Git's output cap, out of every query.
         const owned = [...prefixes];
+        const isOwnedCheckpointRef = (ref: string) => {
+          const ordinalStart = ref.lastIndexOf("/") + 1;
+          return (
+            prefixes.has(ref.slice(0, ordinalStart)) &&
+            /^(0|[1-9]\d*)$/.test(ref.slice(ordinalStart))
+          );
+        };
+        const deleteCheckpointRefBatch = Effect.fnUntraced(function* (refs: ReadonlyArray<string>) {
+          yield* git.execute({
+            operation: "StorageCleanup.deleteCheckpointRefs",
+            cwd,
+            // Remove a symbolic checkpoint itself, never its branch/tag target.
+            args: ["update-ref", "--no-deref", "-z", "--stdin"],
+            stdin: refs.map((ref) => `delete ${ref}\0\0`).join(""),
+          });
+        });
         let refCount = 0;
         for (let start = 0; start < owned.length; start += CHECKPOINT_PREFIXES_PER_QUERY) {
           const patterns = owned
             .slice(start, start + CHECKPOINT_PREFIXES_PER_QUERY)
             .map((prefix) => prefix.slice(0, -1));
-          // Each page is deleted before the next listing, so the next one starts past it.
-          while (true) {
-            const result = yield* git.execute({
+          const listPage = (startAfter: string | null) =>
+            git.execute({
               operation: "StorageCleanup.listCheckpointRefs",
               cwd,
               args: [
                 "for-each-ref",
                 `--count=${CHECKPOINT_REFS_PER_PAGE}`,
+                ...(startAfter !== null ? [`--start-after=${startAfter}`] : []),
                 "--format=%(refname)",
                 ...patterns,
               ],
               maxOutputBytes: 16 * 1024 * 1024,
+              allowNonZeroExit: startAfter !== null,
             });
+          // Advance a cursor whenever rejected refs remain on a page so non-checkpoint refs
+          // under a deleted prefix cannot strand valid checkpoint refs behind them.
+          let cursor: string | null = null;
+          while (true) {
+            const result: Effect.Success<ReturnType<typeof listPage>> = yield* listPage(cursor);
+            if (result.exitCode !== 0) {
+              // Git < 2.47 rejects --start-after; stream stdout line-by-line instead of buffering.
+              const decoder = new TextDecoder();
+              let pending = "";
+              const matching: string[] = [];
+              const pushLine = (line: string) => {
+                if (line !== "" && isOwnedCheckpointRef(line)) matching.push(line);
+              };
+              const streamed = yield* processRunner.run({
+                command: "git",
+                args: ["-C", cwd, "for-each-ref", "--format=%(refname)", ...patterns],
+                cwd,
+                env: { GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+                outputMode: "truncate",
+                maxOutputBytes: 1,
+                onStdoutChunk: (chunk) => {
+                  pending += decoder.decode(chunk, { stream: true });
+                  let newline = pending.indexOf("\n");
+                  while (newline !== -1) {
+                    pushLine(pending.slice(0, newline).replace(/\r$/, ""));
+                    pending = pending.slice(newline + 1);
+                    newline = pending.indexOf("\n");
+                  }
+                },
+              });
+              pending += decoder.decode();
+              if (pending !== "") pushLine(pending.replace(/\r$/, ""));
+              if (streamed.code !== 0) {
+                return yield* new GitCommandError({
+                  operation: "StorageCleanup.listCheckpointRefs",
+                  command: "git for-each-ref",
+                  cwd,
+                  detail:
+                    streamed.stderr.trim().split(/\r?\n/)[0]?.slice(0, 1000) || "command failed",
+                });
+              }
+              for (let offset = 0; offset < matching.length; offset += CHECKPOINT_REFS_PER_PAGE) {
+                const batch = matching.slice(offset, offset + CHECKPOINT_REFS_PER_PAGE);
+                yield* deleteCheckpointRefBatch(batch);
+                refCount += batch.length;
+              }
+              break;
+            }
             const listed = result.stdout.split("\n").filter((ref) => ref !== "");
-            const refs = listed.filter((ref) => {
-              const ordinalStart = ref.lastIndexOf("/") + 1;
-              return (
-                prefixes.has(ref.slice(0, ordinalStart)) &&
-                /^(0|[1-9]\d*)$/.test(ref.slice(ordinalStart))
-              );
-            });
-            if (refs.length === 0) break;
-            yield* git.execute({
-              operation: "StorageCleanup.deleteCheckpointRefs",
-              cwd,
-              // Remove a symbolic checkpoint itself, never its branch/tag target.
-              args: ["update-ref", "--no-deref", "-z", "--stdin"],
-              stdin: refs.map((ref) => `delete ${ref}\0\0`).join(""),
-            });
-            refCount += refs.length;
+            if (listed.length === 0) break;
+            const refs = listed.filter(isOwnedCheckpointRef);
+            if (refs.length > 0) {
+              yield* deleteCheckpointRefBatch(refs);
+              refCount += refs.length;
+            }
             if (listed.length < CHECKPOINT_REFS_PER_PAGE) break;
+            if (refs.length < listed.length) {
+              cursor = listed.at(-1)!;
+            }
           }
         }
         if (refCount > 0)
