@@ -306,7 +306,7 @@ export function resolveWorktreeCleanup(
       worktreeOnMerge: false,
       worktreeOnDelete: false,
       worktreeUnchanged: false,
-      subagentWorktreeSettledAfterHours: null,
+      worktreeSubagentSettledAfterHours: null,
     };
   const {
     worktreeKeepWhen,
@@ -315,7 +315,7 @@ export function resolveWorktreeCleanup(
     worktreeOnMerge,
     worktreeOnDelete,
     worktreeUnchanged,
-    subagentWorktreeSettledAfterHours,
+    worktreeSubagentSettledAfterHours,
   } = settings.storageCleanup;
   return {
     worktreeKeepWhen,
@@ -324,6 +324,6 @@ export function resolveWorktreeCleanup(
     worktreeOnMerge,
     worktreeOnDelete,
     worktreeUnchanged,
-    subagentWorktreeSettledAfterHours,
+    worktreeSubagentSettledAfterHours,
   };
 }

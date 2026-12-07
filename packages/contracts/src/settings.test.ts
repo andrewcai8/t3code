@@ -52,7 +52,7 @@ describe("storage cleanup settings", () => {
       logsAfterDays: null,
       cloudMachinesAfterDays: 1,
       subagentChatsAfterDays: null,
-      subagentWorktreeSettledAfterHours: null,
+      worktreeSubagentSettledAfterHours: null,
     });
   });
 
@@ -69,7 +69,7 @@ describe("storage cleanup settings", () => {
       },
     });
     expect(settings.worktreeCleanup).toMatchObject({
-      rules: { worktreeKeepWhen: "uncommitted-changes", subagentWorktreeSettledAfterHours: null },
+      rules: { worktreeKeepWhen: "uncommitted-changes", worktreeSubagentSettledAfterHours: null },
     });
     expect(
       decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "tracked-changes" } }),
@@ -85,30 +85,30 @@ describe("storage cleanup settings", () => {
       worktreeOnMerge: false,
       worktreeOnDelete: false,
       worktreeUnchanged: false,
-      subagentWorktreeSettledAfterHours: hours,
+      worktreeSubagentSettledAfterHours: hours,
     });
     for (const hours of [0, 2, 8760]) {
       expect(
-        decodeServerSettings({ storageCleanup: { subagentWorktreeSettledAfterHours: hours } })
-          .storageCleanup.subagentWorktreeSettledAfterHours,
+        decodeServerSettings({ storageCleanup: { worktreeSubagentSettledAfterHours: hours } })
+          .storageCleanup.worktreeSubagentSettledAfterHours,
       ).toBe(hours);
       expect(
         decodeServerSettings({ worktreeCleanup: { mode: "custom", rules: rules(hours) } })
           .worktreeCleanup,
-      ).toMatchObject({ rules: { subagentWorktreeSettledAfterHours: hours } });
+      ).toMatchObject({ rules: { worktreeSubagentSettledAfterHours: hours } });
       expect(
         decodeServerSettingsPatch({
-          storageCleanup: { subagentWorktreeSettledAfterHours: hours },
-          worktreeCleanup: { mode: "custom", rules: { subagentWorktreeSettledAfterHours: hours } },
+          storageCleanup: { worktreeSubagentSettledAfterHours: hours },
+          worktreeCleanup: { mode: "custom", rules: { worktreeSubagentSettledAfterHours: hours } },
         }),
       ).toEqual({
-        storageCleanup: { subagentWorktreeSettledAfterHours: hours },
-        worktreeCleanup: { mode: "custom", rules: { subagentWorktreeSettledAfterHours: hours } },
+        storageCleanup: { worktreeSubagentSettledAfterHours: hours },
+        worktreeCleanup: { mode: "custom", rules: { worktreeSubagentSettledAfterHours: hours } },
       });
     }
     for (const hours of [-1, 1.5, 8761]) {
       expect(() =>
-        decodeServerSettingsPatch({ storageCleanup: { subagentWorktreeSettledAfterHours: hours } }),
+        decodeServerSettingsPatch({ storageCleanup: { worktreeSubagentSettledAfterHours: hours } }),
       ).toThrow();
       expect(() =>
         decodeServerSettings({ worktreeCleanup: { mode: "custom", rules: rules(hours) } }),

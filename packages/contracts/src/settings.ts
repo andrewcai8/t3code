@@ -1242,7 +1242,7 @@ export const WorktreeCleanupRules = Schema.Struct({
   worktreeOnMerge: Schema.Boolean,
   worktreeOnDelete: Schema.Boolean,
   worktreeUnchanged: Schema.Boolean,
-  subagentWorktreeSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
+  worktreeSubagentSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
 });
@@ -1457,7 +1457,7 @@ export const StorageCleanupSettings = Schema.Struct({
    * Hours a worktree whose threads are all settled subagents may sit before it is removed. Null
    * leaves it to the other rules.
    */
-  subagentWorktreeSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
+  worktreeSubagentSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
 });
@@ -2259,7 +2259,7 @@ export const ServerSettingsPatch = Schema.Struct({
             worktreeOnMerge: Schema.optionalKey(Schema.Boolean),
             worktreeOnDelete: Schema.optionalKey(Schema.Boolean),
             worktreeUnchanged: Schema.optionalKey(Schema.Boolean),
-            subagentWorktreeSettledAfterHours: Schema.optionalKey(
+            worktreeSubagentSettledAfterHours: Schema.optionalKey(
               SubagentSettledWorktreeRetentionHours,
             ),
           }),
@@ -2280,7 +2280,7 @@ export const ServerSettingsPatch = Schema.Struct({
       logsAfterDays: Schema.optionalKey(StorageRetentionDays),
       cloudMachinesAfterDays: Schema.optionalKey(StorageRetentionDays),
       subagentChatsAfterDays: Schema.optionalKey(StorageRetentionDays),
-      subagentWorktreeSettledAfterHours: Schema.optionalKey(SubagentSettledWorktreeRetentionHours),
+      worktreeSubagentSettledAfterHours: Schema.optionalKey(SubagentSettledWorktreeRetentionHours),
     }),
   ),
   worktreesDirectory: Schema.optionalKey(TrimmedString),

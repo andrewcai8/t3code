@@ -2364,7 +2364,7 @@ describe("settled subagent worktrees", () => {
     const fixture = yield* cleanupFixture({
       ...DEFAULT_SERVER_SETTINGS.storageCleanup,
       worktreeSettledAfterDays: 8,
-      subagentWorktreeSettledAfterHours: hours,
+      worktreeSubagentSettledAfterHours: hours,
     });
     const settled = { settledAt: at(-settledAgoMs), updatedAt: at(-settledAgoMs) };
     const parent = shell({
@@ -2431,6 +2431,39 @@ describe("settled subagent worktrees", () => {
       });
       expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe("edited\n");
     }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  it.effect(
+    "reports not settled when only the subagent rule is active on an unsettled subagent",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeSubagentSettledAfterHours: 2,
+        });
+        const parent = shell({ branch: null, worktreePath: null });
+        const child = shell({
+          id: ThreadId.make("child"),
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          settledAt: null,
+          lineage: {
+            parentThreadId: parent.id,
+            rootThreadId: parent.id,
+            relationshipToParent: "subagent",
+          },
+        });
+        fixture.setThreads([child, parent]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          threadId: child.id,
+          outcome: "kept",
+          reason: "Not settled",
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }).pipe(Effect.provide(cleanupTestLayer)),
   );
 });
 

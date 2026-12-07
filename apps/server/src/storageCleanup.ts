@@ -164,7 +164,7 @@ function cleanupFailureReason(error: { readonly message: string }) {
 const worktreeCleanupEnabled = (rules: WorktreeCleanupRules) =>
   rules.worktreeAfterDays !== null ||
   rules.worktreeSettledAfterDays !== null ||
-  rules.subagentWorktreeSettledAfterHours !== null ||
+  rules.worktreeSubagentSettledAfterHours !== null ||
   rules.worktreeOnMerge ||
   rules.worktreeOnDelete ||
   rules.worktreeUnchanged;
@@ -1856,9 +1856,11 @@ const make = Effect.gen(function* () {
             ? [DateTime.toEpochMillis(member.settledAt)]
             : [],
         );
+        const allSubagents =
+          !deleted && group.every((member) => member.lineage.relationshipToParent === "subagent");
         const subagentHours =
-          !deleted && subagentSettles.length === group.length
-            ? settings.subagentWorktreeSettledAfterHours
+          allSubagents && subagentSettles.length === group.length
+            ? settings.worktreeSubagentSettledAfterHours
             : null;
         const subagentSettledHours = Math.floor(
           (now - Math.max(activityAt, ...subagentSettles)) / HOUR_MS,
@@ -1888,7 +1890,8 @@ const make = Effect.gen(function* () {
                   ? "not merged"
                   : unchangedApplies
                     ? "has commits beyond the default branch"
-                    : settings.worktreeUnchanged
+                    : settings.worktreeUnchanged ||
+                        (allSubagents && settings.worktreeSubagentSettledAfterHours !== null)
                       ? "not settled"
                       : "no rules apply";
         // The merge and unchanged rules read Git, which a scratch folder does not have.
@@ -1896,7 +1899,8 @@ const make = Effect.gen(function* () {
           return keep(
             settings.worktreeAfterDays !== null ||
               settings.worktreeSettledAfterDays !== null ||
-              subagentHours !== null
+              subagentHours !== null ||
+              (allSubagents && settings.worktreeSubagentSettledAfterHours !== null)
               ? notDueReason
               : "no rules apply",
           );
