@@ -197,6 +197,25 @@ describe("chooseLoadBalancedEnvironment", () => {
     expect(choice).toBe("keeping-up");
   });
 
+  it("ignores non-finite disk bytes so NaN never poisons selection", () => {
+    const choice = chooseLoadBalancedEnvironment(
+      [
+        {
+          environmentId: "bad-disk",
+          resources: { ...host, loadAverage: 28, diskFreeBytes: Number.NaN, diskTotalBytes: 100 },
+          weight: 1,
+        },
+        {
+          environmentId: "healthy",
+          resources: { ...host, loadAverage: 4, ...disk(512, 1024) },
+          weight: 1,
+        },
+      ],
+      now,
+    );
+    expect(choice).toBe("healthy");
+  });
+
   it("never picks a host with no free cores over one with room", () => {
     const choice = chooseLoadBalancedEnvironment(
       [

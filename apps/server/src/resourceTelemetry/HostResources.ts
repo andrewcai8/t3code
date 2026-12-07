@@ -1168,6 +1168,12 @@ const make = Effect.fn("makeHostResources")(function* () {
       platform === "linux"
         ? psiAverage(yield* readFile("/proc/pressure/io"), "full", "avg60")
         : null;
+    const now = yield* Clock.currentTimeMillis;
+    const sampledBefore = yield* Ref.get(lastSampledAt);
+    const previousIo =
+      sampledBefore !== null && now - sampledBefore <= EPISODE_GAP_MS
+        ? (yield* Ref.get(levels)).io
+        : "none";
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
@@ -1178,9 +1184,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
       ...(disks.length > 0 ? { disks } : {}),
-      ...(ioFull === null
-        ? {}
-        : { ioPressureLevel: ioPsiLevel((yield* Ref.get(levels)).io, ioFull) }),
+      ...(ioFull === null ? {} : { ioPressureLevel: ioPsiLevel(previousIo, ioFull) }),
     };
   });
 

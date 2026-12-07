@@ -20,7 +20,15 @@ const GiB = 1024 ** 3;
 function diskRoom(resources: HostResourcesSnapshot): number {
   const freeBytes = resources.diskFreeBytes ?? null;
   const totalBytes = resources.diskTotalBytes ?? null;
-  if (freeBytes === null || totalBytes === null || totalBytes <= 0) return 1;
+  if (
+    freeBytes === null ||
+    totalBytes === null ||
+    !Number.isFinite(freeBytes) ||
+    !Number.isFinite(totalBytes) ||
+    totalBytes <= 0
+  ) {
+    return 1;
+  }
   const share = freeBytes / totalBytes;
   if (freeBytes < 5 * GiB || share < 0.03) return 0.01;
   return Math.min(1, share / 0.15, freeBytes / (20 * GiB));
@@ -79,7 +87,7 @@ export function chooseLoadBalancedEnvironment(
       memoryAvailable *
       diskRoom(resources) *
       IO_PRESSURE_FACTOR[resources.ioPressureLevel ?? "none"];
-    if (score <= 0) continue;
+    if (!Number.isFinite(score) || score <= 0) continue;
     const stays = alwaysOn !== false;
     if (stays === selectedStays ? score > bestScore : stays) {
       selected = environmentId;

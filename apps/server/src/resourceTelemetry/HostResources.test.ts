@@ -775,6 +775,24 @@ describe("HostResources pressure on Linux", () => {
     ),
   );
 
+  it.effect("drops stale IO hysteresis in read snapshots after pressure stops being watched", () =>
+    Effect.gen(function* () {
+      setup();
+      expect((yield* readPressure).io).toBe("elevated");
+      yield* TestClock.adjust("35 seconds");
+      expect((yield* read).ioPressureLevel).toBe("none");
+    }).pipe(
+      Effect.provide(
+        pressured({
+          "/proc/pressure/io": [
+            "some avg10=20.00 avg60=20.00\nfull avg10=15.00 avg60=15.00\n",
+            "some avg10=10.00 avg60=10.00\nfull avg10=6.00 avg60=6.00\n",
+          ],
+        }),
+      ),
+    ),
+  );
+
   it.effect("reports a nearly full disk with its free space", () =>
     Effect.gen(function* () {
       setup();
