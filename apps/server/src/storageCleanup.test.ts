@@ -806,7 +806,7 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
         operation: "cleanup-test.list-checkpoints",
         cwd: repo,
         args: ["for-each-ref", "--format=%(refname)", "refs/t3/"],
-        maxOutputBytes: 16 * 1024 * 1024,
+        maxOutputBytes: 64 * 1024 * 1024,
       })
       .pipe(Effect.map(({ stdout }) => stdout.trim().split("\n").filter(Boolean).sort()));
   return { ...fixture, sql, addThread, listRefs };
@@ -1295,14 +1295,36 @@ describe("checkpoint ref cleanup", () => {
   it.live("cleans many deleted checkpoint scopes without removing live refs", () =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, addThread, listRefs } = yield* checkpointCleanupFixture();
+        const { service, fs, repo, command, addThread, listRefs } =
+          yield* checkpointCleanupFixture();
         const retained = yield* addThread("active");
         // Each deleted thread has two owned ref prefixes; exceed the targeted query limit.
         for (let index = 0; index < 33; index++) {
           yield* addThread(`deleted-${index}`, { deleted: true });
         }
+        // Live refs whose names alone exceed 16 MiB, as in a busy monorepo, and a deleted
+        // thread that owns tens of thousands of refs.
+        const live = Array.from(
+          { length: 200_000 },
+          (_, index) =>
+            `refs/t3/orchestration-v2/checkpoints/${Base64Url.encode(`live-${index % 5_000}`.padEnd(32, "-"))}/ordinal/${Math.floor(index / 5_000)}`,
+        );
+        const head = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
+        const packed = [
+          ...live,
+          ...Array.from({ length: 25_000 }, (_, turn) =>
+            legacyCheckpointRef("deleted-0", turn + 1),
+          ),
+        ].toSorted();
+        yield* fs.writeFileString(
+          `${repo}/.git/packed-refs`,
+          `# pack-refs with: peeled fully-peeled sorted \n${packed.map((ref) => `${head} ${ref}\n`).join("")}`,
+        );
         yield* service.runNow;
-        expect(yield* listRefs()).toEqual(retained.toSorted());
+        const liveRefs = new Set(live);
+        const refs = yield* listRefs();
+        expect(refs.filter((ref) => !liveRefs.has(ref))).toEqual(retained.toSorted());
+        expect(refs.length).toBe(live.length + retained.length);
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
