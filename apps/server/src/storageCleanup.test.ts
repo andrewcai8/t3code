@@ -4152,17 +4152,17 @@ describe("orphan worktree removal", () => {
       return folder;
     });
 
-  it.live("removes an idle unregistered worktree whose git admin folder was pruned", () =>
+  it.live("lists an idle unregistered worktree without removing unverified contents", () =>
     runCleanupTest(
       Effect.gen(function* () {
         const fixture = yield* orphanFixture();
         const folder = yield* leftoverFolder(fixture, "unregistered");
         const report = yield* fixture.service.runNow;
         expect(report.entries.find((entry) => entry.path === folder)).toMatchObject({
-          outcome: "removed",
-          reason: "No thread uses this worktree, and nothing in it changed in the last 7 days",
+          outcome: "kept",
+          reason: "No thread uses this worktree, and Git no longer tracks it",
         });
-        expect(yield* fixture.fs.exists(folder)).toBe(false);
+        expect(yield* fixture.fs.readFileString(`${folder}/payload`)).toBe("leftover data");
       }),
     ),
   );
@@ -4196,58 +4196,17 @@ describe("orphan worktree removal", () => {
     ),
   );
 
-  it.live.each([
-    {
-      protection: "something in it changed inside the limit",
-      reason: "something in it changed in the last 7 days",
-      setup: (fixture: Effect.Success<ReturnType<typeof orphanFixture>>, folder: string) =>
-        Effect.gen(function* () {
-          const recent = ((yield* Clock.currentTimeMillis) + (OLD_DAYS - 1) * DAY_MS) / 1000;
-          yield* fixture.fs.utimes(`${folder}/payload`, recent, recent);
-        }),
-    },
-    {
-      protection: "it holds a repository",
-      reason: "contains a nested Git repository",
-      setup: (fixture: Effect.Success<ReturnType<typeof orphanFixture>>, folder: string) =>
-        fixture.command(folder, ["init", "clone"]),
-    },
-    {
-      protection: "a process runs inside it",
-      reason: "a running process",
-      setup: (_fixture: Effect.Success<ReturnType<typeof orphanFixture>>, folder: string) =>
-        Effect.gen(function* () {
-          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-          yield* spawner.spawn(ChildProcess.make("sleep", ["60"], { cwd: folder }));
-        }),
-    },
-  ])("keeps an idle unregistered worktree while $protection", ({ reason, setup }, context) =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        if (yield* HostProcess.isWindows) return context.skip();
-        const fixture = yield* orphanFixture();
-        const folder = yield* leftoverFolder(fixture, "unregistered");
-        yield* setup(fixture, folder);
-        const report = yield* fixture.service.runNow;
-        expect(report.entries.find((entry) => entry.path === folder)).toMatchObject({
-          outcome: "kept",
-          reason: expect.stringContaining(reason),
-        });
-        expect(yield* fixture.fs.readFileString(`${folder}/payload`)).toBe("leftover data");
-      }),
-    ),
-  );
-
-  it.live("keeps an unregistered worktree if its parent becomes a symlink mid-sweep", () =>
+  it.live("keeps a linked orphan worktree if its parent becomes a symlink mid-sweep", () =>
     runCleanupTest(
       Effect.gen(function* () {
         const fixture = yield* orphanFixture();
         yield* fixture.command(fixture.repo, ["worktree", "remove", fixture.orphan]);
-        const folder = yield* leftoverFolder(fixture, "unregistered");
+        const folder = `${fixture.config.worktreesDir}/repository/linked`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "linked", folder]);
         const parent = `${fixture.config.worktreesDir}/repository`;
         const outside = `${fixture.config.baseDir}/outside-parent`;
-        yield* fixture.fs.makeDirectory(`${outside}/leftover`, { recursive: true });
-        yield* fixture.fs.writeFileString(`${outside}/leftover/keep.txt`, "external data");
+        yield* fixture.fs.makeDirectory(`${outside}/linked`, { recursive: true });
+        yield* fixture.fs.writeFileString(`${outside}/linked/keep.txt`, "external data");
         fixture.onMidSweep(() => {
           NodeFS.renameSync(parent, `${fixture.config.baseDir}/moved-parent`);
           NodeFS.symlinkSync(outside, parent);
@@ -4257,7 +4216,7 @@ describe("orphan worktree removal", () => {
           outcome: "kept",
           reason: expect.stringContaining("its path changed during cleanup"),
         });
-        expect(yield* fixture.fs.readFileString(`${outside}/leftover/keep.txt`)).toBe(
+        expect(yield* fixture.fs.readFileString(`${outside}/linked/keep.txt`)).toBe(
           "external data",
         );
       }),
