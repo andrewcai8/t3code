@@ -117,6 +117,7 @@ function setup() {
       logsAfterDays: null,
       cloudMachinesAfterDays: null,
       subagentChatsAfterDays: null,
+      subagentWorktreeSettledAfterHours: null,
     },
     projectSettingsOverrides: {},
   };

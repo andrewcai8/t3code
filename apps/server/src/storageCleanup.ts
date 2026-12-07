@@ -125,6 +125,7 @@ class WorktreeDirectoryReadError extends Schema.TaggedError<WorktreeDirectoryRea
 }
 
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
 // A pass deletes at most this many subagent chats, so the first one on a large backlog stays short.
 const SUBAGENT_CHATS_PER_PASS = 2_000;
 const SUBAGENT_CHAT_PAGE = 500;
@@ -135,6 +136,7 @@ const SUBAGENT_PRUNE_INTERVAL_MS = 50 * 60 * 1_000;
 // Sleeping this many times the work (dispatch plus the wait for its purge) holds a pass at 25% duty.
 const SUBAGENT_PRUNE_SLEEP_FACTOR = 3;
 const formatDays = (count: number | null) => (count === 1 ? "1 day" : `${count} days`);
+const formatHours = (count: number) => (count === 1 ? "1 hour" : `${count} hours`);
 // Give settle scripts time to open terminals that protect the worktree.
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
@@ -162,6 +164,7 @@ function cleanupFailureReason(error: { readonly message: string }) {
 const worktreeCleanupEnabled = (rules: WorktreeCleanupRules) =>
   rules.worktreeAfterDays !== null ||
   rules.worktreeSettledAfterDays !== null ||
+  rules.subagentWorktreeSettledAfterHours !== null ||
   rules.worktreeOnMerge ||
   rules.worktreeOnDelete ||
   rules.worktreeUnchanged;
@@ -1848,33 +1851,53 @@ const make = Effect.gen(function* () {
           settledFor !== null &&
           settings.worktreeSettledAfterDays !== null &&
           settledFor >= settings.worktreeSettledAfterDays * DAY_MS;
+        const subagentSettles = group.flatMap((member) =>
+          member.lineage.relationshipToParent === "subagent" && member.settledAt !== null
+            ? [DateTime.toEpochMillis(member.settledAt)]
+            : [],
+        );
+        // A worktree only settled subagents use has no person coming back to it.
+        const subagentHours =
+          !deleted && subagentSettles.length === group.length
+            ? settings.subagentWorktreeSettledAfterHours
+            : null;
+        const subagentSettledHours = Math.floor(
+          (now - Math.max(activityAt, ...subagentSettles)) / HOUR_MS,
+        );
+        const subagentSettled = subagentHours !== null && subagentSettledHours >= subagentHours;
         // A worktree is unchanged before its first commit, so only finished threads qualify.
         const unchangedApplies =
           settings.worktreeUnchanged && (settledThread !== undefined || thread.archivedAt !== null);
-        let eligible = deleted || old || settled;
+        let eligible = deleted || old || settled || subagentSettled;
         let removalReason = deleted
           ? "thread was deleted"
           : old
             ? `inactive for ${formatDays(Math.floor((now - activityAt) / DAY_MS))}`
-            : `settled for ${formatDays(settledDays)}`;
+            : settled
+              ? `settled for ${formatDays(settledDays)}`
+              : `settled for ${formatHours(subagentSettledHours)}`;
         const notDueReason =
-          !deleted && settings.worktreeAfterDays !== null
-            ? `inactive for ${Math.floor((now - activityAt) / DAY_MS)} of ${formatDays(settings.worktreeAfterDays)}`
-            : settings.worktreeSettledAfterDays !== null
-              ? settledFor === null
-                ? "not settled"
-                : `settled for ${settledDays} of ${formatDays(settings.worktreeSettledAfterDays)}`
-              : settings.worktreeOnMerge
-                ? "not merged"
-                : unchangedApplies
-                  ? "has commits beyond the default branch"
-                  : settings.worktreeUnchanged
-                    ? "not settled"
-                    : "no rules apply";
+          subagentHours !== null
+            ? `settled for ${subagentSettledHours} of ${formatHours(subagentHours)}`
+            : !deleted && settings.worktreeAfterDays !== null
+              ? `inactive for ${Math.floor((now - activityAt) / DAY_MS)} of ${formatDays(settings.worktreeAfterDays)}`
+              : settings.worktreeSettledAfterDays !== null
+                ? settledFor === null
+                  ? "not settled"
+                  : `settled for ${settledDays} of ${formatDays(settings.worktreeSettledAfterDays)}`
+                : settings.worktreeOnMerge
+                  ? "not merged"
+                  : unchangedApplies
+                    ? "has commits beyond the default branch"
+                    : settings.worktreeUnchanged
+                      ? "not settled"
+                      : "no rules apply";
         // The merge and unchanged rules read Git, which a scratch folder does not have.
         if (scratch && !eligible)
           return keep(
-            settings.worktreeAfterDays !== null || settings.worktreeSettledAfterDays !== null
+            settings.worktreeAfterDays !== null ||
+              settings.worktreeSettledAfterDays !== null ||
+              subagentHours !== null
               ? notDueReason
               : "no rules apply",
           );

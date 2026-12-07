@@ -1220,6 +1220,9 @@ const StorageRetentionDays = Schema.NullOr(
 const SettledWorktreeRetentionDays = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3650 })),
 );
+const SubagentSettledWorktreeRetentionHours = Schema.NullOr(
+  Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8760 })),
+);
 
 export const WorktreeKeepWhen = Schema.Literals([
   "any-local-files",
@@ -1239,6 +1242,10 @@ export const WorktreeCleanupRules = Schema.Struct({
   worktreeOnMerge: Schema.Boolean,
   worktreeOnDelete: Schema.Boolean,
   worktreeUnchanged: Schema.Boolean,
+  /** Hours after a worktree's threads, all of them subagents, have settled before it is removed. */
+  subagentWorktreeSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
 });
 export type WorktreeCleanupRules = typeof WorktreeCleanupRules.Type;
 
@@ -1445,6 +1452,9 @@ export const StorageCleanupSettings = Schema.Struct({
    * is settled too. Null keeps them. Machine-wide, like `orphanWorktreeAfterDays`.
    */
   subagentChatsAfterDays: StorageRetentionDays.pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  subagentWorktreeSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
 });
@@ -2246,6 +2256,9 @@ export const ServerSettingsPatch = Schema.Struct({
             worktreeOnMerge: Schema.optionalKey(Schema.Boolean),
             worktreeOnDelete: Schema.optionalKey(Schema.Boolean),
             worktreeUnchanged: Schema.optionalKey(Schema.Boolean),
+            subagentWorktreeSettledAfterHours: Schema.optionalKey(
+              SubagentSettledWorktreeRetentionHours,
+            ),
           }),
         }),
       ]),
@@ -2264,6 +2277,7 @@ export const ServerSettingsPatch = Schema.Struct({
       logsAfterDays: Schema.optionalKey(StorageRetentionDays),
       cloudMachinesAfterDays: Schema.optionalKey(StorageRetentionDays),
       subagentChatsAfterDays: Schema.optionalKey(StorageRetentionDays),
+      subagentWorktreeSettledAfterHours: Schema.optionalKey(SubagentSettledWorktreeRetentionHours),
     }),
   ),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
