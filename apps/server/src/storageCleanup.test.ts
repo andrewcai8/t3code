@@ -4186,12 +4186,50 @@ describe("orphan worktree removal", () => {
     runCleanupTest(
       Effect.gen(function* () {
         const fixture = yield* orphanFixture();
-        const bare = `${fixture.config.worktreesDir}/backup.git`;
-        yield* fixture.command(fixture.repo, ["clone", "--bare", fixture.repo, bare]);
+        const topBare = `${fixture.config.worktreesDir}/backup.git`;
+        const nestedBare = `${fixture.config.worktreesDir}/repository/backup.git`;
+        yield* fixture.command(fixture.repo, ["clone", "--bare", fixture.repo, topBare]);
+        yield* fixture.command(fixture.repo, ["clone", "--bare", fixture.repo, nestedBare]);
         const report = yield* fixture.service.runNow;
-        expect(report.entries.filter((entry) => entry.path?.startsWith(bare))).toEqual([]);
-        expect(yield* fixture.fs.exists(`${bare}/objects`)).toBe(true);
-        expect(yield* fixture.fs.exists(`${bare}/refs`)).toBe(true);
+        expect(
+          report.entries.filter(
+            (entry) => entry.path?.startsWith(topBare) || entry.path?.startsWith(nestedBare),
+          ),
+        ).toEqual([]);
+        expect(yield* fixture.fs.exists(`${topBare}/objects`)).toBe(true);
+        expect(yield* fixture.fs.exists(`${nestedBare}/objects`)).toBe(true);
+      }),
+    ),
+  );
+
+  it.live("keeps a copied worktree with a foreign .git file untouched under tracked-changes", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* orphanFixture({ worktreeKeepWhen: "tracked-changes" });
+        // Keep the original worktree live so its Git admin dir stays valid during the sweep.
+        fixture.setThreads([shell({ branch: "agent-made", worktreePath: fixture.orphan })]);
+        const copy = `${fixture.config.worktreesDir}/repository/copied`;
+        yield* fixture.fs.copy(fixture.orphan, copy);
+        yield* fixture.fs.writeFileString(`${copy}/.env`, "SECRET=keep\n");
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.path === copy)).toMatchObject({
+          outcome: "kept",
+          reason: expect.stringContaining("Git no longer tracks this worktree"),
+        });
+        expect(yield* fixture.fs.readFileString(`${copy}/.env`)).toBe("SECRET=keep\n");
+      }),
+    ),
+  );
+
+  it.live("skips registered worktrees nested inside hidden folders", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* orphanFixture();
+        const nested = `${fixture.config.worktreesDir}/repository/replay/.t3-checkout-cache/cached`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "nested-hidden", nested]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.path === nested)).toBeUndefined();
+        expect(yield* fixture.fs.exists(nested)).toBe(true);
       }),
     ),
   );

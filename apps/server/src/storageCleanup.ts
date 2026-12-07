@@ -775,6 +775,11 @@ const make = Effect.gen(function* () {
         current = parent;
       }
     });
+    const hasHiddenSegment = (root: string, target: string) =>
+      path
+        .relative(pathKey(root), pathKey(target))
+        .split(path.sep)
+        .some((segment) => segment.startsWith("."));
     // Linked worktrees can sit deeper inside a plain folder, like <repository>/replay/<n>. Ask
     // the projects' Git for them rather than walking folders that may hold large non-git trees.
     let registered: ReadonlyArray<string> | undefined;
@@ -795,7 +800,10 @@ const make = Effect.gen(function* () {
       // Locked registrations outlive their directory, whose path may since hold something else.
       return yield* Effect.filter(
         registered.filter(
-          (worktree) => inside(folder, worktree) && !inProject(worktree, managedRoot),
+          (worktree) =>
+            inside(folder, worktree) &&
+            !inProject(worktree, managedRoot) &&
+            !hasHiddenSegment(managedRoot, worktree),
         ),
         (worktree) =>
           Effect.gen(function* () {
@@ -817,6 +825,7 @@ const make = Effect.gen(function* () {
           // Do not descend into a bare repository's objects/refs directories.
           if (yield* isBareRepository(projectDirectory)) return;
           for (const worktreePath of yield* directories(projectDirectory, root)) {
+            if (yield* isBareRepository(worktreePath)) continue;
             const nested = yield* nestedWorktrees(worktreePath, root);
             for (const target of nested.length > 0 ? nested : [worktreePath]) yield* report(target);
           }
@@ -1410,6 +1419,18 @@ const make = Effect.gen(function* () {
       );
   });
 
+  const isRegisteredWorktree = Effect.fnUntraced(
+    function* (worktreePath: string, adminDir: string) {
+      const raw = (yield* fs.readFileString(path.join(adminDir, "gitdir"))).trim();
+      if (raw === "") return false;
+      const registeredDir = path.dirname(path.resolve(adminDir, raw));
+      return (
+        pathKey(yield* fs.realPath(registeredDir)) === pathKey(yield* fs.realPath(worktreePath))
+      );
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
   /** Removes a worktree whose checks passed. Returns why it was kept instead, or null once removed. */
   const removeCheckedWorktree = Effect.fn("StorageCleanup.removeCheckedWorktree")(function* (
     worktreePath: string,
@@ -1428,6 +1449,9 @@ const make = Effect.gen(function* () {
       const changes = yield* localChangesReason(worktreePath, rules);
       if (changes !== null) return changes;
     }
+    const adminDir = yield* worktreeAdminDir(worktreePath);
+    if (!(yield* isRegisteredWorktree(worktreePath, adminDir)))
+      return "Git no longer tracks this worktree";
     if (beforeRemove !== undefined) {
       const guardReason = yield* beforeRemove;
       if (guardReason !== null) return guardReason;
@@ -1435,7 +1459,6 @@ const make = Effect.gen(function* () {
     // Forced removal already discards local files; do not widen its final-check window.
     if (rules.worktreeKeepWhen === "tracked-changes" && !submodules.force)
       yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
-    const adminDir = yield* worktreeAdminDir(worktreePath);
     yield* removeLinkedWorktree({
       operation: "StorageCleanup.cleanupGit",
       cwd: repository,
