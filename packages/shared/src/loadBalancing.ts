@@ -17,9 +17,7 @@ const GiB = 1024 ** 3;
  * 1 at 15% and 20 GiB free, scaling down below either. Under 3% or 5 GiB writes start failing, so
  * the host becomes a last resort. A peer that reports no disk counts as 1.
  */
-function diskRoom(resources: HostResourcesSnapshot): number {
-  const freeBytes = resources.diskFreeBytes ?? null;
-  const totalBytes = resources.diskTotalBytes ?? null;
+function volumeDiskRoom(freeBytes: number | null, totalBytes: number | null): number {
   if (
     freeBytes === null ||
     totalBytes === null ||
@@ -32,6 +30,15 @@ function diskRoom(resources: HostResourcesSnapshot): number {
   const share = freeBytes / totalBytes;
   if (freeBytes < 5 * GiB || share < 0.03) return 0.01;
   return Math.min(1, share / 0.15, freeBytes / (20 * GiB));
+}
+
+function diskRoom(resources: HostResourcesSnapshot): number {
+  let worst = volumeDiskRoom(resources.diskFreeBytes ?? null, resources.diskTotalBytes ?? null);
+  for (const volume of resources.disks ?? []) {
+    if (!volume.isT3Storage) continue;
+    worst = Math.min(worst, volumeDiskRoom(volume.freeBytes, volume.totalBytes));
+  }
+  return worst;
 }
 
 const IO_PRESSURE_FACTOR = { none: 1, elevated: 0.5, severe: 0.1 } as const;

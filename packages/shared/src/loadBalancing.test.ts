@@ -197,6 +197,33 @@ describe("chooseLoadBalancedEnvironment", () => {
     expect(choice).toBe("keeping-up");
   });
 
+  it("uses the tightest T3 storage volume when multiple volumes are reported", () => {
+    const choice = chooseLoadBalancedEnvironment(
+      [
+        {
+          environmentId: "tight-data-volume",
+          resources: {
+            ...host,
+            ...disk(190, 4096),
+            disks: [
+              { mount: "/", freeBytes: 4 * GiB, totalBytes: 40 * GiB, isT3Storage: true },
+              { mount: "/bulk", freeBytes: 190 * GiB, totalBytes: 4096 * GiB, isT3Storage: true },
+              { mount: "/boot", freeBytes: 500 * 1024 ** 2, totalBytes: GiB, isT3Storage: false },
+            ],
+          },
+          weight: 1,
+        },
+        {
+          environmentId: "healthy-peer",
+          resources: { ...host, loadAverage: 24, ...disk(2000, 4096) },
+          weight: 1,
+        },
+      ],
+      now,
+    );
+    expect(choice).toBe("healthy-peer");
+  });
+
   it("ignores non-finite disk bytes so NaN never poisons selection", () => {
     const choice = chooseLoadBalancedEnvironment(
       [
