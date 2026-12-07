@@ -227,40 +227,78 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     );
   });
 
+  const REPO_BUCKET_NAME = /^[0-9a-f]{16}$/;
+  const isTransientCacheName = (name: string) =>
+    name.startsWith(".staging-") || name.includes(".trash-");
+
+  /**
+   * Recognizes a primary cache created before owner markers existed: a real directory at its
+   * canonical path holding only 16-hex repository buckets (with cache entries or transient
+   * staging/trash dirs) and no foreign owner marker.
+   */
+  const isLegacyPrimaryCache = Effect.fnUntraced(
+    function* (root: string) {
+      const [info, real] = yield* Effect.all([fileSystem.lstat(root), fileSystem.realPath(root)]);
+      if (info.type !== "Directory" || real !== root) return false;
+      const top = yield* fileSystem.readDirectory(root);
+      if (top.length === 0) return false;
+      for (const name of top) {
+        if (name.startsWith(OWNER_PREFIX)) return false;
+        if (name === ROOTS_FILE || isTransientCacheName(name)) continue;
+        if (!REPO_BUCKET_NAME.test(name)) return false;
+        const bucketPath = path.join(root, name);
+        if ((yield* fileSystem.lstat(bucketPath)).type !== "Directory") return false;
+        for (const child of yield* fileSystem.readDirectory(bucketPath)) {
+          if (!ENTRY_NAME.test(child) && !isTransientCacheName(child)) return false;
+        }
+      }
+      return true;
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
+  const ownsPrimaryRoot = (root: string) =>
+    ownsRoot(root).pipe(
+      Effect.flatMap((owned) => (owned ? Effect.succeed(true) : isLegacyPrimaryCache(root))),
+    );
+
   const existingOwnedPrimaryRoot = Effect.gen(function* () {
     const candidate =
       claimedPrimaryRoot ??
       (yield* fileSystem.realPath(cacheDir).pipe(Effect.orElseSucceed(() => null)));
     if (candidate === null) return null;
-    if (!(yield* ownsRoot(candidate))) return null;
+    if (!(yield* ownsPrimaryRoot(candidate))) return null;
     return candidate;
   });
 
   /**
-   * Claims the primary cache directory at its canonical real path. Refuses to stamp a pre-existing
-   * non-empty directory without this server's marker, or a symlink retargeted after claim.
+   * Claims the primary cache directory at its canonical real path. Uses non-recursive mkdir so a
+   * concurrent creator cannot sneak an unverified directory past ownership checks, and adopts
+   * empty or legacy pre-marker primary caches without stamping unrelated directories.
    */
   const ensurePrimaryRoot = Effect.fn("WorktreeCheckoutCache.ensurePrimaryRoot")(function* () {
-    const existing = yield* fileSystem.lstat(cacheDir).pipe(Effect.option);
-    if (Option.isNone(existing)) {
-      yield* fileSystem.makeDirectory(cacheDir, { recursive: true });
-      const real = yield* fileSystem.realPath(cacheDir);
-      const info = yield* fileSystem.lstat(real);
-      if (info.type !== "Directory") return null;
-      if (claimedPrimaryRoot !== null && real !== claimedPrimaryRoot) return null;
+    yield* fileSystem.makeDirectory(path.dirname(cacheDir), { recursive: true });
+    const createdFresh = yield* fileSystem.makeDirectory(cacheDir).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    const info = yield* fileSystem.lstat(cacheDir).pipe(Effect.option);
+    if (Option.isNone(info) || info.value.type !== "Directory") return null;
+    const real = yield* fileSystem.realPath(cacheDir);
+    if (claimedPrimaryRoot !== null && real !== claimedPrimaryRoot) return null;
+    if (createdFresh) {
+      const realInfo = yield* fileSystem.lstat(real);
+      if (realInfo.type !== "Directory") return null;
       yield* fileSystem.writeFileString(path.join(real, ownerMarker), `${real}\n`);
       claimedPrimaryRoot = real;
       return real;
     }
-    if (existing.value.type !== "Directory") return null;
-    const real = yield* fileSystem.realPath(cacheDir);
-    if (claimedPrimaryRoot !== null && real !== claimedPrimaryRoot) return null;
     if (yield* ownsRoot(real)) {
       claimedPrimaryRoot = real;
       return real;
     }
     const entries = yield* fileSystem.readDirectory(real);
-    if (entries.length > 0) return null;
+    if (entries.length > 0 && !(yield* isLegacyPrimaryCache(real))) return null;
     yield* fileSystem.writeFileString(path.join(real, ownerMarker), `${real}\n`);
     claimedPrimaryRoot = real;
     return real;
@@ -1070,7 +1108,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
             ownsRoot(root).pipe(Effect.flatMap((owned) => (owned ? discard(root) : Effect.void))),
           { discard: true },
         );
-        if (yield* ownsRoot(primaryReal)) {
+        if (yield* ownsPrimaryRoot(primaryReal)) {
           yield* discard(primaryReal);
         }
         if (claimedPrimaryRoot === primaryReal) claimedPrimaryRoot = null;

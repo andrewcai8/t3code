@@ -223,6 +223,7 @@ const setup = Effect.fn(function* (
     // Where the cache keeps checkouts for these worktrees.
     cacheRoot: () => volumeCaches.find((dir) => NodeFS.existsSync(dir)) ?? worktreeCheckoutCacheDir,
     build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
+    clearOnly: provide(cache.clear),
     /** Clears the cache and waits until it is done: the cache folder goes last. */
     clear: provide(cache.clear).pipe(
       Effect.andThen(
@@ -418,6 +419,43 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
         yield* fixture.clear;
         assert.deepStrictEqual(NodeFS.readdirSync(existing), ["sentinel"]);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("uses and clears a legacy primary cache created without an owner marker", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const base = yield* fixture.create("base", "main", false);
+      yield* fixture.build(base);
+      // Simulate upgrading from a version that wrote primary cache buckets without an owner marker.
+      for (const name of NodeFS.readdirSync(fixture.cacheDir)) {
+        if (name.startsWith("owner-")) {
+          NodeFS.rmSync(NodePath.join(fixture.cacheDir, name));
+        }
+      }
+      const fast = yield* fixture.create("from-legacy");
+      assert.isFalse(fixture.checkedOutWithGit("from-legacy"));
+      assert.deepStrictEqual(snapshot(fast), snapshot(base));
+
+      yield* fixture.clear;
+      assert.isFalse(NodeFS.existsSync(fixture.cacheDir));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("build and clear leave a pre-existing unowned primary cache directory untouched", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      NodeFS.mkdirSync(fixture.cacheDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(fixture.cacheDir, "sentinel"), "");
+
+      const base = yield* fixture.create("base", "main", false);
+      yield* fixture.build(base);
+      assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), ["sentinel"]);
+
+      yield* fixture.clearOnly;
+      // Wait for clear's fiber to drain through the shared build semaphore.
+      yield* fixture.build(base);
+      assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), ["sentinel"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("leaves no copy behind when creating a worktree is interrupted mid-snapshot", () =>
