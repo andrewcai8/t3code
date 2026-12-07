@@ -3985,19 +3985,98 @@ describe("orphan worktree removal", () => {
     ),
   );
 
-  it.live("keeps an idle folder that is not a git worktree", () =>
+  const leftoverFolder = (
+    fixture: Effect.Success<ReturnType<typeof orphanFixture>>,
+    kind: "plain" | "unregistered",
+  ) =>
+    Effect.gen(function* () {
+      const folder = `${fixture.config.worktreesDir}/repository/leftover`;
+      if (kind === "unregistered") {
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "leftover", folder]);
+        // Git no longer knows it, as after a prune or an interrupted removal.
+        yield* fixture.fs.remove(`${fixture.repo}/.git/worktrees/leftover`, { recursive: true });
+      } else {
+        yield* fixture.fs.makeDirectory(folder, { recursive: true });
+      }
+      yield* fixture.fs.writeFileString(`${folder}/payload`, "leftover data");
+      return folder;
+    });
+
+  it.live.each(["plain", "unregistered"] as const)(
+    "removes an idle %s folder that is not a git worktree",
+    (kind) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* orphanFixture();
+          const folder = yield* leftoverFolder(fixture, kind);
+          const report = yield* fixture.service.runNow;
+          expect(report.entries.find((entry) => entry.path === folder)).toMatchObject({
+            outcome: "removed",
+            reason: "No thread uses this folder, and nothing in it changed in the last 7 days",
+          });
+          expect(yield* fixture.fs.exists(folder)).toBe(false);
+        }),
+      ),
+  );
+
+  it.live.each([
+    {
+      protection: "something in it changed inside the limit",
+      reason: "something in it changed in the last 7 days",
+      setup: (fixture: Effect.Success<ReturnType<typeof orphanFixture>>, folder: string) =>
+        Effect.gen(function* () {
+          const recent = ((yield* Clock.currentTimeMillis) + (OLD_DAYS - 1) * DAY_MS) / 1000;
+          yield* fixture.fs.utimes(`${folder}/payload`, recent, recent);
+        }),
+    },
+    {
+      protection: "it holds a repository",
+      reason: "contains a nested Git repository",
+      setup: (fixture: Effect.Success<ReturnType<typeof orphanFixture>>, folder: string) =>
+        fixture.command(folder, ["init", "clone"]),
+    },
+    {
+      protection: "a process runs inside it",
+      reason: "a running process",
+      setup: (_fixture: Effect.Success<ReturnType<typeof orphanFixture>>, folder: string) =>
+        Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          yield* spawner.spawn(ChildProcess.make("sleep", ["60"], { cwd: folder }));
+        }),
+    },
+  ])("keeps an idle plain folder while $protection", ({ reason, setup }, context) =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, fs, config } = yield* orphanFixture();
-        const folder = `${config.worktreesDir}/repository/leftover`;
-        yield* fs.makeDirectory(folder, { recursive: true });
-        yield* fs.writeFileString(`${folder}/payload`, "leftover data");
-        const report = yield* service.runNow;
+        if (yield* HostProcess.isWindows) return context.skip();
+        const fixture = yield* orphanFixture();
+        const folder = yield* leftoverFolder(fixture, "plain");
+        yield* setup(fixture, folder);
+        const report = yield* fixture.service.runNow;
         expect(report.entries.find((entry) => entry.path === folder)).toMatchObject({
           outcome: "kept",
-          reason: "No thread uses this folder, and it isn't a git worktree",
+          reason: expect.stringContaining(reason),
         });
-        expect(yield* fs.readFileString(`${folder}/payload`)).toBe("leftover data");
+        expect(yield* fixture.fs.readFileString(`${folder}/payload`)).toBe("leftover data");
+      }),
+    ),
+  );
+
+  it.live("leaves hidden folders in the worktrees folder alone", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, config, orphan } = yield* orphanFixture();
+        const hidden = [
+          `${config.worktreesDir}/.t3-checkout-cache/entry`,
+          `${config.worktreesDir}/repository/.hidden`,
+        ];
+        for (const folder of hidden) {
+          yield* fs.makeDirectory(folder, { recursive: true });
+          yield* fs.writeFileString(`${folder}/payload`, "cache");
+        }
+        const report = yield* service.runNow;
+        expect(report.entries.map((entry) => entry.path)).toEqual([orphan]);
+        for (const folder of hidden)
+          expect(yield* fs.readFileString(`${folder}/payload`)).toBe("cache");
       }),
     ),
   );
