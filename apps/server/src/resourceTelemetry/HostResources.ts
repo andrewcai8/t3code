@@ -202,6 +202,8 @@ function grade(
 const cpuPsiLevel = (previous: HostPressureLevel, cpuSome: number) =>
   grade(previous, cpuSome, 25, 60);
 
+const ioPsiLevel = (previous: HostPressureLevel, ioFull: number) => grade(previous, ioFull, 10, 30);
+
 /**
  * Waiting work counts as CPU overload only while the CPUs are nearly all busy, with the same
  * hysteresis. Load also counts disk waits, and host PSI also counts a cgroup outside T3 held at
@@ -275,7 +277,7 @@ export function nextPressureLevels(
             sample.cpuIdle,
           )
         : previous.cpu;
-  const io = sample.ioFull === null ? previous.io : grade(previous.io, sample.ioFull, 10, 30);
+  const io = sample.ioFull === null ? previous.io : ioPsiLevel(previous.io, sample.ioFull);
   const disk =
     sample.diskFreeBytes === null || sample.diskTotalBytes === null
       ? previous.disk
@@ -1162,6 +1164,10 @@ const make = Effect.fn("makeHostResources")(function* () {
     const pinned = cpu.count !== NodeOS.cpus().length;
     const loadAverage =
       platform === "win32" || cpu.quota !== null || pinned ? null : NodeOS.loadavg()[0]!;
+    const ioFull =
+      platform === "linux"
+        ? psiAverage(yield* readFile("/proc/pressure/io"), "full", "avg60")
+        : null;
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
@@ -1172,6 +1178,9 @@ const make = Effect.fn("makeHostResources")(function* () {
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
       ...(disks.length > 0 ? { disks } : {}),
+      ...(ioFull === null
+        ? {}
+        : { ioPressureLevel: ioPsiLevel((yield* Ref.get(levels)).io, ioFull) }),
     };
   });
 

@@ -762,6 +762,19 @@ describe("HostResources pressure on Linux", () => {
     ),
   );
 
+  it.effect("reports storage stalls in the snapshot linked machines place chats by", () =>
+    Effect.gen(function* () {
+      setup();
+      expect((yield* read).ioPressureLevel).toBe("elevated");
+    }).pipe(
+      Effect.provide(
+        pressured({
+          "/proc/pressure/io": ["some avg10=20.00 avg60=20.00\nfull avg10=12.00 avg60=12.00\n"],
+        }),
+      ),
+    ),
+  );
+
   it.effect("reports a nearly full disk with its free space", () =>
     Effect.gen(function* () {
       setup();
