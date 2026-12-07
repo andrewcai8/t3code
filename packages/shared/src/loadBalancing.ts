@@ -11,6 +11,23 @@ function freeCores(resources: HostResourcesSnapshot, cpuUtilization: number): nu
     : Math.max(0, resources.cpuCount - resources.loadAverage);
 }
 
+const GiB = 1024 ** 3;
+
+/**
+ * 1 at 15% and 20 GiB free, scaling down below either. Under 3% or 5 GiB writes start failing, so
+ * the host becomes a last resort. A peer that reports no disk counts as 1.
+ */
+function diskRoom(resources: HostResourcesSnapshot): number {
+  const freeBytes = resources.diskFreeBytes ?? null;
+  const totalBytes = resources.diskTotalBytes ?? null;
+  if (freeBytes === null || totalBytes === null || totalBytes <= 0) return 1;
+  const share = freeBytes / totalBytes;
+  if (freeBytes < 5 * GiB || share < 0.03) return 0.01;
+  return Math.min(1, share / 0.15, freeBytes / (20 * GiB));
+}
+
+const IO_PRESSURE_FACTOR = { none: 1, elevated: 0.5, severe: 0.1 } as const;
+
 /** Callers supply only connected machines hosting the project and selected provider. */
 export function chooseLoadBalancedEnvironment(
   candidates: ReadonlyArray<{
@@ -56,7 +73,12 @@ export function chooseLoadBalancedEnvironment(
     const memoryAvailable = resources.availableMemoryBytes / resources.totalMemoryBytes;
     if (memoryAvailable <= 0.05) continue;
     const free = Math.max(0, freeCores(resources, resources.cpuUtilization) - pendingChats);
-    const score = weight * free * memoryAvailable;
+    const score =
+      weight *
+      free *
+      memoryAvailable *
+      diskRoom(resources) *
+      IO_PRESSURE_FACTOR[resources.ioPressureLevel ?? "none"];
     if (score <= 0) continue;
     const stays = alwaysOn !== false;
     if (stays === selectedStays ? score > bestScore : stays) {
