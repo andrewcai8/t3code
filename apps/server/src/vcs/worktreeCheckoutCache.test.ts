@@ -23,18 +23,54 @@ const layerTest = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-worktree-checkout-cache-test-",
 }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-// macOS clones for real; elsewhere `cp -a` stands in, keeping mtimes like a clone does.
-const testCloner = Effect.gen(function* () {
-  const native = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
-  return (
-    native ??
-    ((source: string, destination: string) =>
-      Effect.try({
-        try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
-        catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
-      }))
-  );
-});
+// A Btrfs folder to run every case on, with the platform's own cloner.
+const btrfsDir = process.env.T3_BTRFS_TEST_DIR;
+
+// macOS and a Btrfs run clone for real; elsewhere `cp -a` stands in, keeping mtimes like a clone.
+const testCloner = (options: { readonly snapshots: boolean; readonly failWhole: boolean }) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const native = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
+    const standIn: CheckoutCloner.VolumeCloner = {
+      clone: (source, destination) =>
+        Effect.try({
+          try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
+          catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
+        }),
+      snapshots: options.snapshots,
+      makeDirectory: (target) => fileSystem.makeDirectory(target),
+      removeDirectory: (target) => fileSystem.remove(target, { recursive: true }),
+    };
+    const volumeOf =
+      native !== undefined &&
+      (btrfsDir !== undefined || HostProcess.Platform.defaultValue() === "darwin")
+        ? native
+        : () => Effect.succeed(standIn);
+    if (!options.failWhole) return volumeOf;
+    // Cloning a cached checkout's files as a whole stops partway.
+    return (directory: string) =>
+      volumeOf(directory).pipe(
+        Effect.map(
+          (volume): CheckoutCloner.VolumeCloner | undefined =>
+            volume && {
+              ...volume,
+              snapshots: true,
+              clone: (source, destination) =>
+                NodePath.basename(source) === "files"
+                  ? Effect.try({
+                      try: () => {
+                        NodeFS.mkdirSync(destination);
+                        NodeFS.writeFileSync(NodePath.join(destination, "partial"), "");
+                        throw new Error("clone failed partway");
+                      },
+                      catch: (cause) =>
+                        new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
+                    })
+                  : volume.clone(source, destination),
+            },
+        ),
+      );
+  });
 
 const sh = (cwd: string, args: ReadonlyArray<string>) =>
   NodeChildProcess.execFileSync("git", args, {
@@ -43,10 +79,21 @@ const sh = (cwd: string, args: ReadonlyArray<string>) =>
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   }).replace(/\r?\n$/u, "");
 
-const setup = Effect.gen(function* () {
+const setup = Effect.fn(function* (
+  options: {
+    readonly snapshots?: boolean;
+    readonly failWhole?: boolean;
+    readonly cacheOnOtherVolume?: boolean;
+  } = {},
+) {
   const fileSystem = yield* FileSystem.FileSystem;
-  const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "worktree-checkout-cache-" });
+  const root = yield* fileSystem.makeTempDirectoryScoped({
+    prefix: "worktree-checkout-cache-",
+    ...(btrfsDir === undefined ? {} : { directory: btrfsDir }),
+  });
   const repo = NodePath.join(root, "repo");
+  const worktrees = NodePath.join(root, "worktrees");
+  NodeFS.mkdirSync(worktrees);
   NodeFS.mkdirSync(repo);
   sh(repo, ["init", "-q", "-b", "main"]);
   sh(repo, ["config", "user.name", "Test"]);
@@ -71,9 +118,28 @@ const setup = Effect.gen(function* () {
     if (ChildProcess.isStandardCommand(command)) spawned.push(command.args.map(String));
     return delegate.spawn(command);
   });
-  const clone = yield* testCloner;
+  const clone = yield* testCloner({
+    snapshots: options.snapshots ?? false,
+    failWhole: options.failWhole ?? false,
+  });
+  const { worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
+  // The cache folder seems to be on another volume than the worktrees.
+  const cacheFileSystem: FileSystem.FileSystem = options.cacheOnOtherVolume
+    ? {
+        ...fileSystem,
+        stat: (target) =>
+          fileSystem
+            .stat(target)
+            .pipe(
+              Effect.map((info) =>
+                target === worktreeCheckoutCacheDir ? { ...info, dev: info.dev + 1n } : info,
+              ),
+            ),
+      }
+    : fileSystem;
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, cacheFileSystem),
       Effect.provideService(CheckoutCloner.CheckoutCloner, clone),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HostProcess.Environment, {
@@ -83,14 +149,13 @@ const setup = Effect.gen(function* () {
       }),
     );
   const driver = yield* provide(makeGitVcsDriverCore());
-  const { worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
   const cache = (yield* provide(
     makeWorktreeCheckoutCache({ cacheDir: worktreeCheckoutCacheDir, execute: driver.execute }),
   ))!;
   const create = (name: string, refName = "main", fastCheckout = true) =>
     provide(
       driver.createWorktree(
-        { cwd: repo, refName, newRefName: name, path: NodePath.join(root, name) },
+        { cwd: repo, refName, newRefName: name, path: NodePath.join(worktrees, name) },
         { fastCheckout },
       ),
     ).pipe(Effect.map(({ worktree }) => worktree.path));
@@ -99,15 +164,19 @@ const setup = Effect.gen(function* () {
     spawned.some(
       (args) =>
         args.includes("add") &&
-        args.includes(NodePath.join(root, name)) &&
+        args.includes(NodePath.join(worktrees, name)) &&
         !args.includes("--no-checkout"),
     );
+  const volumeCache = NodePath.join(root, ".t3-checkout-cache");
   return {
     root,
     repo,
+    worktrees,
     create,
     checkedOutWithGit,
     cacheDir: worktreeCheckoutCacheDir,
+    // Where the cache keeps checkouts for these worktrees.
+    cacheRoot: () => (NodeFS.existsSync(volumeCache) ? volumeCache : worktreeCheckoutCacheDir),
     build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
   };
 });
@@ -140,13 +209,16 @@ const indexMatchesFiles = (worktreePath: string) => {
   return true;
 };
 
-// The feature is macOS-only; the fixtures need symlinks.
+// The fixtures need symlinks.
 describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
-  it.effect.each(["fast"])(
-    "clones a cached checkout that matches what git worktree add writes (%s)",
-    (branch) =>
+  it.effect.each([
+    { branch: "fast", snapshots: false },
+    { branch: "snapshot", snapshots: true },
+  ])(
+    "clones a cached checkout that matches what git worktree add writes ($branch)",
+    ({ branch, snapshots }) =>
       Effect.gen(function* () {
-        const fixture = yield* setup;
+        const fixture = yield* setup({ snapshots });
         const stock = yield* fixture.create("stock", "main", false);
         yield* fixture.build(stock);
 
@@ -159,12 +231,42 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
         // The clone has its own files: editing one leaves the cache and the other worktree alone.
         NodeFS.writeFileSync(NodePath.join(fast, "README.md"), "changed\n");
         assert.equal(sh(stock, ["status", "--porcelain"]), "");
+        assert.deepStrictEqual(NodeFS.readdirSync(fixture.worktrees).toSorted(), [branch, "stock"]);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps the cache beside worktrees on another volume than the cache folder", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ cacheOnOtherVolume: true });
+      yield* fixture.build(yield* fixture.create("stock", "main", false));
+      assert.equal(fixture.cacheRoot(), NodePath.join(fixture.root, ".t3-checkout-cache"));
+
+      const fast = yield* fixture.create("fast");
+      assert.isFalse(fixture.checkedOutWithGit("fast"));
+      assert.equal(sh(fast, ["status", "--porcelain"]), "");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("checks out with Git and leaves no copy behind when a whole clone fails", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ snapshots: true, failWhole: true });
+      yield* fixture.build(yield* fixture.create("base", "main", false));
+
+      const created = yield* fixture.create("fallback");
+      assert.isTrue(fixture.checkedOutWithGit("fallback"));
+      const stock = yield* fixture.create("stock", "main", false);
+      assert.deepStrictEqual(snapshot(created), snapshot(stock));
+      assert.deepStrictEqual(NodeFS.readdirSync(fixture.worktrees).toSorted(), [
+        "base",
+        "fallback",
+        "stock",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("moves an older cached checkout to the requested commit", () =>
     Effect.gen(function* () {
-      const fixture = yield* setup;
+      const fixture = yield* setup();
       yield* fixture.build(yield* fixture.create("base", "main", false));
       NodeFS.writeFileSync(NodePath.join(fixture.repo, "README.md"), "# newer\n");
       NodeFS.writeFileSync(NodePath.join(fixture.repo, "added.txt"), "new file\n");
@@ -182,7 +284,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
 
   it.effect("caches a far newer commit by moving the older cached checkout", () =>
     Effect.gen(function* () {
-      const fixture = yield* setup;
+      const fixture = yield* setup();
       yield* fixture.build(yield* fixture.create("base", "main", false));
       NodeFS.mkdirSync(NodePath.join(fixture.repo, "many"));
       for (let index = 0; index < 600; index++) {
@@ -204,7 +306,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
 
   it.effect("runs the post-checkout hook as git worktree add would", () =>
     Effect.gen(function* () {
-      const fixture = yield* setup;
+      const fixture = yield* setup();
       yield* fixture.build(yield* fixture.create("base", "main", false));
       const marker = NodePath.join(fixture.root, "hook-args");
       const hook = NodePath.join(fixture.repo, ".git", "hooks", "post-checkout");
@@ -219,7 +321,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
 
   it.effect("does not cache checkouts whose attributes name a filter", () =>
     Effect.gen(function* () {
-      const fixture = yield* setup;
+      const fixture = yield* setup();
       NodeFS.writeFileSync(NodePath.join(fixture.repo, ".gitattributes"), "*.bin filter=lfs\n");
       NodeFS.writeFileSync(NodePath.join(fixture.repo, "asset.bin"), "pointer\n");
       sh(fixture.repo, ["add", "-A"]);
@@ -230,32 +332,33 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  const cacheEntry = (fixture: { cacheDir: string }) => {
-    const [bucket] = NodeFS.readdirSync(fixture.cacheDir);
-    const [entry] = NodeFS.readdirSync(NodePath.join(fixture.cacheDir, bucket!));
-    return NodePath.join(fixture.cacheDir, bucket!, entry!, "files");
+  const cacheEntry = (fixture: { cacheRoot: () => string }) => {
+    const root = fixture.cacheRoot();
+    const [bucket] = NodeFS.readdirSync(root);
+    const [entry] = NodeFS.readdirSync(NodePath.join(root, bucket!));
+    return NodePath.join(root, bucket!, entry!, "files");
   };
 
   it.effect.each([
     {
       name: "a cached file changed",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) =>
+      change: (fixture: { cacheRoot: () => string; repo: string }) =>
         NodeFS.writeFileSync(NodePath.join(cacheEntry(fixture), "README.md"), "tampered with\n"),
     },
     {
       name: "a file was added to the cache",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) =>
+      change: (fixture: { cacheRoot: () => string; repo: string }) =>
         NodeFS.writeFileSync(NodePath.join(cacheEntry(fixture), "src", "extra.txt"), "extra\n"),
     },
     {
       name: "the repository's checkout settings changed",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) =>
+      change: (fixture: { cacheRoot: () => string; repo: string }) =>
         sh(fixture.repo, ["config", "core.autocrlf", "true"]),
     },
     {
       // Moving the cached checkout forward would keep README.md's old line endings.
       name: "attributes changed since the cached commit",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) => {
+      change: (fixture: { cacheRoot: () => string; repo: string }) => {
         NodeFS.appendFileSync(
           NodePath.join(fixture.repo, ".gitattributes"),
           "*.md text eol=crlf\n",
@@ -266,7 +369,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     {
       // The cached tree has the rule but no matching file; the move would run the filter itself.
       name: "the move adds a file that uses a filter",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) => {
+      change: (fixture: { cacheRoot: () => string; repo: string }) => {
         NodeFS.writeFileSync(NodePath.join(fixture.repo, "asset.gen"), "generated\n");
         sh(fixture.repo, ["add", "-A"]);
         sh(fixture.repo, ["commit", "-qm", "generated asset"]);
@@ -274,7 +377,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     },
   ])("checks out with Git when $name", ({ change }) =>
     Effect.gen(function* () {
-      const fixture = yield* setup;
+      const fixture = yield* setup();
       yield* fixture.build(yield* fixture.create("base", "main", false));
       change(fixture);
 
