@@ -664,6 +664,18 @@ describe("pressure levels", () => {
     expect(HostResources.nextPressureLevels(levels(previous), sample)).toEqual(levels(expected));
   });
 
+  it.each([
+    { total: 4096, free: 600, expected: "none" },
+    { total: 4096, free: 400, expected: "elevated" },
+    { total: 4096, free: 190, expected: "severe" },
+    { total: 40, free: 8, expected: "none" },
+    { total: 40, free: 5, expected: "elevated" },
+    { total: 40, free: 3, expected: "severe" },
+  ] as const)("grades $free GiB free of $total GiB as $expected", ({ total, free, expected }) => {
+    const sample = { ...quiet, diskFreeBytes: free * GiB, diskTotalBytes: total * GiB };
+    expect(HostResources.nextPressureLevels(HostResources.CALM, sample).disk).toBe(expected);
+  });
+
   it("does not say memory is slowing agents while only a job outside T3 stalls at its own limit", () => {
     // Host-wide `full` tracks one cgroup throttled at its own limit while the agents never wait.
     const sample = { ...quiet, memorySome: 35, memoryFull: 33, agentsMemoryFull: 0 };
