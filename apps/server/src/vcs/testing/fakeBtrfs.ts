@@ -46,11 +46,17 @@ export const fakeBtrfs = Effect.fn("fakeBtrfs")(function* (options: {
   script(
     "cp",
     `echo "cp $*" >> '${log}'
+no_target=0
 for arg do
   shift
   if [ "$arg" = --reflink=always ]; then ${options.reflink ? "continue" : "exit 1"}; fi
+  if [ "$arg" = --no-target-directory ]; then no_target=1; continue; fi
   set -- "$@" "$arg"
 done
+if [ "$no_target" = 1 ]; then
+  eval 'dest=$'"{$#}"
+  [ ! -e "$dest" ] || exit 1
+fi
 exec '${realCp}' "$@"`,
   );
   if (options.btrfs !== "missing") {
@@ -69,7 +75,7 @@ case "$1 $2" in
   "subvolume create") mkdir "$3" && inode "$3" >> '${subvolumes}' ;;
   "subvolume snapshot")
     if [ -e '${snapshotDelay}' ]; then sleep "$(cat '${snapshotDelay}')"; fi
-    listed "$3" && '${realCp}' -a --no-target-directory "$3" "$4" && inode "$4" >> '${subvolumes}' &&
+    listed "$3" && [ ! -e "$4" ] && '${realCp}' -a "$3" "$4" && inode "$4" >> '${subvolumes}' &&
       echo "$4" >> '${snapshotted}' ;;
   "subvolume delete")
     ${options.btrfs === "noDelete" ? "exit 1" : ""}

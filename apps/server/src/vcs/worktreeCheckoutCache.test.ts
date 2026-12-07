@@ -91,6 +91,10 @@ const setup = Effect.fn(function* (
     readonly worktreesSubvolume?: boolean;
     /** The worktrees folder is reached through `link`, a symlink to the folder `a`. */
     readonly throughSymlink?: boolean;
+    /** The primary cache sits under `home-link`, a symlink to `home-a`. */
+    readonly primaryThroughSymlink?: boolean;
+    /** Report a pre-existing fallback `.t3-checkout-cache` as living on another device. */
+    readonly externalCacheOnOtherDevice?: boolean;
     /** Clones with the Linux cloner and these tools. */
     readonly fake?: Effect.Success<ReturnType<typeof fakeBtrfs>>;
   } = {},
@@ -149,15 +153,25 @@ const setup = Effect.fn(function* (
           Effect.provideService(HostProcess.Environment, options.fake.env),
           Effect.provideService(FileSystem.FileSystem, options.fake.fileSystem),
         ))!;
-  const { worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
+  const defaultCacheDir = (yield* ServerConfig.ServerConfig).worktreeCheckoutCacheDir;
+  let worktreeCheckoutCacheDir = defaultCacheDir;
+  if (options.primaryThroughSymlink) {
+    NodeFS.mkdirSync(NodePath.join(root, "home-a"));
+    NodeFS.symlinkSync("home-a", NodePath.join(root, "home-link"));
+    worktreeCheckoutCacheDir = NodePath.join(root, "home-link", "worktree-checkouts");
+  }
+  const externalCache = NodePath.join(root, ".t3-checkout-cache");
   // The cache folder, and a faked subvolume, seem to be on other volumes than the worktrees.
   const fakeSubvolume = options.worktreesSubvolume && btrfsDir === undefined;
   const deviceOffset = (target: string) =>
     options.cacheOnOtherVolume && target === worktreeCheckoutCacheDir
       ? 1n
-      : fakeSubvolume && (target === worktrees || target.startsWith(`${worktrees}/`))
-        ? 2n
-        : 0n;
+      : options.externalCacheOnOtherDevice &&
+          (target === externalCache || target.startsWith(`${externalCache}/`))
+        ? 3n
+        : fakeSubvolume && (target === worktrees || target.startsWith(`${worktrees}/`))
+          ? 2n
+          : 0n;
   const cacheFileSystem: FileSystem.FileSystem = {
     ...fileSystem,
     stat: (target) =>
@@ -213,8 +227,17 @@ const setup = Effect.fn(function* (
     clear: provide(cache.clear).pipe(
       Effect.andThen(
         untilChanged(
-          NodePath.dirname(worktreeCheckoutCacheDir),
-          () => !NodeFS.existsSync(worktreeCheckoutCacheDir),
+          NodePath.dirname(
+            options.primaryThroughSymlink
+              ? NodePath.join(root, "home-a", "worktree-checkouts")
+              : worktreeCheckoutCacheDir,
+          ),
+          () =>
+            !NodeFS.existsSync(
+              options.primaryThroughSymlink
+                ? NodePath.join(root, "home-a", "worktree-checkouts")
+                : worktreeCheckoutCacheDir,
+            ),
         ),
       ),
     ),
@@ -354,6 +377,47 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       yield* fixture.clear;
       assert.deepStrictEqual(NodeFS.readdirSync(cache), ["sentinel"]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("clearing deletes the primary cache a symlink led to, not a replacement target", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ primaryThroughSymlink: true });
+      yield* fixture.build(yield* fixture.create("base", "main", false));
+      const original = NodePath.join(fixture.root, "home-a", "worktree-checkouts");
+      assert.isTrue(NodeFS.existsSync(original));
+      const other = NodePath.join(fixture.root, "home-b", "worktree-checkouts");
+      NodeFS.mkdirSync(other, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(other, "sentinel"), "");
+      NodeFS.rmSync(NodePath.join(fixture.root, "home-link"));
+      NodeFS.symlinkSync("home-b", NodePath.join(fixture.root, "home-link"));
+
+      yield* fixture.clear;
+      assert.isFalse(NodeFS.existsSync(original));
+      assert.deepStrictEqual(NodeFS.readdirSync(other), ["sentinel"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    { label: "on the same device", externalCacheOnOtherDevice: false },
+    { label: "on another device", externalCacheOnOtherDevice: true },
+  ] as const)(
+    "build and clear leave a pre-existing unowned fallback cache $label untouched",
+    ({ externalCacheOnOtherDevice }) =>
+      Effect.gen(function* () {
+        const fixture = yield* setup({
+          cacheOnOtherVolume: true,
+          externalCacheOnOtherDevice,
+        });
+        const existing = NodePath.join(fixture.root, ".t3-checkout-cache");
+        NodeFS.mkdirSync(existing, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(existing, "sentinel"), "");
+
+        yield* fixture.build(yield* fixture.create("base", "main", false));
+        assert.deepStrictEqual(NodeFS.readdirSync(existing), ["sentinel"]);
+
+        yield* fixture.clear;
+        assert.deepStrictEqual(NodeFS.readdirSync(existing), ["sentinel"]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("leaves no copy behind when creating a worktree is interrupted mid-snapshot", () =>
