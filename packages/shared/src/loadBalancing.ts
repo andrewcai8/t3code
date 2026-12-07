@@ -17,7 +17,7 @@ const GiB = 1024 ** 3;
  * 1 at 15% and 20 GiB free, scaling down below either. Under 3% or 5 GiB writes start failing, so
  * the host becomes a last resort. A peer that reports no disk counts as 1.
  */
-function volumeDiskRoom(freeBytes: number | null, totalBytes: number | null): number {
+export function volumeDiskRoom(freeBytes: number | null, totalBytes: number | null): number {
   if (
     freeBytes === null ||
     totalBytes === null ||

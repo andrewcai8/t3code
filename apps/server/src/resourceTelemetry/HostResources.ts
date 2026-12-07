@@ -12,6 +12,7 @@ import type {
 import { CALM_HOST_PRESSURE, HOST_PRESSURE_KINDS, ThreadId } from "@t3tools/contracts";
 import * as AgentScope from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { volumeDiskRoom } from "@t3tools/shared/loadBalancing";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -780,11 +781,25 @@ const make = Effect.fn("makeHostResources")(function* () {
     );
   };
 
+  // Pick the T3 volume with the least placement headroom so snapshot summaries match load balancing
+  // even when mount discovery times out or omits a volume.
+  const pickTightestDiskSpace = (
+    volumes: ReadonlyArray<{ readonly free: number; readonly total: number } | null>,
+  ) =>
+    volumes.reduce<{ readonly free: number; readonly total: number } | null>((chosen, volume) => {
+      if (volume === null) return chosen;
+      if (chosen === null) return volume;
+      const volumeRoom = volumeDiskRoom(volume.free, volume.total);
+      const chosenRoom = volumeDiskRoom(chosen.free, chosen.total);
+      return volumeRoom < chosenRoom || (volumeRoom === chosenRoom && volume.free < chosen.free)
+        ? volume
+        : chosen;
+    }, null);
+
   const t3DiskDirs = [...new Set([config.baseDir, config.worktreesDir])];
 
-  // The volume under the most pressure decides, so a severe small volume is not hidden by a larger one.
-  const diskSpace = Effect.gen(function* () {
-    const previous = (yield* Ref.get(levels)).disk;
+  // Untraced: called on every pressure tick; the volume under the most pressure decides.
+  const diskSpace = Effect.fnUntraced(function* (previous: HostPressureLevel) {
     const volumes = yield* Effect.forEach(t3DiskDirs, (dir) => readDiskSpace(dir), {
       concurrency: MAX_IN_FLIGHT_PRIMARY_PROBES,
     });
@@ -878,11 +893,10 @@ const make = Effect.fn("makeHostResources")(function* () {
   });
 
   const sampleDisks = Effect.gen(function* () {
-    const previous = (yield* Ref.get(levels)).disk;
     const primaryStats = yield* Effect.forEach(t3DiskDirs, (dir) => readDiskSpace(dir), {
       concurrency: MAX_IN_FLIGHT_PRIMARY_PROBES,
     });
-    const disk = pickWorstDiskSpace(previous, primaryStats);
+    const disk = pickTightestDiskSpace(primaryStats);
     const statsByPath = new Map(t3DiskDirs.map((dir, index) => [dir, primaryStats[index] ?? null]));
     let mounts: ReadonlyArray<DiscoveredMount> = [];
     // Reserve primary slots strictly for `t3DiskDirs`; run all optional discovery and mount probes
@@ -987,7 +1001,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       cpuIdle = cpuIdleBetween(earlier, hostCpu);
     }
     yield* Ref.set(lastHostCpu, hostCpu);
-    const disk = yield* diskSpace;
+    const disk = yield* diskSpace(previous.disk);
     const sample: PressureSample = {
       memorySome: psiAverage(memoryPsi, "some", "avg10"),
       memoryFull: psiAverage(memoryPsi, "full", "avg10"),

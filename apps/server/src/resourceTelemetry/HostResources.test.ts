@@ -3,6 +3,7 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import type * as NodeOS from "node:os";
 import * as AgentScope from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { chooseLoadBalancedEnvironment } from "@t3tools/shared/loadBalancing";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -355,6 +356,41 @@ describe("HostResources.layer", () => {
         { mount: "/", freeBytes: 20 * GiB, totalBytes: 100 * GiB },
       ]);
     }).pipe(Effect.provide(layerConfig)),
+  );
+
+  it.effect(
+    "summarizes the tightest T3 volume for placement even when mount discovery omits it",
+    () =>
+      Effect.gen(function* () {
+        setup();
+        host.disk = { bavail: 4 * 1024 * 1024, blocks: 40 * 1024 * 1024, bsize: 1024 };
+        host.worktreesDisk = {
+          bavail: 190 * 1024 * 1024,
+          blocks: 4096 * 1024 * 1024,
+          bsize: 1024,
+        };
+        const snapshot = yield* read;
+        expect(snapshot.diskFreeBytes).toBe(4 * GiB);
+        expect(snapshot.diskTotalBytes).toBe(40 * GiB);
+        expect(snapshot.disks).toBeUndefined();
+
+        const healthyPeer = {
+          ...snapshot,
+          cpuUtilization: 0.6,
+          loadAverage: 5,
+          diskFreeBytes: 2048 * GiB,
+          diskTotalBytes: 4096 * GiB,
+        };
+        expect(
+          chooseLoadBalancedEnvironment(
+            [
+              { environmentId: "constrained", resources: snapshot, weight: 1 },
+              { environmentId: "healthy", resources: healthyPeer, weight: 1 },
+            ],
+            snapshot.sampledAt,
+          ),
+        ).toBe("healthy");
+      }).pipe(Effect.provide(linuxHost(unlimitedCgroup))),
   );
 
   it.effect("bounds total in-flight native FS probes when realpath and statfs stall", () =>
@@ -804,6 +840,30 @@ describe("HostResources pressure on Linux", () => {
       host.disk = { bavail: 3 * 1024 * 1024 * 2, blocks: 1024 * 1024 * 1024, bsize: 512 };
       const pressure = yield* (yield* HostResources.HostResources).readPressure;
       expect(pressure).toMatchObject({ disk: "severe", diskFreeBytes: 3 * GiB });
+    }).pipe(
+      Effect.provide(
+        pressured({
+          "/proc/pressure/cpu": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
+        }),
+      ),
+    ),
+  );
+
+  it.effect("selects the worst disk with reset hysteresis after an episode gap", () =>
+    Effect.gen(function* () {
+      setup();
+      const hostResources = yield* HostResources.HostResources;
+      host.disk = { bavail: 2 * 1024 * 1024, blocks: 40 * 1024 * 1024, bsize: 1024 };
+      host.worktreesDisk = { bavail: 190 * 1024 * 1024, blocks: 4096 * 1024 * 1024, bsize: 1024 };
+      expect((yield* hostResources.readPressure).disk).toBe("severe");
+
+      // After a 35 s gap, 3.9/40 GiB is only elevated when graded fresh while 190/4096 GiB stays severe.
+      yield* TestClock.adjust("35 seconds");
+      host.disk = { bavail: 3_993_600, blocks: 40 * 1024 * 1024, bsize: 1024 };
+      const afterGap = yield* hostResources.readPressure;
+      expect(afterGap.disk).toBe("severe");
+      // `roundCoarsely` buckets 190 GiB to 192 GiB; the 3.9 GiB disk would read as 4 GiB.
+      expect(afterGap.diskFreeBytes).toBe(192 * GiB);
     }).pipe(
       Effect.provide(
         pressured({
