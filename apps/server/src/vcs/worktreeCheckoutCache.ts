@@ -227,14 +227,16 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     );
   });
 
-  const REPO_BUCKET_NAME = /^[0-9a-f]{16}$/;
-  const isTransientCacheName = (name: string) =>
-    name.startsWith(".staging-") || name.includes(".trash-");
+  const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+  const REPO_BUCKET_NAME = new RegExp(`^[0-9a-f]{16}(?:\\.trash-${UUID})?$`);
+  const STAGING_ENTRY_NAME = new RegExp(`^\\.staging-${UUID}(?:\\.trash-${UUID})?$`);
+  const TRASHED_CACHE_ENTRY_NAME = new RegExp(`^[0-9a-f]{40}-[0-9a-f]{16}\\.trash-${UUID}$`);
+  const ATTRIBUTES_TEMP_FILE = new RegExp(`^\\.attributes-${UUID}(?:\\.lock)?$`);
 
   /**
    * Recognizes a primary cache created before owner markers existed: a real directory at its
-   * canonical path holding only 16-hex repository buckets (with cache entries or transient
-   * staging/trash dirs) and no foreign owner marker.
+   * canonical path holding only 16-hex repository bucket directories (or trashed buckets) whose
+   * contents match the exact cache entry, staging, trash, and `.attributes-<uuid>` layout.
    */
   const isLegacyPrimaryCache = Effect.fnUntraced(
     function* (root: string) {
@@ -243,13 +245,24 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       const top = yield* fileSystem.readDirectory(root);
       if (top.length === 0) return false;
       for (const name of top) {
-        if (name.startsWith(OWNER_PREFIX)) return false;
-        if (name === ROOTS_FILE || isTransientCacheName(name)) continue;
         if (!REPO_BUCKET_NAME.test(name)) return false;
         const bucketPath = path.join(root, name);
         if ((yield* fileSystem.lstat(bucketPath)).type !== "Directory") return false;
         for (const child of yield* fileSystem.readDirectory(bucketPath)) {
-          if (!ENTRY_NAME.test(child) && !isTransientCacheName(child)) return false;
+          const childPath = path.join(bucketPath, child);
+          const childInfo = yield* fileSystem.lstat(childPath);
+          if (ATTRIBUTES_TEMP_FILE.test(child)) {
+            if (childInfo.type !== "File") return false;
+            continue;
+          }
+          if (childInfo.type !== "Directory") return false;
+          if (STAGING_ENTRY_NAME.test(child) || TRASHED_CACHE_ENTRY_NAME.test(child)) continue;
+          if (!ENTRY_NAME.test(child)) return false;
+          const [filesInfo, indexInfo] = yield* Effect.all([
+            fileSystem.lstat(path.join(childPath, "files")),
+            fileSystem.lstat(path.join(childPath, "index")),
+          ]);
+          if (filesInfo.type !== "Directory" || indexInfo.type !== "File") return false;
         }
       }
       return true;

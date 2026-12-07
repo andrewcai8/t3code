@@ -93,6 +93,8 @@ const setup = Effect.fn(function* (
     readonly throughSymlink?: boolean;
     /** The primary cache sits under `home-link`, a symlink to `home-a`. */
     readonly primaryThroughSymlink?: boolean;
+    /** Place the primary cache inside `root` so it shares the worktrees' volume on Btrfs runs too. */
+    readonly primaryInRoot?: boolean;
     /** Report a pre-existing fallback `.t3-checkout-cache` as living on another device. */
     readonly externalCacheOnOtherDevice?: boolean;
     /** Clones with the Linux cloner and these tools. */
@@ -153,12 +155,14 @@ const setup = Effect.fn(function* (
           Effect.provideService(HostProcess.Environment, options.fake.env),
           Effect.provideService(FileSystem.FileSystem, options.fake.fileSystem),
         ))!;
-  const defaultCacheDir = (yield* ServerConfig.ServerConfig).worktreeCheckoutCacheDir;
-  let worktreeCheckoutCacheDir = defaultCacheDir;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  let worktreeCheckoutCacheDir = serverConfig.worktreeCheckoutCacheDir;
   if (options.primaryThroughSymlink) {
     NodeFS.mkdirSync(NodePath.join(root, "home-a"));
     NodeFS.symlinkSync("home-a", NodePath.join(root, "home-link"));
     worktreeCheckoutCacheDir = NodePath.join(root, "home-link", "worktree-checkouts");
+  } else if (options.primaryInRoot) {
+    worktreeCheckoutCacheDir = NodePath.join(root, "worktree-checkouts");
   }
   const externalCache = NodePath.join(root, ".t3-checkout-cache");
   // The cache folder, and a faked subvolume, seem to be on other volumes than the worktrees.
@@ -181,6 +185,10 @@ const setup = Effect.fn(function* (
   };
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
+      Effect.provideService(ServerConfig.ServerConfig, {
+        ...serverConfig,
+        worktreeCheckoutCacheDir,
+      }),
       Effect.provideService(FileSystem.FileSystem, cacheFileSystem),
       Effect.provideService(CheckoutCloner.CheckoutCloner, clone),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -423,13 +431,22 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
 
   it.effect("uses and clears a legacy primary cache created without an owner marker", () =>
     Effect.gen(function* () {
-      const fixture = yield* setup();
+      const fixture = yield* setup({ primaryInRoot: true });
       const base = yield* fixture.create("base", "main", false);
       yield* fixture.build(base);
-      // Simulate upgrading from a version that wrote primary cache buckets without an owner marker.
+      // Simulate upgrading from a pre-marker version, including a crash-leftover attributes index.
       for (const name of NodeFS.readdirSync(fixture.cacheDir)) {
         if (name.startsWith("owner-")) {
           NodeFS.rmSync(NodePath.join(fixture.cacheDir, name));
+        } else if (/^[0-9a-f]{16}$/.test(name)) {
+          NodeFS.writeFileSync(
+            NodePath.join(
+              fixture.cacheDir,
+              name,
+              ".attributes-12345678-1234-1234-1234-1234567890ab",
+            ),
+            "",
+          );
         }
       }
       const fast = yield* fixture.create("from-legacy");
@@ -441,21 +458,22 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("build and clear leave a pre-existing unowned primary cache directory untouched", () =>
-    Effect.gen(function* () {
-      const fixture = yield* setup();
-      NodeFS.mkdirSync(fixture.cacheDir, { recursive: true });
-      NodeFS.writeFileSync(NodePath.join(fixture.cacheDir, "sentinel"), "");
+  it.effect.each(["sentinel", "roots", "notes.trash-old"] as const)(
+    "build and clear leave a pre-existing unowned primary cache holding %s untouched",
+    (fileName) =>
+      Effect.gen(function* () {
+        const fixture = yield* setup();
+        NodeFS.mkdirSync(fixture.cacheDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(fixture.cacheDir, fileName), "");
 
-      const base = yield* fixture.create("base", "main", false);
-      yield* fixture.build(base);
-      assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), ["sentinel"]);
+        const base = yield* fixture.create("base", "main", false);
+        yield* fixture.build(base);
+        assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), [fileName]);
 
-      yield* fixture.clearOnly;
-      // Wait for clear's fiber to drain through the shared build semaphore.
-      yield* fixture.build(base);
-      assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), ["sentinel"]);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+        yield* fixture.clearOnly;
+        yield* fixture.build(base);
+        assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), [fileName]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("leaves no copy behind when creating a worktree is interrupted mid-snapshot", () =>
