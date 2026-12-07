@@ -52,6 +52,7 @@ describe("storage cleanup settings", () => {
       logsAfterDays: null,
       cloudMachinesAfterDays: 1,
       subagentChatsAfterDays: null,
+      subagentWorktreeSettledAfterHours: null,
     });
   });
 
@@ -68,7 +69,7 @@ describe("storage cleanup settings", () => {
       },
     });
     expect(settings.worktreeCleanup).toMatchObject({
-      rules: { worktreeKeepWhen: "uncommitted-changes" },
+      rules: { worktreeKeepWhen: "uncommitted-changes", subagentWorktreeSettledAfterHours: null },
     });
     expect(
       decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "tracked-changes" } }),
@@ -76,6 +77,43 @@ describe("storage cleanup settings", () => {
     expect(() =>
       decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "unknown" } }),
     ).toThrow();
+  });
+
+  it("accepts a settled subagent worktree retention from 0 hours to a year", () => {
+    const rules = (hours: unknown) => ({
+      worktreeAfterDays: null,
+      worktreeOnMerge: false,
+      worktreeOnDelete: false,
+      worktreeUnchanged: false,
+      subagentWorktreeSettledAfterHours: hours,
+    });
+    for (const hours of [0, 2, 8760]) {
+      expect(
+        decodeServerSettings({ storageCleanup: { subagentWorktreeSettledAfterHours: hours } })
+          .storageCleanup.subagentWorktreeSettledAfterHours,
+      ).toBe(hours);
+      expect(
+        decodeServerSettings({ worktreeCleanup: { mode: "custom", rules: rules(hours) } })
+          .worktreeCleanup,
+      ).toMatchObject({ rules: { subagentWorktreeSettledAfterHours: hours } });
+      expect(
+        decodeServerSettingsPatch({
+          storageCleanup: { subagentWorktreeSettledAfterHours: hours },
+          worktreeCleanup: { mode: "custom", rules: { subagentWorktreeSettledAfterHours: hours } },
+        }),
+      ).toEqual({
+        storageCleanup: { subagentWorktreeSettledAfterHours: hours },
+        worktreeCleanup: { mode: "custom", rules: { subagentWorktreeSettledAfterHours: hours } },
+      });
+    }
+    for (const hours of [-1, 1.5, 8761]) {
+      expect(() =>
+        decodeServerSettingsPatch({ storageCleanup: { subagentWorktreeSettledAfterHours: hours } }),
+      ).toThrow();
+      expect(() =>
+        decodeServerSettings({ worktreeCleanup: { mode: "custom", rules: rules(hours) } }),
+      ).toThrow();
+    }
   });
 });
 

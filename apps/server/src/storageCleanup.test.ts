@@ -2353,6 +2353,87 @@ describe("subagent worktree ownership", () => {
   );
 });
 
+describe("settled subagent worktrees", () => {
+  const HOUR_MS = 60 * 60 * 1_000;
+  const settledSubagentFixture = Effect.fnUntraced(function* (
+    hours: number | null,
+    settledAgoMs: number,
+    sharedWithParent = false,
+  ) {
+    yield* TestClock.setTime(NOW_MS);
+    const fixture = yield* cleanupFixture({
+      ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+      worktreeSettledAfterDays: 8,
+      subagentWorktreeSettledAfterHours: hours,
+    });
+    const settled = { settledAt: at(-settledAgoMs), updatedAt: at(-settledAgoMs) };
+    const parent = shell({
+      ...settled,
+      settledOverride: "settled",
+      branch: sharedWithParent ? "feature" : null,
+      worktreePath: sharedWithParent ? fixture.worktree : null,
+    });
+    const child = shell({
+      ...settled,
+      id: ThreadId.make("child"),
+      branch: "feature",
+      worktreePath: fixture.worktree,
+      status: "completed",
+      lineage: {
+        parentThreadId: parent.id,
+        rootThreadId: parent.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    fixture.setThreads([child, parent]);
+    return { ...fixture, parent, child };
+  });
+
+  it.effect.each([
+    { hours: null, settledAgo: 3 * HOUR_MS, outcome: "kept", reason: "Settled for 0 of 8 days" },
+    { hours: 0, settledAgo: 2 * 60_000, outcome: "removed", reason: "Settled for 0 hours" },
+    { hours: 0, settledAgo: 30_000, outcome: "kept", reason: "Settled moments ago" },
+    { hours: 2, settledAgo: HOUR_MS, outcome: "kept", reason: "Settled for 1 of 2 hours" },
+    { hours: 2, settledAgo: 3 * HOUR_MS, outcome: "removed", reason: "Settled for 3 hours" },
+  ] as const)(
+    "with the rule at $hours hours, a subagent settled $settledAgo ms ago is $outcome",
+    ({ hours, settledAgo, outcome, reason }) =>
+      Effect.gen(function* () {
+        const fixture = yield* settledSubagentFixture(hours, settledAgo);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries[0]).toMatchObject({ threadId: fixture.child.id, outcome, reason });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(outcome === "kept");
+      }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  it.effect("keeps a worktree a top-level thread shares with its subagent", () =>
+    Effect.gen(function* () {
+      const fixture = yield* settledSubagentFixture(2, 3 * HOUR_MS, true);
+      const report = yield* fixture.service.runNow;
+      expect(report.entries[0]).toMatchObject({
+        threadId: fixture.parent.id,
+        outcome: "kept",
+        reason: "Settled for 0 of 8 days",
+      });
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+    }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  it.effect("keeps a settled subagent's worktree with uncommitted changes", () =>
+    Effect.gen(function* () {
+      const fixture = yield* settledSubagentFixture(2, 3 * HOUR_MS);
+      yield* fixture.fs.writeFileString(`${fixture.worktree}/tracked.txt`, "edited\n");
+      const report = yield* fixture.service.runNow;
+      expect(report.entries[0]).toMatchObject({
+        threadId: fixture.child.id,
+        outcome: "kept",
+        reason: "Has uncommitted changes (1 file)",
+      });
+      expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe("edited\n");
+    }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+});
+
 describe("deleted thread worktrees", () => {
   const parent = (worktreePath: string) =>
     shell({ branch: "feature", worktreePath, deletedAt: at(-DAY_MS) });
