@@ -9,6 +9,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -16,6 +17,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as ServerConfig from "../config.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
+import { fakeBtrfs } from "./testing/fakeBtrfs.ts";
+import { untilChanged } from "./testing/untilChanged.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 
 // Tests close their own scope first, so background cache builds finish before the temp folder goes.
@@ -84,16 +87,32 @@ const setup = Effect.fn(function* (
     readonly snapshots?: boolean;
     readonly failWhole?: boolean;
     readonly cacheOnOtherVolume?: boolean;
+    /** The worktrees folder is a Btrfs subvolume: real on a Btrfs run, else another device. */
+    readonly worktreesSubvolume?: boolean;
+    /** The worktrees folder is reached through `link`, a symlink to the folder `a`. */
+    readonly throughSymlink?: boolean;
+    /** Clones with the Linux cloner and these tools. */
+    readonly fake?: Effect.Success<ReturnType<typeof fakeBtrfs>>;
   } = {},
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
-  const root = yield* fileSystem.makeTempDirectoryScoped({
-    prefix: "worktree-checkout-cache-",
-    ...(btrfsDir === undefined ? {} : { directory: btrfsDir }),
-  });
+  const root = NodeFS.realpathSync(
+    yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "worktree-checkout-cache-",
+      ...(btrfsDir === undefined ? {} : { directory: btrfsDir }),
+    }),
+  );
   const repo = NodePath.join(root, "repo");
-  const worktrees = NodePath.join(root, "worktrees");
-  NodeFS.mkdirSync(worktrees);
+  const worktrees = NodePath.join(root, ...(options.throughSymlink ? ["link"] : []), "worktrees");
+  if (options.throughSymlink) {
+    NodeFS.mkdirSync(NodePath.join(root, "a"));
+    NodeFS.symlinkSync("a", NodePath.join(root, "link"));
+  }
+  if (options.worktreesSubvolume && btrfsDir !== undefined) {
+    NodeChildProcess.execFileSync("btrfs", ["subvolume", "create", worktrees], { stdio: "ignore" });
+  } else {
+    NodeFS.mkdirSync(worktrees);
+  }
   NodeFS.mkdirSync(repo);
   sh(repo, ["init", "-q", "-b", "main"]);
   sh(repo, ["config", "user.name", "Test"]);
@@ -118,25 +137,34 @@ const setup = Effect.fn(function* (
     if (ChildProcess.isStandardCommand(command)) spawned.push(command.args.map(String));
     return delegate.spawn(command);
   });
-  const clone = yield* testCloner({
-    snapshots: options.snapshots ?? false,
-    failWhole: options.failWhole ?? false,
-  });
+  const clone =
+    options.fake === undefined
+      ? yield* testCloner({
+          snapshots: options.snapshots ?? false,
+          failWhole: options.failWhole ?? false,
+        })
+      : (yield* CheckoutCloner.CheckoutCloner.pipe(
+          Effect.provide(CheckoutCloner.layer),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, options.fake.env),
+          Effect.provideService(FileSystem.FileSystem, options.fake.fileSystem),
+        ))!;
   const { worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
-  // The cache folder seems to be on another volume than the worktrees.
-  const cacheFileSystem: FileSystem.FileSystem = options.cacheOnOtherVolume
-    ? {
-        ...fileSystem,
-        stat: (target) =>
-          fileSystem
-            .stat(target)
-            .pipe(
-              Effect.map((info) =>
-                target === worktreeCheckoutCacheDir ? { ...info, dev: info.dev + 1n } : info,
-              ),
-            ),
-      }
-    : fileSystem;
+  // The cache folder, and a faked subvolume, seem to be on other volumes than the worktrees.
+  const fakeSubvolume = options.worktreesSubvolume && btrfsDir === undefined;
+  const deviceOffset = (target: string) =>
+    options.cacheOnOtherVolume && target === worktreeCheckoutCacheDir
+      ? 1n
+      : fakeSubvolume && (target === worktrees || target.startsWith(`${worktrees}/`))
+        ? 2n
+        : 0n;
+  const cacheFileSystem: FileSystem.FileSystem = {
+    ...fileSystem,
+    stat: (target) =>
+      fileSystem
+        .stat(target)
+        .pipe(Effect.map((info) => ({ ...info, dev: info.dev + deviceOffset(target) }))),
+  };
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.provideService(FileSystem.FileSystem, cacheFileSystem),
@@ -167,7 +195,10 @@ const setup = Effect.fn(function* (
         args.includes(NodePath.join(worktrees, name)) &&
         !args.includes("--no-checkout"),
     );
-  const volumeCache = NodePath.join(root, ".t3-checkout-cache");
+  const volumeCaches = [
+    NodePath.join(worktrees, ".t3-checkout-cache"),
+    NodePath.join(worktrees, "..", ".t3-checkout-cache"),
+  ];
   return {
     root,
     repo,
@@ -176,8 +207,17 @@ const setup = Effect.fn(function* (
     checkedOutWithGit,
     cacheDir: worktreeCheckoutCacheDir,
     // Where the cache keeps checkouts for these worktrees.
-    cacheRoot: () => (NodeFS.existsSync(volumeCache) ? volumeCache : worktreeCheckoutCacheDir),
+    cacheRoot: () => volumeCaches.find((dir) => NodeFS.existsSync(dir)) ?? worktreeCheckoutCacheDir,
     build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
+    /** Clears the cache and waits until it is done: the cache folder goes last. */
+    clear: provide(cache.clear).pipe(
+      Effect.andThen(
+        untilChanged(
+          NodePath.dirname(worktreeCheckoutCacheDir),
+          () => !NodeFS.existsSync(worktreeCheckoutCacheDir),
+        ),
+      ),
+    ),
   };
 });
 
@@ -207,6 +247,19 @@ const indexMatchesFiles = (worktreePath: string) => {
     if (ino !== Number(stat.ino & 0xffff_ffffn) || size !== Number(stat.size)) return false;
   }
   return true;
+};
+
+// Tracked files Git reads again: one not older than the index, to the second, may have changed
+// after the index was written.
+const racilyClean = (worktreePath: string) => {
+  const seconds = (file: string) =>
+    NodeFS.lstatSync(file, { bigint: true }).mtimeNs / 1_000_000_000n;
+  const index = seconds(
+    sh(worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "index"]),
+  );
+  return sh(worktreePath, ["ls-files", "-z"])
+    .split("\0")
+    .filter((name) => name !== "" && seconds(NodePath.join(worktreePath, name)) >= index);
 };
 
 // The fixtures need symlinks.
@@ -244,6 +297,90 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       const fast = yield* fixture.create("fast");
       assert.isFalse(fixture.checkedOutWithGit("fast"));
       assert.equal(sh(fast, ["status", "--porcelain"]), "");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps the cache inside a subvolume that holds the worktrees directly", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ cacheOnOtherVolume: true, worktreesSubvolume: true });
+      yield* fixture.build(yield* fixture.create("stock", "main", false));
+      assert.equal(fixture.cacheRoot(), NodePath.join(fixture.worktrees, ".t3-checkout-cache"));
+      assert.isFalse(NodeFS.existsSync(NodePath.join(fixture.root, ".t3-checkout-cache")));
+
+      const fast = yield* fixture.create("direct");
+      assert.isFalse(fixture.checkedOutWithGit("direct"));
+      assert.equal(sh(fast, ["status", "--porcelain"]), "");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("gives a new worktree files older than its index, so Git does not read them", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      yield* fixture.build(yield* fixture.create("stock", "main", false));
+      const fast = yield* fixture.create("fast");
+      assert.isFalse(fixture.checkedOutWithGit("fast"));
+      assert.deepStrictEqual(racilyClean(fast), []);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("clearing deletes the cache a symlink led to, not where the symlink points now", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ cacheOnOtherVolume: true, throughSymlink: true });
+      yield* fixture.build(yield* fixture.create("base", "main", false));
+      const built = NodePath.join(fixture.root, "a", ".t3-checkout-cache");
+      assert.isTrue(NodeFS.existsSync(built));
+      const other = NodePath.join(fixture.root, "b", ".t3-checkout-cache");
+      NodeFS.mkdirSync(other, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(other, "sentinel"), "");
+      NodeFS.rmSync(NodePath.join(fixture.root, "link"));
+      NodeFS.symlinkSync("b", NodePath.join(fixture.root, "link"));
+
+      yield* fixture.clear;
+      assert.isFalse(NodeFS.existsSync(built));
+      assert.deepStrictEqual(NodeFS.readdirSync(other), ["sentinel"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("clearing keeps a cache folder that replaced the one this server made", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ cacheOnOtherVolume: true });
+      yield* fixture.build(yield* fixture.create("base", "main", false));
+      const cache = fixture.cacheRoot();
+      assert.equal(cache, NodePath.join(fixture.root, ".t3-checkout-cache"));
+      NodeFS.rmSync(cache, { recursive: true });
+      NodeFS.mkdirSync(cache);
+      NodeFS.writeFileSync(NodePath.join(cache, "sentinel"), "");
+
+      yield* fixture.clear;
+      assert.deepStrictEqual(NodeFS.readdirSync(cache), ["sentinel"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("leaves no copy behind when creating a worktree is interrupted mid-snapshot", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const fake = yield* fakeBtrfs({
+        directory: yield* fileSystem.makeTempDirectoryScoped({ prefix: "fake-btrfs-" }),
+        btrfs: "full",
+        reflink: true,
+      });
+      const fixture = yield* setup({ fake });
+      yield* fixture.build(yield* fixture.create("base", "main", false));
+      fake.slowSnapshots(0.5);
+
+      const creating = yield* fixture.create("interrupted").pipe(Effect.forkChild);
+      yield* fake.until(() =>
+        fake
+          .commands()
+          .some(
+            (command) =>
+              command.startsWith("btrfs subvolume snapshot") && command.includes(".cow-"),
+          ),
+      );
+      yield* Fiber.interrupt(creating);
+      // The snapshot command ignored SIGTERM and finished; whatever it made must be gone.
+      yield* fake.until(() => fake.snapshotted().some((copy) => copy.includes(".cow-")));
+      assert.deepStrictEqual(NodeFS.readdirSync(fixture.worktrees), ["base"]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

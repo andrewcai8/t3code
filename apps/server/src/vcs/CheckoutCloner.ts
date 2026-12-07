@@ -3,7 +3,9 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeModule from "node:module";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -97,14 +99,36 @@ const makeClonefile = Effect.gen(function* () {
   });
 });
 
-/** True when the command exits with 0. Interrupting it kills the command. */
+// A snapshot, or a reflinked copy of a large checkout, takes seconds; a slower command is stuck.
+const COMMAND_TIMEOUT = "5 minutes";
+// A snapshot ioctl finishes after SIGTERM, so a stopped command gets this long before SIGKILL.
+const KILL_GRACE = "2 seconds";
+// A probe that found no way to clone may have met a tool failing for a moment.
+const PROBE_RETRY_MS = 60_000;
+
+/**
+ * True when the command exits with 0 before the timeout. Interrupting it, or the timeout, stops
+ * the command and waits for it to exit, so nothing it does lands after the caller moves on.
+ */
 const run = (env: NodeJS.ProcessEnv, command: string, args: ReadonlyArray<string>) =>
   Effect.callback<boolean>((resume) => {
     const child = NodeChildProcess.spawn(command, args, { env, stdio: "ignore" });
     child.once("error", () => resume(Effect.succeed(false)));
     child.once("exit", (code) => resume(Effect.succeed(code === 0)));
-    return Effect.sync(() => void child.kill());
-  });
+    const exited = Effect.callback<void>((resumeExit) => {
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+        return resumeExit(Effect.void);
+      }
+      child.once("exit", () => resumeExit(Effect.void));
+    });
+    return Effect.sync(() => child.kill("SIGTERM")).pipe(
+      Effect.andThen(exited),
+      Effect.timeoutOrElse({
+        duration: KILL_GRACE,
+        orElse: () => Effect.sync(() => child.kill("SIGKILL")).pipe(Effect.andThen(exited)),
+      }),
+    );
+  }).pipe(Effect.timeoutOrElse({ duration: COMMAND_TIMEOUT, orElse: () => Effect.succeed(false) }));
 
 // The root folder of every Btrfs subvolume has inode 256 (BTRFS_FIRST_FREE_OBJECTID).
 const isSubvolume = (info: FileSystem.File.Info) =>
@@ -210,15 +234,34 @@ const makeLinux = Effect.gen(function* () {
     }).pipe(Effect.ensuring(fileSystem.remove(root, { recursive: true }).pipe(Effect.ignore)));
   });
 
-  // Keyed by device: one answer per volume, and a failed probe is tried again next time.
-  const volumes = new Map<bigint, VolumeCloner | undefined>();
+  // One probe per device, shared by every caller while it runs. One that found no way to clone
+  // holds until `retryAt`; a working cloner holds for good.
+  const volumes = new Map<
+    bigint,
+    { readonly volume: Deferred.Deferred<VolumeCloner | undefined>; readonly retryAt: number }
+  >();
   return (directory: string) =>
     Effect.gen(function* () {
       const { dev } = yield* fileSystem.stat(directory);
-      if (volumes.has(dev)) return volumes.get(dev);
-      const volume = yield* probe(directory);
-      volumes.set(dev, volume);
-      return volume;
+      const now = yield* Clock.currentTimeMillis;
+      const known = volumes.get(dev);
+      if (known !== undefined && now < known.retryAt) return yield* Deferred.await(known.volume);
+      const volume = Deferred.makeUnsafe<VolumeCloner | undefined>();
+      volumes.set(dev, { volume, retryAt: Infinity });
+      // Uninterruptible: callers that share the probe wait for it whoever started it.
+      yield* probe(directory).pipe(
+        Effect.orElseSucceed(() => undefined),
+        Effect.tap((found) =>
+          found === undefined
+            ? Clock.currentTimeMillis.pipe(
+                Effect.map((at) => void volumes.set(dev, { volume, retryAt: at + PROBE_RETRY_MS })),
+              )
+            : Effect.void,
+        ),
+        Deferred.into(volume),
+        Effect.uninterruptible,
+      );
+      return yield* Deferred.await(volume);
     }).pipe(Effect.orElseSucceed(() => undefined));
 });
 

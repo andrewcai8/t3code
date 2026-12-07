@@ -6,7 +6,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import { fakeBtrfs } from "./testing/fakeBtrfs.ts";
@@ -105,6 +107,83 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("CheckoutCloner
       yield* volume.removeDirectory(NodePath.join(root, "cache"));
       assert.isFalse(NodeFS.existsSync(NodePath.join(root, "cache")));
       assert.include(fake.commands(), `btrfs subvolume delete ${files}`);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("probes a volume once when several first uses arrive together", () =>
+    Effect.gen(function* () {
+      const root = yield* tempDirectory();
+      const fake = yield* fakeBtrfs({
+        directory: NodePath.join(root, "fake"),
+        btrfs: "full",
+        reflink: true,
+      });
+      const volumeOf = (yield* linuxCloner(fake))!;
+      const volumes = yield* Effect.all(
+        Array.from({ length: 5 }, () => volumeOf(root)),
+        { concurrency: "unbounded" },
+      );
+      assert.isTrue(volumes.every((volume) => volume?.snapshots === true));
+      assert.lengthOf(
+        fake.commands().filter((command) => command.startsWith("btrfs subvolume create")),
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("clones again a minute after a tool failed during the probe", () =>
+    Effect.gen(function* () {
+      const root = yield* tempDirectory();
+      const fake = yield* fakeBtrfs({
+        directory: NodePath.join(root, "fake"),
+        btrfs: "full",
+        reflink: false,
+      });
+      const volumeOf = (yield* linuxCloner(fake))!;
+      fake.setBroken(true);
+      assert.isUndefined(yield* volumeOf(root));
+      fake.setBroken(false);
+      yield* TestClock.adjust("59 seconds");
+      assert.isUndefined(yield* volumeOf(root));
+      yield* TestClock.adjust("1 second");
+      assert.isTrue((yield* volumeOf(root))?.snapshots);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // A snapshot that ignores SIGTERM for `seconds`, interrupted once it has started.
+  const interruptSlowSnapshot = Effect.fn(function* (seconds: number) {
+    const root = yield* tempDirectory();
+    const fake = yield* fakeBtrfs({
+      directory: NodePath.join(root, "fake"),
+      btrfs: "full",
+      reflink: true,
+    });
+    const volume = (yield* (yield* linuxCloner(fake))!(root))!;
+    const [source, destination] = [NodePath.join(root, "files"), NodePath.join(root, "copy")];
+    yield* volume.makeDirectory(source);
+    fake.slowSnapshots(seconds);
+    const cloning = yield* volume.clone(source, destination).pipe(Effect.forkChild);
+    yield* fake.until(() =>
+      fake.commands().includes(`btrfs subvolume snapshot ${source} ${destination}`),
+    );
+    yield* Fiber.interrupt(cloning);
+    return { fake, destination };
+  });
+
+  it.effect("an interrupted snapshot returns only once the command has exited", () =>
+    Effect.gen(function* () {
+      const { fake, destination } = yield* interruptSlowSnapshot(0.5);
+      assert.deepStrictEqual(fake.slowRunning(), []);
+      assert.include(fake.snapshotted(), destination);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // Live: the grace period before SIGKILL passes in real time.
+  it.live("kills an interrupted snapshot that keeps ignoring SIGTERM", () =>
+    Effect.gen(function* () {
+      const { fake, destination } = yield* interruptSlowSnapshot(30);
+      assert.deepStrictEqual(fake.slowRunning(), []);
+      assert.notInclude(fake.snapshotted(), destination);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
