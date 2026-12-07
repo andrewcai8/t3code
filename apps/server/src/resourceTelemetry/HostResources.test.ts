@@ -811,6 +811,27 @@ describe("HostResources pressure on Linux", () => {
     ),
   );
 
+  it.effect("keeps snapshot IO hysteresis independent of pressure subscribers and expires it", () =>
+    Effect.gen(function* () {
+      setup();
+      expect((yield* read).ioPressureLevel).toBe("elevated");
+      yield* TestClock.adjust("6 seconds");
+      expect((yield* read).ioPressureLevel).toBe("elevated");
+      yield* TestClock.adjust("35 seconds");
+      expect((yield* read).ioPressureLevel).toBe("none");
+    }).pipe(
+      Effect.provide(
+        pressured({
+          "/proc/pressure/io": [
+            "some avg10=20.00 avg60=20.00\nfull avg10=20.00 avg60=20.00\n",
+            "some avg10=10.00 avg60=10.00\nfull avg10=6.00 avg60=6.00\n",
+            "some avg10=10.00 avg60=10.00\nfull avg10=6.00 avg60=6.00\n",
+          ],
+        }),
+      ),
+    ),
+  );
+
   it.effect("drops stale IO hysteresis in read snapshots after pressure stops being watched", () =>
     Effect.gen(function* () {
       setup();
@@ -869,6 +890,44 @@ describe("HostResources pressure on Linux", () => {
         pressured({
           "/proc/pressure/cpu": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
         }),
+      ),
+    ),
+  );
+
+  it.effect("uses one gap decision when a slow disk probe straddles the episode gap", () =>
+    Effect.gen(function* () {
+      setup();
+      const config = yield* Config.ServerConfig;
+      const hostResources = yield* HostResources.HostResources;
+      host.disk = { bavail: 2 * 1024 * 1024, blocks: 40 * 1024 * 1024, bsize: 1024 };
+      host.worktreesDisk = { bavail: 190 * 1024 * 1024, blocks: 4096 * 1024 * 1024, bsize: 1024 };
+      const first = yield* hostResources.readPressure;
+      expect(first.disk).toBe("severe");
+
+      // Start at 29.9 s and complete at 30.3 s across the 30 s episode gap.
+      yield* TestClock.adjust("29900 millis");
+      host.disk = { bavail: 3_993_600, blocks: 40 * 1024 * 1024, bsize: 1024 };
+      const probeStarted = yield* Deferred.make<void>();
+      host.deferredStatfs.set(config.baseDir, () => {});
+      host.onStatfsStart = (path) => {
+        if (path === config.baseDir) Deferred.doneUnsafe(probeStarted, Exit.void);
+      };
+      const fiber = yield* Effect.forkChild(hostResources.readPressure);
+      yield* Deferred.await(probeStarted);
+      yield* TestClock.adjust("400 millis");
+      host.deferredStatfs.get(config.baseDir)?.();
+      const second = yield* Fiber.join(fiber);
+      expect(second.disk).toBe("severe");
+      expect(second.diskFreeBytes).toBe(192 * GiB);
+      expect(second.severeSince?.disk).not.toBe(first.severeSince?.disk);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layerConfig,
+          pressured({
+            "/proc/pressure/cpu": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
+          }),
+        ),
       ),
     ),
   );

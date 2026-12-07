@@ -624,6 +624,10 @@ const make = Effect.fn("makeHostResources")(function* () {
   const levels = yield* Ref.make(CALM);
   const severeSince = yield* Ref.make<HostPressureSevereSince>({});
   const lastSampledAt = yield* Ref.make<number | null>(null);
+  const lastSnapshotIo = yield* Ref.make<{
+    readonly level: HostPressureLevel;
+    readonly at: number;
+  } | null>(null);
   const unreadSamples = yield* Ref.make({ memory: 0, cpu: 0, io: 0, disk: 0 });
   const lastHostCpu = yield* Ref.make<CpuReading | null>(null);
   const lastAgentCpu = yield* Ref.make<{
@@ -798,14 +802,6 @@ const make = Effect.fn("makeHostResources")(function* () {
 
   const t3DiskDirs = [...new Set([config.baseDir, config.worktreesDir])];
 
-  // Untraced: called on every pressure tick; the volume under the most pressure decides.
-  const diskSpace = Effect.fnUntraced(function* (previous: HostPressureLevel) {
-    const volumes = yield* Effect.forEach(t3DiskDirs, (dir) => readDiskSpace(dir), {
-      concurrency: MAX_IN_FLIGHT_PRIMARY_PROBES,
-    });
-    return pickWorstDiskSpace(previous, volumes);
-  });
-
   const resolvedStorageDirs = new Map<string, string>();
 
   // Resolve symlinked storage dirs (e.g. `~/.t3 -> /work/.t3`) once per discovery TTL before matching mounts.
@@ -968,14 +964,15 @@ const make = Effect.fn("makeHostResources")(function* () {
         ? NodeOS.loadavg()[0]! / Math.max(1, NodeOS.availableParallelism())
         : null;
     const sampledBeforeStart = yield* Ref.get(lastSampledAt);
-    const unwatchedStart =
-      sampledBeforeStart === null ||
-      (yield* Clock.currentTimeMillis) - sampledBeforeStart > EPISODE_GAP_MS;
-    const previous = unwatchedStart ? CALM : yield* Ref.get(levels);
+    const previousCpuAtStart =
+      sampledBeforeStart !== null &&
+      (yield* Clock.currentTimeMillis) - sampledBeforeStart <= EPISODE_GAP_MS
+        ? (yield* Ref.get(levels)).cpu
+        : "none";
     // Host PSI also counts tasks a cgroup outside T3 holds back at its own cpu.max, so a level it
     // would raise is checked against the CPUs and the quotas the server itself has.
     const cgroup =
-      cpuSome !== null && cpuPsiLevel(previous.cpu, cpuSome) !== "none"
+      cpuSome !== null && cpuPsiLevel(previousCpuAtStart, cpuSome) !== "none"
         ? yield* serverCgroup
         : undefined;
     // Load can far exceed busy CPUs (Linux counts disk waits; a swapping Mac read 9.6 on 8 cores
@@ -1001,7 +998,16 @@ const make = Effect.fn("makeHostResources")(function* () {
       cpuIdle = cpuIdleBetween(earlier, hostCpu);
     }
     yield* Ref.set(lastHostCpu, hostCpu);
-    const disk = yield* diskSpace(previous.disk);
+    const diskVolumes = yield* Effect.forEach(t3DiskDirs, (dir) => readDiskSpace(dir), {
+      concurrency: MAX_IN_FLIGHT_PRIMARY_PROBES,
+    });
+    // Use one gap decision for volume selection, level grading, and episode timestamps so a slow
+    // probe straddling EPISODE_GAP_MS cannot mix stale hysteresis with a fresh episode.
+    const now = yield* Clock.currentTimeMillis;
+    const sampledBefore = yield* Ref.getAndSet(lastSampledAt, now);
+    const unwatched = sampledBefore === null || now - sampledBefore > EPISODE_GAP_MS;
+    const previous = unwatched ? CALM : yield* Ref.get(levels);
+    const disk = pickWorstDiskSpace(previous.disk, diskVolumes);
     const sample: PressureSample = {
       memorySome: psiAverage(memoryPsi, "some", "avg10"),
       memoryFull: psiAverage(memoryPsi, "full", "avg10"),
@@ -1039,9 +1045,6 @@ const make = Effect.fn("makeHostResources")(function* () {
       disk: unread.disk >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.disk,
     } satisfies PressureLevels;
     yield* Ref.set(levels, next);
-    const now = yield* Clock.currentTimeMillis;
-    const sampledBefore = yield* Ref.getAndSet(lastSampledAt, now);
-    const unwatched = sampledBefore === null || now - sampledBefore > EPISODE_GAP_MS;
     const since = yield* Ref.updateAndGet(severeSince, (previous) =>
       Object.fromEntries(
         HOST_PRESSURE_KINDS.flatMap((kind) =>
@@ -1186,12 +1189,15 @@ const make = Effect.fn("makeHostResources")(function* () {
       platform === "linux"
         ? psiAverage(yield* readFile("/proc/pressure/io"), "full", "avg60")
         : null;
-    const now = yield* Clock.currentTimeMillis;
-    const sampledBefore = yield* Ref.get(lastSampledAt);
-    const previousIo =
-      sampledBefore !== null && now - sampledBefore <= EPISODE_GAP_MS
-        ? (yield* Ref.get(levels)).io
-        : "none";
+    let ioPressureLevel: HostPressureLevel | undefined;
+    if (ioFull !== null) {
+      const now = yield* Clock.currentTimeMillis;
+      const previous = yield* Ref.get(lastSnapshotIo);
+      const previousIo =
+        previous !== null && now - previous.at <= EPISODE_GAP_MS ? previous.level : "none";
+      ioPressureLevel = ioPsiLevel(previousIo, ioFull);
+      yield* Ref.set(lastSnapshotIo, { level: ioPressureLevel, at: now });
+    }
     return {
       sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
       cpuUtilization,
@@ -1202,7 +1208,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       diskFreeBytes: disk?.free ?? null,
       diskTotalBytes: disk?.total ?? null,
       ...(disks.length > 0 ? { disks } : {}),
-      ...(ioFull === null ? {} : { ioPressureLevel: ioPsiLevel(previousIo, ioFull) }),
+      ...(ioPressureLevel === undefined ? {} : { ioPressureLevel }),
     };
   });
 
