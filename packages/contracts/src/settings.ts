@@ -1242,7 +1242,6 @@ export const WorktreeCleanupRules = Schema.Struct({
   worktreeOnMerge: Schema.Boolean,
   worktreeOnDelete: Schema.Boolean,
   worktreeUnchanged: Schema.Boolean,
-  /** Hours after a worktree's threads, all of them subagents, have settled before it is removed. */
   subagentWorktreeSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -1454,6 +1453,10 @@ export const StorageCleanupSettings = Schema.Struct({
   subagentChatsAfterDays: StorageRetentionDays.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /**
+   * Hours a worktree whose threads are all settled subagents may sit before it is removed. Null
+   * leaves it to the other rules.
+   */
   subagentWorktreeSettledAfterHours: SubagentSettledWorktreeRetentionHours.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),

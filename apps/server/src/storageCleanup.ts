@@ -1856,7 +1856,6 @@ const make = Effect.gen(function* () {
             ? [DateTime.toEpochMillis(member.settledAt)]
             : [],
         );
-        // A worktree only settled subagents use has no person coming back to it.
         const subagentHours =
           !deleted && subagentSettles.length === group.length
             ? settings.subagentWorktreeSettledAfterHours
