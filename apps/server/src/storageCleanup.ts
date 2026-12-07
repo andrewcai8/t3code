@@ -445,6 +445,23 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => null),
   );
 
+  // A gitfile whose target is missing holds no repository data. An unreadable one counts.
+  // Parsed and joined as Git does: only trailing CR/LF is stripped, and `..` is left to the
+  // kernel so a symlinked parent resolves the same way.
+  const isDanglingGitfile = Effect.fn("storageCleanup.isDanglingGitfile")(
+    function* (directory: string, name: string) {
+      const gitPath = path.join(directory, name);
+      if ((yield* fs.lstat(gitPath)).type !== "File") return false;
+      const contents = (yield* fs.readFileString(gitPath)).replace(/[\r\n]+$/u, "");
+      if (!contents.startsWith("gitdir: ") || contents.length === 8) return false;
+      const gitDir = contents.slice(8);
+      // Statting a network path makes Windows sign in to its host with the user's credentials.
+      if (isNetworkPath(gitDir)) return false;
+      return !(yield* fs.exists(path.isAbsolute(gitDir) ? gitDir : `${directory}/${gitDir}`));
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
   const measureWorktree = Effect.fn("storageCleanup.measureWorktree")(
     function* (worktreePath: string, inspectRepositories: boolean | "plain-folder" = false) {
       const root = yield* fs.realPath(worktreePath);
@@ -488,22 +505,6 @@ const make = Effect.gen(function* () {
           (markers.has("head") && markers.has("objects") && markers.has("refs"))
         );
       };
-      // A gitfile whose target is missing holds no repository data. An unreadable one counts.
-      // Parsed and joined as Git does: only trailing CR/LF is stripped, and `..` is left to the
-      // kernel so a symlinked parent resolves the same way.
-      const isDanglingGitfile = Effect.fn("storageCleanup.isDanglingGitfile")(
-        function* (directory: string, name: string) {
-          const gitPath = path.join(directory, name);
-          if ((yield* fs.lstat(gitPath)).type !== "File") return false;
-          const contents = (yield* fs.readFileString(gitPath)).replace(/[\r\n]+$/u, "");
-          if (!contents.startsWith("gitdir: ") || contents.length === 8) return false;
-          const gitDir = contents.slice(8);
-          // Statting a network path makes Windows sign in to its host with the user's credentials.
-          if (isNetworkPath(gitDir)) return false;
-          return !(yield* fs.exists(path.isAbsolute(gitDir) ? gitDir : `${directory}/${gitDir}`));
-        },
-        Effect.orElseSucceed(() => false),
-      );
       const pending = [root];
       let entries = 1;
       let bytes = 0;
@@ -708,6 +709,8 @@ const make = Effect.gen(function* () {
       if (skipped(parent)) return [];
       const result: string[] = [];
       for (const name of yield* fs.readDirectory(parent).pipe(Effect.orElseSucceed(() => []))) {
+        // Hidden folders hold caches and tool state, never a thread's worktree.
+        if (name.startsWith(".")) continue;
         const target = path.join(parent, name);
         if (!inside(parent, target) || skipped(target)) continue;
         const directory = yield* Effect.gen(function* () {
@@ -719,7 +722,10 @@ const make = Effect.gen(function* () {
       return result;
     });
     const now = yield* Clock.currentTimeMillis;
-    const reported = new Map<string, { path: string; reason: string; linked: boolean }>();
+    const reported = new Map<
+      string,
+      { path: string; reason: string; linked: boolean; scratch: boolean }
+    >();
     const report = Effect.fnUntraced(
       function* (worktreePath: string, scratch = false) {
         const key = pathKey(worktreePath);
@@ -733,10 +739,15 @@ const make = Effect.gen(function* () {
         const modified = Option.getOrNull((yield* fs.stat(worktreePath)).mtime);
         if (modified !== null && modified.getTime() > now - ORPHAN_WORKTREE_GRACE_MS) return;
         const gitPath = path.join(worktreePath, ".git");
-        const linked = (yield* fs.exists(gitPath)) && (yield* isLinkedWorktree(worktreePath));
+        // A gitfile whose admin folder was pruned is a plain folder: Git fails in it.
+        const linked =
+          (yield* fs.exists(gitPath)) &&
+          (yield* isLinkedWorktree(worktreePath)) &&
+          !(yield* isDanglingGitfile(worktreePath, ".git"));
         reported.set(key, {
           path: worktreePath,
           linked,
+          scratch,
           reason: linked
             ? "No thread uses this worktree"
             : scratch
@@ -833,7 +844,7 @@ const make = Effect.gen(function* () {
       orphanSizes.delete(key);
       orphanSizes.set(key, Option.getOrUndefined(measured)?.bytes ?? bytes);
     }
-    for (const [key, { linked, ...found }] of reported) {
+    for (const [key, { linked, scratch, ...found }] of reported) {
       const bytes = orphanSizes.get(key) ?? null;
       const orphan: StorageCleanupReportEntry = {
         ...found,
@@ -845,13 +856,13 @@ const make = Effect.gen(function* () {
         bytes,
         files: null,
       };
-      // Only linked worktrees are removed. A plain folder may hold anything.
-      if (!linked || orphanAfterDays === null) {
+      if (scratch || orphanAfterDays === null) {
         entries.push(orphan);
         continue;
       }
       const result = yield* removeOrphanWorktree(
         found.path,
+        linked,
         orphanRules,
         orphanAfterDays,
         now,
@@ -1422,12 +1433,14 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Removes a linked worktree no thread uses once nothing in it has changed for
-   * `afterDays`. A kept result says why in words that follow "but". The branch
-   * stays in its repository, so commits on it survive the removal.
+   * Removes a linked worktree or plain folder no thread uses once nothing in it has changed
+   * for `afterDays`. A kept result says why in words that follow "but". A worktree's branch
+   * stays in its repository, so commits on it survive the removal. A plain folder that holds
+   * a repository stays.
    */
   const removeOrphanWorktree = Effect.fn("StorageCleanup.removeOrphanWorktree")(function* (
     worktreePath: string,
+    linked: boolean,
     rules: WorktreeCleanupRules,
     afterDays: number,
     now: number,
@@ -1446,16 +1459,21 @@ const make = Effect.gen(function* () {
       if (use.status === "busy") return keep(`a running process (${use.pid}) is using it`);
       if (use.status === "unknown") return keep(use.reason);
       if (yield* hasOpenTerminal(worktreePath)) return keep("it has an open terminal");
-      const changes = yield* localChangesReason(worktreePath, rules);
-      if (changes !== null) return keep(changes);
-      // A detached HEAD can hold commits that no ref keeps once the checkout is gone.
-      const stranded = yield* git.execute({
-        operation: "StorageCleanup.orphanCommits",
-        cwd: worktreePath,
-        args: ["rev-list", "--max-count=1", "HEAD", "--not", "--branches", "--remotes", "--tags"],
-        maxOutputBytes: 1024,
-      });
-      if (stranded.stdout.trim() !== "") return keep("it has commits that are not on any branch");
+      if (linked) {
+        const changes = yield* localChangesReason(worktreePath, rules);
+        if (changes !== null) return keep(changes);
+        // A detached HEAD can hold commits that no ref keeps once the checkout is gone.
+        const stranded = yield* git.execute({
+          operation: "StorageCleanup.orphanCommits",
+          cwd: worktreePath,
+          args: ["rev-list", "--max-count=1", "HEAD", "--not", "--branches", "--remotes", "--tags"],
+          maxOutputBytes: 1024,
+        });
+        if (stranded.stdout.trim() !== "") return keep("it has commits that are not on any branch");
+      } else {
+        const inspection = yield* measureWorktreeBounded(worktreePath, "plain-folder");
+        if (inspection.reason !== null) return keep(inspection.reason);
+      }
       const current = yield* settingsService.getSettings;
       if (
         current.storageCleanup.orphanWorktreeAfterDays !== afterDays ||
@@ -1463,7 +1481,7 @@ const make = Effect.gen(function* () {
       )
         return keep("cleanup settings changed since the check");
       // Git runs from the owning repository because the worktree is about to disappear.
-      const repository = yield* worktreeRepository(worktreePath);
+      const repository = linked ? yield* worktreeRepository(worktreePath) : null;
       // A thread can claim the path mid-sweep, for example by a worktree handoff.
       const claimed = yield* readReferencedWorktrees();
       if (
@@ -1471,13 +1489,17 @@ const make = Effect.gen(function* () {
         [...claimed].some((referenced) => inside(worktreePath, referenced))
       )
         return keep("a thread started using it during cleanup");
-      const notRemoved = yield* removeCheckedWorktree(worktreePath, repository, rules, entry);
-      if (notRemoved !== null) return keep(notRemoved);
-      yield* gitManager.invalidateStatus(repository);
+      if (repository === null) {
+        yield* fs.remove(worktreePath, { recursive: true });
+      } else {
+        const notRemoved = yield* removeCheckedWorktree(worktreePath, repository, rules, entry);
+        if (notRemoved !== null) return keep(notRemoved);
+        yield* gitManager.invalidateStatus(repository);
+      }
       yield* Effect.logInfo("storage cleanup removed orphan worktree", { path: worktreePath });
       return {
         outcome: "removed" as const,
-        reason: `No thread uses this worktree, and nothing in it changed in the last ${afterDays} days`,
+        reason: `No thread uses this ${linked ? "worktree" : "folder"}, and nothing in it changed in the last ${afterDays} days`,
       };
     }).pipe((effect) => withWorkspaceLease(worktreePath, effect));
   });
