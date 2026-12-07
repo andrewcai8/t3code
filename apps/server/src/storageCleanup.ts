@@ -139,6 +139,11 @@ const formatDays = (count: number | null) => (count === 1 ? "1 day" : `${count} 
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
 const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
+// Bounds each checkpoint ref query's command line.
+const CHECKPOINT_PREFIXES_PER_QUERY = 64;
+// About 1 MB of ref names per listing. Deleting a packed ref rewrites the whole packed-refs
+// file, so larger pages mean fewer rewrites.
+const CHECKPOINT_REFS_PER_PAGE = 10_000;
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
@@ -2636,35 +2641,49 @@ const make = Effect.gen(function* () {
     for (const [commonDir, { cwd, prefixes }] of repositories) {
       yield* Effect.gen(function* () {
         yield* CheckpointCaptureIndex.removeForScopes(fs, path, commonDir, prefixes);
-        // Small sets of deleted scopes need not enumerate active threads' refs.
-        // For large sets, retain the single broad query rather than spawning
-        // multiple Git processes or building an unbounded command line.
-        const patterns =
-          prefixes.size <= 64
-            ? [...prefixes].map((prefix) => prefix.slice(0, -1))
-            : ["refs/t3/checkpoints/", "refs/t3/orchestration-v2/checkpoints/"];
-        const result = yield* git.execute({
-          operation: "StorageCleanup.listCheckpointRefs",
-          cwd,
-          args: ["for-each-ref", "--format=%(refname)", ...patterns],
-          maxOutputBytes: 16 * 1024 * 1024,
-        });
-        const refs = result.stdout.split("\n").filter((ref) => {
-          const ordinalStart = ref.lastIndexOf("/") + 1;
-          return (
-            prefixes.has(ref.slice(0, ordinalStart)) &&
-            /^(0|[1-9]\d*)$/.test(ref.slice(ordinalStart))
-          );
-        });
-        if (refs.length === 0) return;
-        yield* git.execute({
-          operation: "StorageCleanup.deleteCheckpointRefs",
-          cwd,
-          // Remove a symbolic checkpoint itself, never its branch/tag target.
-          args: ["update-ref", "--no-deref", "-z", "--stdin"],
-          stdin: refs.map((ref) => `delete ${ref}\0\0`).join(""),
-        });
-        yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount: refs.length });
+        // Listing only deleted scopes keeps live threads' refs, which can print far past
+        // Git's output cap, out of every query.
+        const owned = [...prefixes];
+        let refCount = 0;
+        for (let start = 0; start < owned.length; start += CHECKPOINT_PREFIXES_PER_QUERY) {
+          const patterns = owned
+            .slice(start, start + CHECKPOINT_PREFIXES_PER_QUERY)
+            .map((prefix) => prefix.slice(0, -1));
+          // Each page is deleted before the next listing, so the next one starts past it.
+          while (true) {
+            const result = yield* git.execute({
+              operation: "StorageCleanup.listCheckpointRefs",
+              cwd,
+              args: [
+                "for-each-ref",
+                `--count=${CHECKPOINT_REFS_PER_PAGE}`,
+                "--format=%(refname)",
+                ...patterns,
+              ],
+              maxOutputBytes: 16 * 1024 * 1024,
+            });
+            const listed = result.stdout.split("\n").filter((ref) => ref !== "");
+            const refs = listed.filter((ref) => {
+              const ordinalStart = ref.lastIndexOf("/") + 1;
+              return (
+                prefixes.has(ref.slice(0, ordinalStart)) &&
+                /^(0|[1-9]\d*)$/.test(ref.slice(ordinalStart))
+              );
+            });
+            if (refs.length === 0) break;
+            yield* git.execute({
+              operation: "StorageCleanup.deleteCheckpointRefs",
+              cwd,
+              // Remove a symbolic checkpoint itself, never its branch/tag target.
+              args: ["update-ref", "--no-deref", "-z", "--stdin"],
+              stdin: refs.map((ref) => `delete ${ref}\0\0`).join(""),
+            });
+            refCount += refs.length;
+            if (listed.length < CHECKPOINT_REFS_PER_PAGE) break;
+          }
+        }
+        if (refCount > 0)
+          yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount });
       }).pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
