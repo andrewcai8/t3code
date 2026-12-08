@@ -1819,15 +1819,13 @@ const make = Effect.gen(function* () {
                 let armedExtra = false;
                 return watchDirectoryReplacements(
                   (triggerReady) => watchAnyEntry(extraTriggers, triggerReady),
-                  Stream.unwrap(
-                    Effect.gen(function* () {
-                      if (!armedExtra) {
-                        armedExtra = true;
-                        return inner;
-                      }
-                      return watchStep(currentDir);
-                    }),
-                  ),
+                  Stream.suspend(() => {
+                    if (!armedExtra) {
+                      armedExtra = true;
+                      return inner;
+                    }
+                    return watchStep(currentDir);
+                  }),
                 );
               }
               return inner;
