@@ -3270,6 +3270,45 @@ it.live(
           ),
         );
         assert.equal(next.worktreesDirectory, "/bulk/ancestor-dangling");
+
+        // Now atomically repoint the already-present ancestor symlink `links/config` to a new
+        // target directory, confirm immediate reload, and confirm a subsequent atomic rewrite in
+        // the new target directory is also observed live.
+        const secondTarget = path.join(targetsDir, "replacement");
+        const secondTargetSubdir = path.join(secondTarget, "second");
+        yield* fs.makeDirectory(secondTargetSubdir, { recursive: true });
+        yield* writeFileStringAtomically({
+          filePath: path.join(secondTargetSubdir, "settings-defaults.json"),
+          contents: JSON.stringify({ worktreesDirectory: "/bulk/ancestor-repointed-1" }),
+        });
+        const tempAncestorLink = path.join(linksDir, "config.tmp");
+        yield* fs.symlink(secondTarget, tempAncestorLink);
+        yield* fs.rename(tempAncestorLink, ancestorLink);
+
+        const repointed = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter(
+              (settings) => settings.worktreesDirectory === "/bulk/ancestor-repointed-1",
+            ),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(repointed.worktreesDirectory, "/bulk/ancestor-repointed-1");
+
+        yield* writeFileStringAtomically({
+          filePath: path.join(secondTargetSubdir, "settings-defaults.json"),
+          contents: JSON.stringify({ worktreesDirectory: "/bulk/ancestor-repointed-2" }),
+        });
+        const rewritten = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter(
+              (settings) => settings.worktreesDirectory === "/bulk/ancestor-repointed-2",
+            ),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(rewritten.worktreesDirectory, "/bulk/ancestor-repointed-2");
+        assert.equal((yield* service.getSettings).worktreesDirectory, "/bulk/ancestor-repointed-2");
       }).pipe(Effect.provide(ancestorLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

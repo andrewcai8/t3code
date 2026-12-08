@@ -1816,9 +1816,18 @@ const make = Effect.gen(function* () {
                 ]),
               ].filter((entry) => entry !== currentDir && pathService.dirname(entry) !== entry);
               if (extraTriggers.length > 0) {
+                let armedExtra = false;
                 return watchDirectoryReplacements(
                   (triggerReady) => watchAnyEntry(extraTriggers, triggerReady),
-                  inner,
+                  Stream.unwrap(
+                    Effect.gen(function* () {
+                      if (!armedExtra) {
+                        armedExtra = true;
+                        return inner;
+                      }
+                      return watchStep(currentDir);
+                    }),
+                  ),
                 );
               }
               return inner;
