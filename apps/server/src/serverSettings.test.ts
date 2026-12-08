@@ -3236,6 +3236,41 @@ it.live(
         );
         assert.equal(next.worktreesDirectory, "/bulk/dangling");
       }).pipe(Effect.provide(danglingLayer));
+
+      // Case 5: dangling symlink one level above the defaults directory (`links/config/second`).
+      const linksDir = path.join(root, "links");
+      const targetsDir = path.join(root, "targets");
+      yield* fs.makeDirectory(linksDir);
+      yield* fs.makeDirectory(targetsDir);
+      const ancestorTarget = path.join(targetsDir, "first");
+      const ancestorLink = path.join(linksDir, "config");
+      yield* fs.symlink(ancestorTarget, ancestorLink);
+      const ancestorDefaultsPath = path.join(ancestorLink, "second", "settings-defaults.json");
+      const ancestorLayer = withDefaultsPath(
+        path.join(root, "home-ancestor-link"),
+        ancestorDefaultsPath,
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        assert.equal((yield* service.getSettings).worktreesDirectory, "");
+
+        const changes = yield* service.subscribeChanges;
+        const secondDir = path.join(ancestorTarget, "second");
+        yield* fs.makeDirectory(secondDir, { recursive: true });
+        yield* writeFileStringAtomically({
+          filePath: path.join(secondDir, "settings-defaults.json"),
+          contents: JSON.stringify({ worktreesDirectory: "/bulk/ancestor-dangling" }),
+        });
+        const next = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter((settings) => settings.worktreesDirectory === "/bulk/ancestor-dangling"),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(next.worktreesDirectory, "/bulk/ancestor-dangling");
+      }).pipe(Effect.provide(ancestorLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -3267,6 +3302,52 @@ it.effect(
       assert.equal(updated.removeAgentCreditsOnMerge, true);
       assert.equal(updated.responseStreamingMode, "turn");
       assert.equal(updated.textGenerationModelSelection.model, "gpt-6.2-sol");
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "preserves a legacy stored ModelSelection using provider instead of instanceId under sparse host model defaults",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+
+      yield* fs.writeFileString(
+        config.settingsDefaultsPath,
+        JSON.stringify({ textGenerationModelSelection: { model: "gpt-6.2-sol" } }),
+      );
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({
+          textGenerationModelSelection: {
+            provider: "claudeAgent",
+            model: "claude-haiku-5-5",
+          },
+        }),
+      );
+
+      yield* service.start;
+      const loaded = yield* service.getSettings;
+      assert.equal(loaded.textGenerationModelSelection.instanceId, "claudeAgent");
+      assert.equal(loaded.textGenerationModelSelection.model, "claude-haiku-5-5");
+      assert.equal(loaded.textGenerationModelSelection.options, undefined);
+
+      // Unrelated save + removing host defaults must preserve the original legacy Claude choice.
+      yield* service.updateSettings({ responseStreamingMode: "turn" });
+      yield* fs.remove(config.settingsDefaultsPath);
+      const reloaded = yield* ServerSettingsModule.readServerSettingsFromDisk.pipe(
+        Effect.provide(ManagedPolicy.layerTest()),
+      );
+      assert.equal(reloaded.textGenerationModelSelection.instanceId, "claudeAgent");
+      assert.equal(reloaded.textGenerationModelSelection.model, "claude-haiku-5-5");
+      assert.equal(reloaded.textGenerationModelSelection.options, undefined);
     }).pipe(
       Effect.provide(
         layerServerSettings().pipe(

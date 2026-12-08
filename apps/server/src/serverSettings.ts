@@ -1710,16 +1710,92 @@ const make = Effect.gen(function* () {
       return Stream.merge(fileEvents, linkTargetEvents);
     });
 
+    // Resolve symlinks along any existing ancestor, including dangling symlinks with missing
+    // child segments beneath them (e.g. `links/config/second` where `links/config -> targets/first`).
+    const resolveDirThroughAncestors = Effect.fn("serverSettings.resolveDirThroughAncestors")(
+      function* (inputDir: string) {
+        let current = pathService.resolve(inputDir);
+        const symlinkAncestors = new Set<string>();
+        let walk = current;
+        while (pathService.dirname(walk) !== walk) {
+          const info = yield* fs.lstat(walk).pipe(Effect.option);
+          if (Option.isSome(info) && info.value.type === "SymbolicLink") {
+            symlinkAncestors.add(walk);
+          }
+          walk = pathService.dirname(walk);
+        }
+        for (let hops = 0; hops < 40; hops++) {
+          const trailing: string[] = [];
+          let probe = current;
+          while (pathService.dirname(probe) !== probe) {
+            const info = yield* fs.lstat(probe).pipe(Effect.option);
+            if (Option.isSome(info)) {
+              if (info.value.type === "SymbolicLink") {
+                symlinkAncestors.add(probe);
+              }
+              break;
+            }
+            trailing.unshift(pathService.basename(probe));
+            probe = pathService.dirname(probe);
+          }
+          const resolvedProbe = yield* resolveSymlinkTarget(probe).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, pathService),
+            Effect.orElseSucceed(() => probe),
+          );
+          if (resolvedProbe !== probe) {
+            symlinkAncestors.add(probe);
+          }
+          const next =
+            trailing.length === 0 ? resolvedProbe : pathService.join(resolvedProbe, ...trailing);
+          if (next === current) {
+            const real = yield* fs.realPath(current).pipe(Effect.orElseSucceed(() => current));
+            return { resolvedDir: real, symlinkAncestors: [...symlinkAncestors] };
+          }
+          current = next;
+        }
+        return { resolvedDir: current, symlinkAncestors: [...symlinkAncestors] };
+      },
+    );
+
+    const watchAnyEntry = (
+      entries: ReadonlyArray<string>,
+      ready: Deferred.Deferred<void>,
+      extraReady?: Deferred.Deferred<void>,
+    ) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const readyGates = yield* Effect.forEach(entries, () => Deferred.make<void>());
+          const merged = entries.reduce<Stream.Stream<void>>(
+            (acc, entry, index) =>
+              Stream.merge(
+                acc,
+                watchFileChanges(entry, readyGates[index]!).pipe(Stream.ignoreCause({ log: true })),
+              ),
+            Stream.empty,
+          );
+          const signalReady = Stream.fromEffect(
+            Effect.all(
+              readyGates.map((gate) => Deferred.await(gate)),
+              { concurrency: "unbounded" },
+            ).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
+          ).pipe(Stream.drain);
+          const cleanup =
+            extraReady === undefined
+              ? Deferred.succeed(ready, undefined)
+              : Deferred.succeed(ready, undefined).pipe(
+                  Effect.andThen(Deferred.succeed(extraReady, undefined)),
+                );
+          return Stream.merge(merged, signalReady).pipe(Stream.ensuring(cleanup));
+        }),
+      );
+
     const watchDefaultsTarget = (defaultsPath: string, ready: Deferred.Deferred<void>) => {
       const targetDir = pathService.resolve(pathService.dirname(defaultsPath));
       const watchStep = (currentDir: string): Stream.Stream<void> =>
         Stream.unwrap(
           Effect.gen(function* () {
-            const resolvedDir = yield* resolveSymlinkTarget(currentDir).pipe(
-              Effect.provideService(FileSystem.FileSystem, fs),
-              Effect.provideService(Path.Path, pathService),
-              Effect.orElseSucceed(() => pathService.resolve(currentDir)),
-            );
+            const { resolvedDir, symlinkAncestors } = yield* resolveDirThroughAncestors(currentDir);
             const dirExists = yield* fs.exists(resolvedDir).pipe(Effect.orElseSucceed(() => false));
             if (dirExists) {
               const registered = yield* Deferred.make<void>();
@@ -1733,10 +1809,15 @@ const make = Effect.gen(function* () {
                 Stream.as(undefined),
               );
               const inner = Stream.merge(events, readyEvent);
-              const resolvedParent = pathService.dirname(resolvedDir);
-              if (resolvedDir !== currentDir && resolvedParent !== resolvedDir) {
+              const extraTriggers = [
+                ...new Set([
+                  ...symlinkAncestors,
+                  ...(resolvedDir !== currentDir ? [resolvedDir] : []),
+                ]),
+              ].filter((entry) => entry !== currentDir && pathService.dirname(entry) !== entry);
+              if (extraTriggers.length > 0) {
                 return watchDirectoryReplacements(
-                  (targetParentReady) => watchFileChanges(resolvedDir, targetParentReady),
+                  (triggerReady) => watchAnyEntry(extraTriggers, triggerReady),
                   inner,
                 );
               }
@@ -1744,7 +1825,7 @@ const make = Effect.gen(function* () {
             }
 
             // Walk up to the deepest existing ancestor so multi-level missing paths and dangling
-            // parent symlinks re-arm as soon as the next directory segment appears.
+            // ancestor symlinks re-arm as soon as the next directory segment appears or repoints.
             let missing = resolvedDir;
             while (pathService.dirname(missing) !== missing) {
               const parent = pathService.dirname(missing);
@@ -1757,12 +1838,15 @@ const make = Effect.gen(function* () {
               yield* Deferred.succeed(ready, undefined);
               return Stream.empty;
             }
+            const watchedTriggers = [
+              missing,
+              ...symlinkAncestors.filter(
+                (entry) => entry !== missing && pathService.dirname(entry) !== entry,
+              ),
+            ];
             let armedInitial = false;
             return watchDirectoryReplacements(
-              (ancestorReady) =>
-                watchFileChanges(missing, ancestorReady).pipe(
-                  Stream.ensuring(Deferred.succeed(ready, undefined)),
-                ),
+              (ancestorReady) => watchAnyEntry(watchedTriggers, ancestorReady, ready),
               Stream.unwrap(
                 Effect.gen(function* () {
                   yield* Deferred.succeed(ready, undefined);

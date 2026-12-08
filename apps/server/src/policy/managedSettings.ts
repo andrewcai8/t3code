@@ -3,6 +3,7 @@ import {
   globalIdleCompaction,
   isRuntimeModeAbove,
   type ManagedPolicySetting,
+  ModelSelection,
   ProjectSettingsOverrides,
   type RuntimeMode,
   ServerSettings,
@@ -17,6 +18,7 @@ import { mapSettingsSecrets } from "../settingsSecrets.ts";
 const encodeSettings = Schema.encodeSync(ServerSettings);
 const decodeSettings = Schema.decodeUnknownSync(ServerSettings);
 const decodeSettingsExit = Schema.decodeUnknownExit(ServerSettings);
+const decodeModelSelectionExit = Schema.decodeUnknownExit(ModelSelection);
 
 /** Project overrides mirror these top-level keys, so a lock on one applies inside each project. */
 const PROJECT_OVERRIDE_KEYS: ReadonlySet<string> = new Set(
@@ -118,7 +120,8 @@ const fillMissing = (target: unknown, defaults: unknown, depth = 0): unknown => 
         (isRecord(targetValue) &&
           isRecord(value) &&
           (("mode" in targetValue && "mode" in value && targetValue.mode !== value.mode) ||
-            ("instanceId" in targetValue && "model" in targetValue && "instanceId" in value)));
+            (Exit.isSuccess(decodeModelSelectionExit(targetValue)) &&
+              Exit.isSuccess(decodeModelSelectionExit(value)))));
       next[key] = keepTargetWhole ? targetValue : fillMissing(targetValue, value, depth + 1);
     } else {
       next[key] = value;
