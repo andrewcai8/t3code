@@ -1775,10 +1775,9 @@ const make = Effect.gen(function* () {
             Stream.empty,
           );
           const signalReady = Stream.fromEffect(
-            Effect.all(
-              readyGates.map((gate) => Deferred.await(gate)),
-              { concurrency: "unbounded" },
-            ).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
+            Effect.forEach(readyGates, (gate) => Deferred.await(gate), {
+              concurrency: "unbounded",
+            }).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
           ).pipe(Stream.drain);
           const cleanup =
             extraReady === undefined
