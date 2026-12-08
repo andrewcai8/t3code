@@ -354,6 +354,24 @@ const gitWithStdin = (
     driver.execute({ operation: "GitVcsDriver.test.git", cwd, args, stdin, timeoutMs: 10_000 }),
   ).pipe(Effect.map((result) => result.stdout.trim()));
 
+const DEFAULT_GIT_OUTPUT_LIMIT_BYTES = 1_000_000;
+const BULK_BRANCH_PADDING = "x".repeat(220);
+const BULK_BRANCH_COUNT =
+  Math.ceil(DEFAULT_GIT_OUTPUT_LIMIT_BYTES / `bulk-0000-${BULK_BRANCH_PADDING}\n`.length) + 1;
+const createBulkBranches = (cwd: string) =>
+  Effect.gen(function* () {
+    const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+    yield* gitWithStdin(
+      cwd,
+      ["update-ref", "--stdin"],
+      Array.from(
+        { length: BULK_BRANCH_COUNT },
+        (_, index) =>
+          `create refs/heads/bulk-${String(index).padStart(4, "0")}-${BULK_BRANCH_PADDING} ${head}\n`,
+      ).join(""),
+    );
+  });
+
 // Git blocks file submodule transports (CVE-2022-39253) despite repo config; local fixtures need env permission.
 const withGitFileProtocol = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.flatMap(HostProcess.Environment, (env) =>
@@ -6485,6 +6503,41 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           assert.equal((yield* driver.switchRef({ cwd, refName: "feature" })).refName, "feature");
           assert.equal(yield* git(cwd, ["symbolic-ref", "HEAD"]), "refs/heads/feature");
         }),
+    );
+
+    it.effect("lists every local branch when their names pass 1 MB", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* createBulkBranches(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        const branches = yield* driver.listLocalBranchNames(cwd);
+
+        assert.lengthOf(branches, BULK_BRANCH_COUNT + 1);
+        assert.include(branches, initialBranch);
+        assert.isAbove(Buffer.byteLength(branches.join("\n")), 1_000_000);
+      }),
+    );
+
+    it.effect("switches to the local branch tracking a remote ref among 1 MB of branches", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const remote = yield* makeTmpDir("git-remote-");
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "origin", remote]);
+        yield* git(cwd, ["push", "origin", "HEAD:refs/heads/feature"]);
+        yield* git(cwd, ["fetch", "origin"]);
+        yield* git(cwd, ["branch", "--track", "tracked-feature", "origin/feature"]);
+        yield* createBulkBranches(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        const result = yield* driver.switchRef({ cwd, refName: "origin/feature" });
+
+        assert.equal(result.refName, "tracked-feature");
+        assert.equal(yield* git(cwd, ["branch", "--show-current"]), "tracked-feature");
+      }),
     );
 
     it.effect("rejects a missing branch without restoring a matching dirty file", () =>
