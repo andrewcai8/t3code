@@ -103,21 +103,23 @@ export const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   ),
 ]);
 
-/** Fills keys `target` lacks from `defaults`, recursing into objects except conflicting unions. */
+/**
+ * Fills keys `target` lacks from `defaults`, recursing into objects except conflicting unions
+ * or complete `ModelSelection` objects (so one provider's model options never leak into another).
+ */
 const fillMissing = (target: unknown, defaults: unknown, depth = 0): unknown => {
   if (!isRecord(target) || !isRecord(defaults)) return target;
   const next: Record<string, unknown> = { ...target };
   for (const [key, value] of Object.entries(defaults)) {
     if (key in target && target[key] !== undefined) {
       const targetValue = target[key];
-      const incompatibleUnion =
+      const keepTargetWhole =
         (depth === 0 && key === "worktreeCleanup") ||
         (isRecord(targetValue) &&
           isRecord(value) &&
-          "mode" in targetValue &&
-          "mode" in value &&
-          targetValue.mode !== value.mode);
-      next[key] = incompatibleUnion ? targetValue : fillMissing(targetValue, value, depth + 1);
+          (("mode" in targetValue && "mode" in value && targetValue.mode !== value.mode) ||
+            ("instanceId" in targetValue && "model" in targetValue && "instanceId" in value)));
+      next[key] = keepTargetWhole ? targetValue : fillMissing(targetValue, value, depth + 1);
     } else {
       next[key] = value;
     }
@@ -218,6 +220,47 @@ export const unmanagedSettings: ManagedSettings = {
 };
 
 /**
+ * Build the sparse encoded defaults tree from `entries`, materializing complete objects from
+ * `applied` for touched top-level atomic keys so a sparse default (such as
+ * `textGenerationModelSelection.model`) never injects an incomplete object into `settings.json`.
+ */
+const buildDefaultsTree = (
+  entries: ReadonlyArray<Entry>,
+  applied: unknown,
+): Record<string, unknown> => {
+  const tree = entries.reduce<unknown>(
+    (current, entry) => setPath(current, entry.segments, entry.value),
+    {},
+  );
+  const record = isRecord(tree) ? { ...tree } : {};
+  for (const key of Object.keys(record)) {
+    if (ATOMIC_SETTINGS_KEYS.has(key)) {
+      const fullValue = getPath(applied, [key]);
+      if (fullValue !== undefined) {
+        record[key] = fullValue;
+      }
+    }
+  }
+  return record;
+};
+
+/**
+ * Drop defaults whose legacy key is already present in `persisted`, so an older settings file's
+ * choice in the legacy key is not overridden by a default for the replacement key.
+ */
+const withoutLegacyChoicesFor = (
+  persisted: unknown,
+  defaultsTree: Record<string, unknown>,
+): Record<string, unknown> => {
+  if (!isRecord(persisted)) return defaultsTree;
+  const kept = { ...defaultsTree };
+  for (const [legacy, source] of DERIVED_FROM) {
+    if (persisted[legacy] !== undefined && persisted[source] === undefined) delete kept[source];
+  }
+  return kept;
+};
+
+/**
  * Layer a defaults-only base (such as host-level `settings-defaults.json`) underneath an overlay
  * (such as an enterprise `ManagedPolicy`). Precedence is:
  * built-in defaults < base defaults < overlay defaults < persisted settings.json < overlay locks.
@@ -239,6 +282,8 @@ export function composeManagedSettings(
   if (Exit.isFailure(decoded)) {
     return overlay;
   }
+  // Build one defaults tree from `combinedEntries` so missing and empty `{}` settings files agree.
+  const composedDefaultsTree = buildDefaultsTree(combinedEntries, applied);
 
   const keepStored: ManagedSettings["keepStored"] =
     overlay.keepStored === undefined
@@ -255,7 +300,8 @@ export function composeManagedSettings(
 
   return {
     keepStored,
-    withDefaults: (persisted) => base.withDefaults(overlay.withDefaults(persisted)),
+    withDefaults: (persisted) =>
+      fillMissing(persisted, withoutLegacyChoicesFor(persisted, composedDefaultsTree)),
     defaults: syncIdleCompaction(decoded.value),
     defaultEntries: combinedEntries,
     applyLocks: overlay.applyLocks,
@@ -488,10 +534,11 @@ export function makeManagedSettings(
     };
   }
 
-  const defaultsTree = defaults.reduce<unknown>(
+  const appliedDefaults = defaults.reduce<unknown>(
     (tree, entry) => setPath(tree, entry.segments, entry.value),
-    {},
+    builtIn,
   );
+  const defaultsTree = buildDefaultsTree(defaults, appliedDefaults);
   const lockEntries: ReadonlyArray<Lock> = locks.map((entry) => ({
     ...entry,
     decodedValue: getPath(decoded.value, entry.segments),
@@ -563,17 +610,6 @@ export function makeManagedSettings(
     return { _tag: "Allowed", settings: decodeSettings(kept) };
   };
 
-  // A file from before a setting replaced its legacy key holds the user's choice in that key, which
-  // a default for the new setting would otherwise override.
-  const withoutLegacyChoices = (persisted: unknown): unknown => {
-    if (!isRecord(persisted) || !isRecord(defaultsTree)) return defaultsTree;
-    const kept = { ...defaultsTree };
-    for (const [legacy, source] of DERIVED_FROM) {
-      if (persisted[legacy] !== undefined && persisted[source] === undefined) delete kept[source];
-    }
-    return kept;
-  };
-
   // The paths keepStored puts back: each default, cut at an atomic setting, and the legacy key a
   // defaulted setting replaced, which an older file holds the user's choice in.
   const restoredPaths = (isAtomic: (key: string) => boolean): ReadonlyArray<Segments> => [
@@ -591,22 +627,30 @@ export function makeManagedSettings(
       ? undefined
       : (stripped, settings, stored, isAtomic) => {
           const encoded = encodeSettings(settings);
-          const storedDecoded = stored === undefined ? undefined : decodeSettingsExit(stored);
-          const storedNormalizedEncoded =
-            storedDecoded !== undefined && Exit.isSuccess(storedDecoded)
-              ? encodeSettings(
-                  withIdleCompaction(
-                    storedDecoded.value,
-                    globalIdleCompaction(storedDecoded.value),
-                  ),
-                )
-              : undefined;
           const legacyKeyFor = (segments: Segments): string | undefined => {
             if (segments.length !== 1) return undefined;
             for (const [legacy, source] of DERIVED_FROM) {
               if (source === segments[0]) return legacy;
             }
             return undefined;
+          };
+          // Normalize one top-level key at a time so an unrelated legacy key in `stored`
+          // (such as retired `responseStreamingMode: "token"`) cannot fail decoding this field.
+          const normalizedStoredField = (topKey: string, legacyKey?: string): unknown => {
+            if (!isRecord(stored)) return undefined;
+            const probe: Record<string, unknown> = {};
+            if (stored[topKey] !== undefined) probe[topKey] = stored[topKey];
+            if (legacyKey !== undefined && stored[legacyKey] !== undefined) {
+              probe[legacyKey] = stored[legacyKey];
+            }
+            if (Object.keys(probe).length === 0) return undefined;
+            const decodedField = decodeSettingsExit(probe);
+            if (Exit.isFailure(decodedField)) return undefined;
+            const normalized = withIdleCompaction(
+              decodedField.value,
+              globalIdleCompaction(decodedField.value),
+            );
+            return encodeSettings(normalized);
           };
           const restore = (tree: unknown, segments: Segments): unknown => {
             const previous = getPath(stored, segments);
@@ -623,9 +667,13 @@ export function makeManagedSettings(
             if (getPath(tree, segments) !== undefined) return tree;
             const currentEncoded = getPath(encoded, segments);
             const matchesDirect = previous !== undefined && jsonEqual(previous, currentEncoded);
+            const [topKey] = segments;
+            const normalized =
+              !matchesDirect && topKey !== undefined
+                ? normalizedStoredField(topKey, legacyKey)
+                : undefined;
             const matchesNormalized =
-              storedNormalizedEncoded !== undefined &&
-              jsonEqual(getPath(storedNormalizedEncoded, segments), currentEncoded);
+              normalized !== undefined && jsonEqual(getPath(normalized, segments), currentEncoded);
             return matchesDirect || matchesNormalized
               ? setPath(tree, segments, getPath(settings, segments))
               : tree;
@@ -638,15 +686,9 @@ export function makeManagedSettings(
     _tag: "Valid",
     settings: {
       keepStored,
-      withDefaults: (persisted) => fillMissing(persisted, withoutLegacyChoices(persisted)),
-      defaults: syncIdleCompaction(
-        decodeSettings(
-          defaults.reduce<unknown>(
-            (tree, entry) => setPath(tree, entry.segments, entry.value),
-            builtIn,
-          ),
-        ),
-      ),
+      withDefaults: (persisted) =>
+        fillMissing(persisted, withoutLegacyChoicesFor(persisted, defaultsTree)),
+      defaults: syncIdleCompaction(decodeSettings(appliedDefaults)),
       defaultEntries: defaults,
       applyLocks,
       vetWrite,

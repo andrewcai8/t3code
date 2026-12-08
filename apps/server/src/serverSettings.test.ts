@@ -3006,6 +3006,7 @@ it.effect(
         config.settingsPath,
         JSON.stringify({
           compactIdleThreads: "off",
+          responseStreamingMode: "token",
           worktreeCleanup: {
             mode: "custom",
             rules: {
@@ -3179,5 +3180,98 @@ it.live(
         );
         assert.equal(swapped.worktreesDirectory, "/bulk/b");
       }).pipe(Effect.provide(linkLayer));
+
+      // Case 3: two missing ancestors at startup appear later.
+      const nestedGrandparent = path.join(root, "deep-a");
+      const nestedParent = path.join(nestedGrandparent, "deep-b");
+      const nestedDefaultsPath = path.join(nestedParent, "settings-defaults.json");
+      const nestedLayer = withDefaultsPath(path.join(root, "home-deep"), nestedDefaultsPath);
+
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        assert.equal((yield* service.getSettings).fastWorktreeCheckout, false);
+
+        const changes = yield* service.subscribeChanges;
+        yield* fs.makeDirectory(nestedParent, { recursive: true });
+        yield* writeFileStringAtomically({
+          filePath: nestedDefaultsPath,
+          contents: JSON.stringify({ fastWorktreeCheckout: true }),
+        });
+        const next = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter((settings) => settings.fastWorktreeCheckout === true),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(next.fastWorktreeCheckout, true);
+      }).pipe(Effect.provide(nestedLayer));
+
+      // Case 4: existing parent symlink points to a missing target directory that appears later.
+      const danglingTarget = path.join(root, "dangling-target");
+      const danglingLink = path.join(root, "dangling-link");
+      yield* fs.symlink(danglingTarget, danglingLink);
+      const danglingDefaultsPath = path.join(danglingLink, "settings-defaults.json");
+      const danglingLayer = withDefaultsPath(
+        path.join(root, "home-dangling"),
+        danglingDefaultsPath,
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        assert.equal((yield* service.getSettings).worktreesDirectory, "");
+
+        const changes = yield* service.subscribeChanges;
+        yield* fs.makeDirectory(danglingTarget);
+        yield* writeFileStringAtomically({
+          filePath: path.join(danglingTarget, "settings-defaults.json"),
+          contents: JSON.stringify({ worktreesDirectory: "/bulk/dangling" }),
+        });
+        const next = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter((settings) => settings.worktreesDirectory === "/bulk/dangling"),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(next.worktreesDirectory, "/bulk/dangling");
+      }).pipe(Effect.provide(danglingLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "materializes complete model selection for sparse host model defaults without breaking settings saves",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+
+      yield* fs.writeFileString(
+        config.settingsDefaultsPath,
+        JSON.stringify({ textGenerationModelSelection: { model: "gpt-6.2-sol" } }),
+      );
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({ responseStreamingMode: "turn" }),
+      );
+
+      yield* service.start;
+      const loaded = yield* service.getSettings;
+      assert.equal(loaded.responseStreamingMode, "turn");
+      assert.equal(loaded.textGenerationModelSelection.model, "gpt-6.2-sol");
+      assert.equal(loaded.textGenerationModelSelection.instanceId, "codex");
+
+      // Unrelated update must succeed rather than failing on a missing instanceId.
+      const updated = yield* service.updateSettings({ removeAgentCreditsOnMerge: true });
+      assert.equal(updated.removeAgentCreditsOnMerge, true);
+      assert.equal(updated.responseStreamingMode, "turn");
+      assert.equal(updated.textGenerationModelSelection.model, "gpt-6.2-sol");
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
 );

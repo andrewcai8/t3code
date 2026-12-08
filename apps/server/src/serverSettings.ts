@@ -1711,32 +1711,81 @@ const make = Effect.gen(function* () {
     });
 
     const watchDefaultsTarget = (defaultsPath: string, ready: Deferred.Deferred<void>) => {
-      const parent = pathService.dirname(defaultsPath);
-      const watchChild = Stream.unwrap(
-        Effect.gen(function* () {
-          const registered = yield* Deferred.make<void>();
-          const events = yield* watchTarget(defaultsPath, registered, {
-            createLinkTargetParent: false,
-          });
-          return Stream.merge(
-            events,
-            // Startup reloads once ready. Re-attaching after a missing parent appears or a
-            // parent symlink is repointed triggers a reload immediately.
-            Stream.fromEffect(
-              Deferred.await(registered).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
-            ).pipe(
-              Stream.filter((completedStartup) => !completedStartup),
-              Stream.as(undefined),
-            ),
-          );
-        }),
-      );
-      if (pathService.dirname(parent) === parent) {
-        return watchChild;
+      const targetDir = pathService.resolve(pathService.dirname(defaultsPath));
+      const watchStep = (currentDir: string): Stream.Stream<void> =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const resolvedDir = yield* resolveSymlinkTarget(currentDir).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, pathService),
+              Effect.orElseSucceed(() => pathService.resolve(currentDir)),
+            );
+            const dirExists = yield* fs.exists(resolvedDir).pipe(Effect.orElseSucceed(() => false));
+            if (dirExists) {
+              const registered = yield* Deferred.make<void>();
+              const events = yield* watchTarget(defaultsPath, registered, {
+                createLinkTargetParent: false,
+              });
+              const readyEvent = Stream.fromEffect(
+                Deferred.await(registered).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
+              ).pipe(
+                Stream.filter((completedStartup) => !completedStartup),
+                Stream.as(undefined),
+              );
+              const inner = Stream.merge(events, readyEvent);
+              const resolvedParent = pathService.dirname(resolvedDir);
+              if (resolvedDir !== currentDir && resolvedParent !== resolvedDir) {
+                return watchDirectoryReplacements(
+                  (targetParentReady) => watchFileChanges(resolvedDir, targetParentReady),
+                  inner,
+                );
+              }
+              return inner;
+            }
+
+            // Walk up to the deepest existing ancestor so multi-level missing paths and dangling
+            // parent symlinks re-arm as soon as the next directory segment appears.
+            let missing = resolvedDir;
+            while (pathService.dirname(missing) !== missing) {
+              const parent = pathService.dirname(missing);
+              if (yield* fs.exists(parent).pipe(Effect.orElseSucceed(() => false))) {
+                break;
+              }
+              missing = parent;
+            }
+            if (pathService.dirname(missing) === missing) {
+              yield* Deferred.succeed(ready, undefined);
+              return Stream.empty;
+            }
+            let armedInitial = false;
+            return watchDirectoryReplacements(
+              (ancestorReady) =>
+                watchFileChanges(missing, ancestorReady).pipe(
+                  Stream.ensuring(Deferred.succeed(ready, undefined)),
+                ),
+              Stream.unwrap(
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(ready, undefined);
+                  if (!armedInitial) {
+                    armedInitial = true;
+                    if (yield* fs.exists(missing).pipe(Effect.orElseSucceed(() => false))) {
+                      return watchStep(currentDir);
+                    }
+                    return Stream.empty;
+                  }
+                  return watchStep(currentDir);
+                }),
+              ),
+            );
+          }),
+        );
+
+      if (pathService.dirname(targetDir) === targetDir) {
+        return watchStep(targetDir);
       }
       return watchDirectoryReplacements(
-        (parentReady) => watchFileChanges(parent, parentReady),
-        watchChild,
+        (outerReady) => watchFileChanges(targetDir, outerReady),
+        watchStep(targetDir),
       );
     };
 

@@ -167,6 +167,42 @@ it("preserves partial policy defaults on nested structs alongside unrelated host
   assert.equal(merged.backgroundActivity.profile, "performance");
 });
 
+it("agrees between missing and empty {} settings files when policy replaces a whole model selection", () => {
+  const host = parseHostSettingsDefaults(
+    JSON.stringify({
+      textGenerationModelSelection: {
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    }),
+  );
+  assert.equal(host._tag, "Valid");
+  if (host._tag !== "Valid") return;
+
+  const policy = ManagedSettings.makeManagedSettings({
+    textGenerationModelSelection: {
+      value: { instanceId: "codex", model: "gpt-6.2-sol", options: [] },
+      locked: false,
+    },
+  });
+  assert.equal(policy._tag, "Valid");
+  if (policy._tag !== "Valid") return;
+
+  const composed = ManagedSettings.composeManagedSettings(host.settings, policy.settings);
+  assert.deepEqual(composed.defaults.textGenerationModelSelection.options, []);
+  const fromEmpty = composed.withDefaults({}) as {
+    readonly textGenerationModelSelection: {
+      readonly instanceId: string;
+      readonly model: string;
+      readonly options: ReadonlyArray<unknown>;
+    };
+  };
+  assert.deepEqual(fromEmpty.textGenerationModelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [],
+  });
+});
+
 it.effect("reads host defaults from disk and degrades gracefully when missing or invalid", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
