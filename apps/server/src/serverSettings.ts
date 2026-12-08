@@ -1841,8 +1841,8 @@ const make = Effect.gen(function* () {
               missing = parent;
             }
             if (pathService.dirname(missing) === missing) {
-              yield* Deferred.succeed(ready, undefined);
-              return Stream.empty;
+              const completedStartup = yield* Deferred.succeed(ready, undefined);
+              return completedStartup ? Stream.empty : Stream.make(undefined);
             }
             const watchedTriggers = [
               missing,
@@ -1855,13 +1855,13 @@ const make = Effect.gen(function* () {
               (ancestorReady) => watchAnyEntry(watchedTriggers, ancestorReady, ready),
               Stream.unwrap(
                 Effect.gen(function* () {
-                  yield* Deferred.succeed(ready, undefined);
+                  const completedStartup = yield* Deferred.succeed(ready, undefined);
                   if (!armedInitial) {
                     armedInitial = true;
                     if (yield* fs.exists(missing).pipe(Effect.orElseSucceed(() => false))) {
                       return watchStep(currentDir);
                     }
-                    return Stream.empty;
+                    return completedStartup ? Stream.empty : Stream.make(undefined);
                   }
                   return watchStep(currentDir);
                 }),

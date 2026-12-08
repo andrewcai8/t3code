@@ -3309,6 +3309,42 @@ it.live(
         );
         assert.equal(rewritten.worktreesDirectory, "/bulk/ancestor-repointed-2");
         assert.equal((yield* service.getSettings).worktreesDirectory, "/bulk/ancestor-repointed-2");
+
+        // Repointing the ancestor symlink to a dangling target must immediately clear stale defaults,
+        // and creating that target later must reload live.
+        const danglingTarget = path.join(targetsDir, "dangling-later");
+        const tempDanglingLink = path.join(linksDir, "config.dangling.tmp");
+        yield* fs.symlink(danglingTarget, tempDanglingLink);
+        yield* fs.rename(tempDanglingLink, ancestorLink);
+
+        const cleared = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter((settings) => settings.worktreesDirectory === ""),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(cleared.worktreesDirectory, "");
+        assert.equal((yield* service.getSettings).worktreesDirectory, "");
+
+        const danglingTargetSubdir = path.join(danglingTarget, "second");
+        yield* fs.makeDirectory(danglingTargetSubdir, { recursive: true });
+        yield* writeFileStringAtomically({
+          filePath: path.join(danglingTargetSubdir, "settings-defaults.json"),
+          contents: JSON.stringify({ worktreesDirectory: "/bulk/ancestor-dangling-recovered" }),
+        });
+        const recovered = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter(
+              (settings) => settings.worktreesDirectory === "/bulk/ancestor-dangling-recovered",
+            ),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(recovered.worktreesDirectory, "/bulk/ancestor-dangling-recovered");
+        assert.equal(
+          (yield* service.getSettings).worktreesDirectory,
+          "/bulk/ancestor-dangling-recovered",
+        );
       }).pipe(Effect.provide(ancestorLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
