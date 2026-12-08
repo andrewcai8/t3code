@@ -172,7 +172,6 @@ function startWithMissingWorktree(
         })
       : Effect.fail(createWorktreeFailure),
   );
-  const listLocalBranchNames = vi.fn(() => Effect.succeed(["feature/restore"]));
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -210,7 +209,7 @@ function startWithMissingWorktree(
         Layer.mock(GitWorkflow.GitWorkflowService)({
           pruneWorktrees,
           createWorktree,
-          listLocalBranchNames,
+          localBranchExists: () => Effect.succeed(true),
         }),
         Layer.mock(ProjectService.ProjectService)({
           getById: () =>
@@ -356,7 +355,7 @@ const layerRestoreLeaseTest = () =>
         Layer.mock(GitWorkflow.GitWorkflowService)({
           pruneWorktrees: () => Effect.void,
           createWorktree: restoreLeaseCreateWorktree,
-          listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
+          localBranchExists: () => Effect.succeed(true),
         }),
         Layer.mock(ProjectService.ProjectService)({
           getById: () =>
@@ -461,7 +460,7 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
             Layer.mock(GitWorkflow.GitWorkflowService)({
               pruneWorktrees: () => Effect.void,
               createWorktree,
-              listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
+              localBranchExists: () => Effect.succeed(true),
             }),
             Layer.mock(ProjectService.ProjectService)({
               getById: () =>
@@ -1621,7 +1620,7 @@ function makeLocalCommandHarness(input: {
         input.gitWorkflow === undefined
           ? Layer.mock(GitWorkflow.GitWorkflowService)({
               pruneWorktrees: () => Effect.void,
-              listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
+              localBranchExists: () => Effect.succeed(true),
               createWorktree,
               updateWorktreeSubmodules,
             })
