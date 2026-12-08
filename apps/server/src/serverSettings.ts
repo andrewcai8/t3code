@@ -1710,6 +1710,36 @@ const make = Effect.gen(function* () {
       return Stream.merge(fileEvents, linkTargetEvents);
     });
 
+    const watchDefaultsTarget = (defaultsPath: string, ready: Deferred.Deferred<void>) => {
+      const parent = pathService.dirname(defaultsPath);
+      const watchChild = Stream.unwrap(
+        Effect.gen(function* () {
+          const registered = yield* Deferred.make<void>();
+          const events = yield* watchTarget(defaultsPath, registered, {
+            createLinkTargetParent: false,
+          });
+          return Stream.merge(
+            events,
+            // Startup reloads once ready. Re-attaching after a missing parent appears or a
+            // parent symlink is repointed triggers a reload immediately.
+            Stream.fromEffect(
+              Deferred.await(registered).pipe(Effect.andThen(Deferred.succeed(ready, undefined))),
+            ).pipe(
+              Stream.filter((completedStartup) => !completedStartup),
+              Stream.as(undefined),
+            ),
+          );
+        }),
+      );
+      if (pathService.dirname(parent) === parent) {
+        return watchChild;
+      }
+      return watchDirectoryReplacements(
+        (parentReady) => watchFileChanges(parent, parentReady),
+        watchChild,
+      );
+    };
+
     const resolvedSettingsPath = pathService.resolve(settingsPath);
     const watchedDefaultsPath =
       settingsDefaultsPath !== undefined &&
@@ -1727,9 +1757,7 @@ const make = Effect.gen(function* () {
       const defaultsEvents =
         watchedDefaultsPath === undefined
           ? Stream.fromEffect(Deferred.succeed(defaultsLinkReady, undefined)).pipe(Stream.drain)
-          : yield* watchTarget(watchedDefaultsPath, defaultsLinkReady, {
-              createLinkTargetParent: false,
-            });
+          : watchDefaultsTarget(watchedDefaultsPath, defaultsLinkReady);
 
       // Saves emit multiple events; fs.watch may fire before content is flushed.
       yield* Stream.merge(settingsEvents, defaultsEvents).pipe(

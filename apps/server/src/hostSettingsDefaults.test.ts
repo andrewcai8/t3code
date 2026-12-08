@@ -56,6 +56,24 @@ it("rejects non-object JSON, malformed JSON, unknown keys, dotted keys, credenti
       "dynamic record entry addition",
       `{ "providerInstances": { "codex_extra": { "driver": "codex" } } }`,
     ],
+    [
+      "nullable record sentinel providerModelPreferences",
+      `{ "providerModelPreferences": { "codex": { "hiddenModels": ["x"] } } }`,
+    ],
+    ["nullable migration sentinel favorites", `{ "favorites": [] }`],
+    ["migration flag projectSettingsFolded", `{ "projectSettingsFolded": true }`],
+    ["migration flag providerDisplayNamesMigrated", `{ "providerDisplayNamesMigrated": true }`],
+    [
+      "server-maintained previousWorktreesDirectories",
+      `{ "previousWorktreesDirectories": ["/tmp"] }`,
+    ],
+    ["server-managed homes", `{ "homes": [] }`],
+    ["omitted-on-null defaultThreadEnvMode", `{ "defaultThreadEnvMode": "worktree" }`],
+    ["omitted optional usageModelFilter", `{ "usageModelFilter": { "providers": ["codex"] } }`],
+    [
+      "nested forbidden key inside atomic value",
+      `{ "worktreeCleanup": { "mode": "off", "constructor": {} } }`,
+    ],
   ] as const) {
     const parsed = parseHostSettingsDefaults(raw);
     assert.equal(parsed._tag, "Invalid", `expected Invalid for ${label}`);
@@ -115,6 +133,38 @@ it("keeps atomic union settings whole when composing host defaults under managed
     worktreeAfterDays: 14,
     worktreeSubagentSettledAfterHours: 2,
   });
+});
+
+it("preserves partial policy defaults on nested structs alongside unrelated host defaults", () => {
+  const host = parseHostSettingsDefaults(
+    JSON.stringify({
+      worktreesDirectory: "/bulk/t3-worktrees",
+      fastWorktreeCheckout: true,
+    }),
+  );
+  assert.equal(host._tag, "Valid");
+  if (host._tag !== "Valid") return;
+
+  const policy = ManagedSettings.makeManagedSettings({
+    "backgroundActivity.profile": { value: "performance", locked: false },
+    "textGenerationModelSelection.model": { value: "gpt-6.2-sol", locked: false },
+  });
+  assert.equal(policy._tag, "Valid");
+  if (policy._tag !== "Valid") return;
+
+  const composed = ManagedSettings.composeManagedSettings(host.settings, policy.settings);
+
+  // Both partial policy defaults and unrelated host defaults survive composition.
+  assert.equal(composed.defaults.worktreesDirectory, "/bulk/t3-worktrees");
+  assert.equal(composed.defaults.fastWorktreeCheckout, true);
+  assert.equal(composed.defaults.backgroundActivity.profile, "performance");
+  assert.equal(composed.defaults.textGenerationModelSelection.model, "gpt-6.2-sol");
+
+  // Stored empty backgroundActivity object still receives policy's profile default.
+  const merged = composed.withDefaults({ backgroundActivity: {} }) as {
+    readonly backgroundActivity: { readonly profile?: string };
+  };
+  assert.equal(merged.backgroundActivity.profile, "performance");
 });
 
 it.effect("reads host defaults from disk and degrades gracefully when missing or invalid", () =>

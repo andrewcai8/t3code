@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  globalIdleCompaction,
   isRuntimeModeAbove,
   type ManagedPolicySetting,
   ProjectSettingsOverrides,
@@ -102,16 +103,21 @@ export const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   ),
 ]);
 
-/** Fills keys `target` lacks from `defaults`, recursing into non-atomic objects both sides hold. */
+/** Fills keys `target` lacks from `defaults`, recursing into objects except conflicting unions. */
 const fillMissing = (target: unknown, defaults: unknown, depth = 0): unknown => {
   if (!isRecord(target) || !isRecord(defaults)) return target;
   const next: Record<string, unknown> = { ...target };
   for (const [key, value] of Object.entries(defaults)) {
     if (key in target && target[key] !== undefined) {
-      next[key] =
-        depth === 0 && ATOMIC_SETTINGS_KEYS.has(key)
-          ? target[key]
-          : fillMissing(target[key], value, depth + 1);
+      const targetValue = target[key];
+      const incompatibleUnion =
+        (depth === 0 && key === "worktreeCleanup") ||
+        (isRecord(targetValue) &&
+          isRecord(value) &&
+          "mode" in targetValue &&
+          "mode" in value &&
+          targetValue.mode !== value.mode);
+      next[key] = incompatibleUnion ? targetValue : fillMissing(targetValue, value, depth + 1);
     } else {
       next[key] = value;
     }
@@ -164,8 +170,8 @@ export interface ManagedSettings {
   readonly withDefaults: (persisted: unknown) => unknown;
   /** Built-in defaults with the policy's defaults applied; the settings file omits values equal to these. */
   readonly defaults: ServerSettings;
-  /** Sparse encoded default values carried by this layer, used when composing default layers. */
-  readonly defaultsTree: unknown;
+  /** Encoded default entries carried by this layer, applied onto built-in defaults when composing layers. */
+  readonly defaultEntries: ReadonlyArray<Entry>;
   /**
    * Lay locked values over settings, including inside each project's overrides, and lower
    * default runtime modes above the policy's ceiling to it.
@@ -205,7 +211,7 @@ export const unmanagedSettings: ManagedSettings = {
   keepStored: undefined,
   withDefaults: (persisted) => persisted,
   defaults: DEFAULT_SERVER_SETTINGS,
-  defaultsTree: {},
+  defaultEntries: [],
   applyLocks: (settings) => settings,
   vetWrite: (_current, next) => ({ _tag: "Allowed", settings: next }),
   lockedPaths: [],
@@ -224,8 +230,12 @@ export function composeManagedSettings(
   if (overlay === unmanagedSettings) return base;
 
   const builtIn = encodeSettings(DEFAULT_SERVER_SETTINGS);
-  const mergedDefaultsTree = fillMissing(overlay.defaultsTree, base.defaultsTree);
-  const decoded = decodeSettingsExit(fillMissing(mergedDefaultsTree, builtIn));
+  const combinedEntries = [...base.defaultEntries, ...overlay.defaultEntries];
+  const applied = combinedEntries.reduce<unknown>(
+    (tree, entry) => setPath(tree, entry.segments, entry.value),
+    builtIn,
+  );
+  const decoded = decodeSettingsExit(applied);
   if (Exit.isFailure(decoded)) {
     return overlay;
   }
@@ -247,7 +257,7 @@ export function composeManagedSettings(
     keepStored,
     withDefaults: (persisted) => base.withDefaults(overlay.withDefaults(persisted)),
     defaults: syncIdleCompaction(decoded.value),
-    defaultsTree: mergedDefaultsTree,
+    defaultEntries: combinedEntries,
     applyLocks: overlay.applyLocks,
     vetWrite: overlay.vetWrite,
     lockedPaths: overlay.lockedPaths,
@@ -581,17 +591,42 @@ export function makeManagedSettings(
       ? undefined
       : (stripped, settings, stored, isAtomic) => {
           const encoded = encodeSettings(settings);
+          const storedDecoded = stored === undefined ? undefined : decodeSettingsExit(stored);
+          const storedNormalizedEncoded =
+            storedDecoded !== undefined && Exit.isSuccess(storedDecoded)
+              ? encodeSettings(
+                  withIdleCompaction(
+                    storedDecoded.value,
+                    globalIdleCompaction(storedDecoded.value),
+                  ),
+                )
+              : undefined;
+          const legacyKeyFor = (segments: Segments): string | undefined => {
+            if (segments.length !== 1) return undefined;
+            for (const [legacy, source] of DERIVED_FROM) {
+              if (source === segments[0]) return legacy;
+            }
+            return undefined;
+          };
           const restore = (tree: unknown, segments: Segments): unknown => {
             const previous = getPath(stored, segments);
-            if (previous === undefined) return tree;
-            if (isRecord(previous) && !isAtomic(segments.at(-1) ?? "")) {
+            const legacyKey = previous === undefined ? legacyKeyFor(segments) : undefined;
+            const hasLegacyStored =
+              legacyKey !== undefined && getPath(stored, [legacyKey]) !== undefined;
+            if (previous === undefined && !hasLegacyStored) return tree;
+            if (previous !== undefined && isRecord(previous) && !isAtomic(segments.at(-1) ?? "")) {
               return Object.keys(previous).reduce<unknown>(
                 (next, key) => restore(next, [...segments, key]),
                 tree,
               );
             }
-            return getPath(tree, segments) === undefined &&
-              jsonEqual(previous, getPath(encoded, segments))
+            if (getPath(tree, segments) !== undefined) return tree;
+            const currentEncoded = getPath(encoded, segments);
+            const matchesDirect = previous !== undefined && jsonEqual(previous, currentEncoded);
+            const matchesNormalized =
+              storedNormalizedEncoded !== undefined &&
+              jsonEqual(getPath(storedNormalizedEncoded, segments), currentEncoded);
+            return matchesDirect || matchesNormalized
               ? setPath(tree, segments, getPath(settings, segments))
               : tree;
           };
@@ -612,7 +647,7 @@ export function makeManagedSettings(
           ),
         ),
       ),
-      defaultsTree,
+      defaultEntries: defaults,
       applyLocks,
       vetWrite,
       lockedPaths,

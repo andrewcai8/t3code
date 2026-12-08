@@ -2993,3 +2993,191 @@ it.effect(
       ),
     ),
 );
+
+it.effect(
+  "preserves prior legacy compactIdleThreads and sparse custom worktreeCleanup choices when host defaults match",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({
+          compactIdleThreads: "off",
+          worktreeCleanup: {
+            mode: "custom",
+            rules: {
+              worktreeAfterDays: 7,
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeUnchanged: true,
+            },
+          },
+        }),
+      );
+      yield* fs.writeFileString(
+        config.settingsDefaultsPath,
+        JSON.stringify({
+          idleCompaction: "off",
+          worktreeCleanup: {
+            mode: "custom",
+            rules: {
+              worktreeKeepWhen: "uncommitted-changes",
+              worktreeAfterDays: 7,
+              worktreeSettledAfterDays: null,
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeUnchanged: true,
+              worktreeSubagentSettledAfterHours: null,
+            },
+          },
+        }),
+      );
+
+      yield* service.start;
+      // Unrelated save must not drop either prior user choice.
+      yield* service.updateSettings({ responseStreamingMode: "turn" });
+
+      // Remove host defaults and confirm both user choices still apply from settings.json.
+      yield* fs.remove(config.settingsDefaultsPath);
+      const reloaded = yield* ServerSettingsModule.readServerSettingsFromDisk.pipe(
+        Effect.provide(ManagedPolicy.layerTest()),
+      );
+      assert.equal(reloaded.idleCompaction, "off");
+      assert.equal(reloaded.worktreeCleanup?.mode, "custom");
+      if (reloaded.worktreeCleanup?.mode === "custom") {
+        assert.equal(reloaded.worktreeCleanup.rules.worktreeAfterDays, 7);
+      }
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "ignores projectSettingsFolded in host defaults so legacy project overrides still fold",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("proj_host_defaults_fold");
+
+      yield* fs.writeFileString(
+        config.settingsDefaultsPath,
+        JSON.stringify({ projectSettingsFolded: true }),
+      );
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({
+          projectAutoPullOverrides: { [projectId]: true },
+        }),
+      );
+
+      yield* service.start;
+      yield* service.updateSettings({ responseStreamingMode: "turn" });
+      const loaded = yield* service.getSettings;
+      assert.equal(loaded.projectSettingsOverrides[projectId]?.defaultAutoPull, true);
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "hot-reloads host settings-defaults.json when a missing parent directory is created or a parent symlink is repointed",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-defaults-parent-watch-" });
+
+      const withDefaultsPath = (baseDir: string, settingsDefaultsPath: string) =>
+        ServerSettingsModule.layer.pipe(
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
+          Layer.provideMerge(
+            Layer.effect(
+              ServerConfig.ServerConfig,
+              Effect.gen(function* () {
+                const cfg = yield* ServerConfig.ServerConfig;
+                return { ...cfg, settingsDefaultsPath };
+              }),
+            ).pipe(Layer.provide(Layer.fresh(ServerConfig.layerTest(process.cwd(), baseDir)))),
+          ),
+        );
+
+      // Case 1: parent directory does not exist at startup, then appears later.
+      const lateParent = path.join(root, "late-dir");
+      const lateDefaultsPath = path.join(lateParent, "settings-defaults.json");
+      const lateBaseDir = path.join(root, "home-late");
+      const lateLayer = withDefaultsPath(lateBaseDir, lateDefaultsPath);
+
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        assert.equal((yield* service.getSettings).fastWorktreeCheckout, false);
+
+        const changes = yield* service.subscribeChanges;
+        yield* fs.makeDirectory(lateParent);
+        yield* writeFileStringAtomically({
+          filePath: lateDefaultsPath,
+          contents: JSON.stringify({ fastWorktreeCheckout: true }),
+        });
+        const next = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter((settings) => settings.fastWorktreeCheckout === true),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(next.fastWorktreeCheckout, true);
+      }).pipe(Effect.provide(lateLayer));
+
+      // Case 2: parent directory is a symlink that is atomically repointed to a new directory.
+      const dirA = path.join(root, "dir-a");
+      const dirB = path.join(root, "dir-b");
+      const parentLink = path.join(root, "active-defaults");
+      yield* fs.makeDirectory(dirA);
+      yield* fs.makeDirectory(dirB);
+      yield* fs.writeFileString(
+        path.join(dirA, "settings-defaults.json"),
+        JSON.stringify({ worktreesDirectory: "/bulk/a" }),
+      );
+      yield* fs.writeFileString(
+        path.join(dirB, "settings-defaults.json"),
+        JSON.stringify({ worktreesDirectory: "/bulk/b" }),
+      );
+      yield* fs.symlink(dirA, parentLink);
+
+      const linkDefaultsPath = path.join(parentLink, "settings-defaults.json");
+      const linkBaseDir = path.join(root, "home-link");
+      const linkLayer = withDefaultsPath(linkBaseDir, linkDefaultsPath);
+
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        assert.equal((yield* service.getSettings).worktreesDirectory, "/bulk/a");
+
+        const changes = yield* service.subscribeChanges;
+        const tempLink = path.join(root, "active-defaults.tmp");
+        yield* fs.symlink(dirB, tempLink);
+        yield* fs.rename(tempLink, parentLink);
+        const swapped = Option.getOrThrow(
+          yield* changes.pipe(
+            Stream.filter((settings) => settings.worktreesDirectory === "/bulk/b"),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(swapped.worktreesDirectory, "/bulk/b");
+      }).pipe(Effect.provide(linkLayer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);

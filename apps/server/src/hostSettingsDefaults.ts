@@ -21,8 +21,43 @@ const decodeLenientJsonExit = Schema.decodeUnknownExit(fromLenientJson(Schema.Un
 
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
+/**
+ * Server-maintained flags, migration sentinels, and nullable collections that a host defaults
+ * file must not set (either because they skip one-time migrations or add unremovable records).
+ */
+const HOST_DEFAULT_DISALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "projectSettingsFolded",
+  "providerDisplayNamesMigrated",
+  "previousWorktreesDirectories",
+  "homes",
+  "defaultThemeSetAt",
+  "defaultAppearanceSetAt",
+  "deviceOnboardingCompleted",
+  "githubStarPromptDismissed",
+  "favorites",
+  "providerModelPreferences",
+]);
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** Reject prototype-pollution keys anywhere in the parsed JSON, including inside atomic values. */
+const findForbiddenKey = (value: unknown): string | undefined => {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findForbiddenKey(item);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (!isRecord(value)) return undefined;
+  for (const [key, child] of Object.entries(value)) {
+    if (FORBIDDEN_KEYS.has(key)) return key;
+    const found = findForbiddenKey(child);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+};
 
 export interface LoadedHostSettingsDefaults {
   readonly settings: ManagedSettings.ManagedSettings;
@@ -57,8 +92,12 @@ export function parseHostSettingsDefaults(raw: string): ParseHostSettingsDefault
   if (!isRecord(parsed.value)) {
     return { _tag: "Invalid", reason: "host settings defaults must be a JSON object" };
   }
+  const forbidden = findForbiddenKey(parsed.value);
+  if (forbidden !== undefined) {
+    return { _tag: "Invalid", reason: `invalid setting key "${forbidden}"` };
+  }
 
-  const builtIn = encodeServerSettings(DEFAULT_SERVER_SETTINGS);
+  const builtIn = encodeServerSettings(DEFAULT_SERVER_SETTINGS) as Record<string, unknown>;
   const entries: Record<string, ManagedPolicySetting> = {};
 
   const collect = (
@@ -72,11 +111,24 @@ export function parseHostSettingsDefaults(raw: string): ParseHostSettingsDefault
       }
       if (value === undefined) continue;
 
+      if (prefix.length === 0) {
+        if (HOST_DEFAULT_DISALLOWED_KEYS.has(key)) {
+          return `"${key}" cannot be set in host settings defaults`;
+        }
+        // Fields encoded as absent when reset to their built-in value (such as OmittedWhenNull
+        // fields) cannot persist a user reset in settings.json over a host default.
+        if (key in ServerSettings.fields && !(key in builtIn) && key !== "idleCompaction") {
+          return `"${key}" omits its built-in value on disk, so a host default could not be reset in settings.json`;
+        }
+      }
+
       const segments = [...prefix, key];
       const builtInChild = isRecord(builtInNode) ? builtInNode[key] : undefined;
+      // Recurse into non-empty fixed structs; keep discriminated unions (`worktreeCleanup`) and
+      // dynamic records (`{}`) whole so ManagedSettings validates them intact.
       const shouldRecurse =
         isRecord(value) &&
-        !(prefix.length === 0 && ManagedSettings.ATOMIC_SETTINGS_KEYS.has(key)) &&
+        !(prefix.length === 0 && key === "worktreeCleanup") &&
         isRecord(builtInChild) &&
         Object.keys(builtInChild).length > 0;
 
