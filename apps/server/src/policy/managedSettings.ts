@@ -84,12 +84,37 @@ const setPath = (tree: unknown, segments: Segments, value: unknown): unknown => 
   return { ...record, [head]: setPath(record[head], rest, value) };
 };
 
-/** Fills keys `target` lacks from `defaults`, recursing into objects both sides hold. */
-const fillMissing = (target: unknown, defaults: unknown): unknown => {
+/**
+ * Top-level settings replaced whole rather than merged or stripped key-by-key, including nullable
+ * unions and structs that start empty so a host default or managed policy can set them as a unit.
+ */
+export const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  "backgroundActivity",
+  "automaticGitFetchInterval",
+  "providerHealthRefreshInterval",
+  "sourceControlWriterModelSelection",
+  "reviewGuideModelSelection",
+  "textGenerationModelSelection",
+  "fallbackModelSelection",
+  "pullRequestMergeMethod",
+  ...Object.entries(DEFAULT_SERVER_SETTINGS).flatMap(([key, value]) =>
+    value === null ? [key] : [],
+  ),
+]);
+
+/** Fills keys `target` lacks from `defaults`, recursing into non-atomic objects both sides hold. */
+const fillMissing = (target: unknown, defaults: unknown, depth = 0): unknown => {
   if (!isRecord(target) || !isRecord(defaults)) return target;
   const next: Record<string, unknown> = { ...target };
   for (const [key, value] of Object.entries(defaults)) {
-    next[key] = key in target ? fillMissing(target[key], value) : value;
+    if (key in target && target[key] !== undefined) {
+      next[key] =
+        depth === 0 && ATOMIC_SETTINGS_KEYS.has(key)
+          ? target[key]
+          : fillMissing(target[key], value, depth + 1);
+    } else {
+      next[key] = value;
+    }
   }
   return next;
 };
@@ -139,6 +164,8 @@ export interface ManagedSettings {
   readonly withDefaults: (persisted: unknown) => unknown;
   /** Built-in defaults with the policy's defaults applied; the settings file omits values equal to these. */
   readonly defaults: ServerSettings;
+  /** Sparse encoded default values carried by this layer, used when composing default layers. */
+  readonly defaultsTree: unknown;
   /**
    * Lay locked values over settings, including inside each project's overrides, and lower
    * default runtime modes above the policy's ceiling to it.
@@ -178,10 +205,54 @@ export const unmanagedSettings: ManagedSettings = {
   keepStored: undefined,
   withDefaults: (persisted) => persisted,
   defaults: DEFAULT_SERVER_SETTINGS,
+  defaultsTree: {},
   applyLocks: (settings) => settings,
   vetWrite: (_current, next) => ({ _tag: "Allowed", settings: next }),
   lockedPaths: [],
 };
+
+/**
+ * Layer a defaults-only base (such as host-level `settings-defaults.json`) underneath an overlay
+ * (such as an enterprise `ManagedPolicy`). Precedence is:
+ * built-in defaults < base defaults < overlay defaults < persisted settings.json < overlay locks.
+ */
+export function composeManagedSettings(
+  base: ManagedSettings,
+  overlay: ManagedSettings,
+): ManagedSettings {
+  if (base === unmanagedSettings) return overlay;
+  if (overlay === unmanagedSettings) return base;
+
+  const builtIn = encodeSettings(DEFAULT_SERVER_SETTINGS);
+  const mergedDefaultsTree = fillMissing(overlay.defaultsTree, base.defaultsTree);
+  const decoded = decodeSettingsExit(fillMissing(mergedDefaultsTree, builtIn));
+  if (Exit.isFailure(decoded)) {
+    return overlay;
+  }
+
+  const keepStored: ManagedSettings["keepStored"] =
+    overlay.keepStored === undefined
+      ? base.keepStored
+      : base.keepStored === undefined
+        ? overlay.keepStored
+        : (stripped, settings, stored, isAtomic) =>
+            base.keepStored!(
+              overlay.keepStored!(stripped, settings, stored, isAtomic),
+              settings,
+              stored,
+              isAtomic,
+            );
+
+  return {
+    keepStored,
+    withDefaults: (persisted) => base.withDefaults(overlay.withDefaults(persisted)),
+    defaults: syncIdleCompaction(decoded.value),
+    defaultsTree: mergedDefaultsTree,
+    applyLocks: overlay.applyLocks,
+    vetWrite: overlay.vetWrite,
+    lockedPaths: overlay.lockedPaths,
+  };
+}
 
 interface Entry {
   readonly path: string;
@@ -541,6 +612,7 @@ export function makeManagedSettings(
           ),
         ),
       ),
+      defaultsTree,
       applyLocks,
       vetWrite,
       lockedPaths,

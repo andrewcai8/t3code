@@ -2799,3 +2799,197 @@ it.effect("publishes edits made before the restored settings watch is registered
     }).pipe(Effect.provide(settingsLayer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect(
+  "applies host settings-defaults.json below userdata/settings.json and preserves overrides",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+
+      yield* fs.writeFileString(
+        config.settingsDefaultsPath,
+        JSON.stringify({
+          worktreesDirectory: "/bulk/t3-worktrees",
+          fastWorktreeCheckout: true,
+          storageCleanup: {
+            worktreeSubagentSettledAfterHours: 2,
+          },
+        }),
+      );
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({
+          storageCleanup: {
+            worktreeAfterDays: 8,
+            worktreeSettledAfterDays: 2,
+          },
+        }),
+      );
+
+      yield* service.start;
+      const loaded = yield* service.getSettings;
+      assert.equal(loaded.worktreesDirectory, "/bulk/t3-worktrees");
+      assert.equal(loaded.fastWorktreeCheckout, true);
+      assert.equal(loaded.storageCleanup.worktreeSubagentSettledAfterHours, 2);
+      assert.equal(loaded.storageCleanup.worktreeAfterDays, 8);
+      assert.equal(loaded.storageCleanup.worktreeSettledAfterDays, 2);
+
+      // readServerSettingsFromDisk applies the exact same host defaults.
+      const fromDisk = yield* ServerSettingsModule.readServerSettingsFromDisk.pipe(
+        Effect.provide(ManagedPolicy.layerTest()),
+      );
+      assert.equal(fromDisk.worktreesDirectory, "/bulk/t3-worktrees");
+      assert.equal(fromDisk.fastWorktreeCheckout, true);
+      assert.equal(fromDisk.storageCleanup.worktreeSubagentSettledAfterHours, 2);
+
+      // Saving an unrelated setting keeps inherited host defaults stripped from settings.json.
+      yield* service.updateSettings({ responseStreamingMode: "turn" });
+      const afterUnrelated = JSON.parse(yield* fs.readFileString(config.settingsPath));
+      assert.equal(afterUnrelated.responseStreamingMode, "turn");
+      assert.equal("worktreesDirectory" in afterUnrelated, false);
+      assert.equal("fastWorktreeCheckout" in afterUnrelated, false);
+      assert.equal(
+        "worktreeSubagentSettledAfterHours" in (afterUnrelated.storageCleanup ?? {}),
+        false,
+      );
+      assert.equal(afterUnrelated.storageCleanup.worktreeAfterDays, 8);
+
+      // Explicitly resetting a host-defaulted key back to its built-in value persists to settings.json
+      // so reloading does not turn it back on.
+      yield* service.updateSettings({
+        fastWorktreeCheckout: false,
+        worktreesDirectory: "",
+        storageCleanup: { worktreeSubagentSettledAfterHours: null },
+      });
+      const afterOverride = JSON.parse(yield* fs.readFileString(config.settingsPath));
+      assert.equal(afterOverride.fastWorktreeCheckout, false);
+      assert.equal(afterOverride.worktreesDirectory, "");
+      assert.equal(afterOverride.storageCleanup.worktreeSubagentSettledAfterHours, null);
+
+      const reloaded = yield* ServerSettingsModule.readServerSettingsFromDisk.pipe(
+        Effect.provide(ManagedPolicy.layerTest()),
+      );
+      assert.equal(reloaded.fastWorktreeCheckout, false);
+      assert.equal(reloaded.worktreesDirectory, "");
+      assert.equal(reloaded.storageCleanup.worktreeSubagentSettledAfterHours, null);
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect("keeps ManagedPolicy defaults and locks above host settings-defaults.json", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* ServerConfig.ServerConfig;
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+
+    yield* fs.writeFileString(
+      config.settingsDefaultsPath,
+      JSON.stringify({
+        worktreesDirectory: "/bulk/t3-worktrees",
+        fastWorktreeCheckout: true,
+        storageCleanup: {
+          worktreeAfterDays: 5,
+          worktreeSubagentSettledAfterHours: 2,
+        },
+      }),
+    );
+
+    yield* service.start;
+    const loaded = yield* service.getSettings;
+    // ManagedPolicy locked setting and unlocked policy default both outrank host defaults.
+    assert.equal(loaded.fastWorktreeCheckout, false);
+    assert.equal(loaded.storageCleanup.worktreeAfterDays, 14);
+    // Non-overlapping host defaults still apply.
+    assert.equal(loaded.worktreesDirectory, "/bulk/t3-worktrees");
+    assert.equal(loaded.storageCleanup.worktreeSubagentSettledAfterHours, 2);
+  }).pipe(
+    Effect.provide(
+      layerServerSettings({
+        schemaVersion: 1,
+        organization: "Acme",
+        settings: {
+          fastWorktreeCheckout: { value: false, locked: true },
+          "storageCleanup.worktreeAfterDays": { value: 14, locked: false },
+        },
+      }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    ),
+  ),
+);
+
+it.live("hot-reloads when host settings-defaults.json is created, edited, or deleted", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* ServerConfig.ServerConfig;
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+
+    yield* service.start;
+    assert.equal((yield* service.getSettings).fastWorktreeCheckout, false);
+
+    const changes = yield* service.subscribeChanges;
+    yield* writeFileStringAtomically({
+      filePath: config.settingsDefaultsPath,
+      contents: JSON.stringify({
+        worktreesDirectory: "/bulk/t3-worktrees",
+        fastWorktreeCheckout: true,
+      }),
+    });
+    const created = Option.getOrThrow(yield* changes.pipe(Stream.runHead));
+    assert.equal(created.worktreesDirectory, "/bulk/t3-worktrees");
+    assert.equal(created.fastWorktreeCheckout, true);
+
+    // Deleting settings-defaults.json reverts non-stored keys back to built-in defaults.
+    yield* fs.remove(config.settingsDefaultsPath);
+    const removed = Option.getOrThrow(yield* changes.pipe(Stream.runHead));
+    assert.equal(removed.worktreesDirectory, "");
+    assert.equal(removed.fastWorktreeCheckout, false);
+  }).pipe(
+    Effect.provide(
+      layerServerSettings().pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect(
+  "preserves a prior explicit user choice in settings.json when it matches host settings-defaults.json",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+
+      // User already saved fastWorktreeCheckout: true before host defaults also set it.
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({ fastWorktreeCheckout: true }),
+      );
+      yield* fs.writeFileString(
+        config.settingsDefaultsPath,
+        JSON.stringify({
+          fastWorktreeCheckout: true,
+          worktreesDirectory: "/bulk/t3-worktrees",
+        }),
+      );
+
+      yield* service.start;
+      yield* service.updateSettings({ responseStreamingMode: "turn" });
+      const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
+      // Prior user choice stays in settings.json; inherited host default stays stripped.
+      assert.equal(stored.fastWorktreeCheckout, true);
+      assert.equal("worktreesDirectory" in stored, false);
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
