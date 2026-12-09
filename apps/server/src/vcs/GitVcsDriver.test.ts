@@ -303,6 +303,166 @@ it.effect("follows symlink hops before dotdot inside a relative gitfile target",
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "skips caching when a gitfile target contains invalid UTF-8 bytes",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-utf8-" });
+      const repo = path.join(base, "repo");
+      const decoyRepo = path.join(base, "decoy-repo");
+      const worktree = path.join(base, "linked");
+      const decoyWorktree = path.join(base, "decoy-linked");
+      const driver = yield* GitVcsDriver.makeVcsDriverShape();
+
+      yield* fileSystem.makeDirectory(repo, { recursive: true });
+      yield* fileSystem.makeDirectory(decoyRepo, { recursive: true });
+      for (const dir of [repo, decoyRepo]) {
+        yield* runGit(dir, ["init"]);
+        yield* runGit(dir, ["config", "user.email", "test@test.com"]);
+        yield* runGit(dir, ["config", "user.name", "Test"]);
+        yield* fileSystem.writeFileString(path.join(dir, "file.txt"), "committed\n");
+        yield* runGit(dir, ["add", "file.txt"]);
+        yield* runGit(dir, ["commit", "-m", "initial"]);
+      }
+      yield* runGit(repo, ["worktree", "add", "--detach", worktree]);
+      yield* runGit(decoyRepo, ["worktree", "add", "--detach", decoyWorktree]);
+      const realGitDir = (yield* driver.execute({
+        operation: "test.realGitDir",
+        cwd: worktree,
+        args: ["rev-parse", "--path-format=absolute", "--git-dir"],
+      })).stdout.trim();
+      const decoyGitDir = (yield* driver.execute({
+        operation: "test.decoyGitDir",
+        cwd: decoyWorktree,
+        args: ["rev-parse", "--path-format=absolute", "--git-dir"],
+      })).stdout.trim();
+      const rawLinkPath = Buffer.concat([
+        Buffer.from(path.join(base, "raw-")),
+        Buffer.from([0xff]),
+      ]);
+      const decodedDecoyPath = path.join(base, "raw-\ufffd");
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      yield* vcsProcess.run({
+        operation: "test.rawSymlink",
+        command: process.execPath,
+        cwd: base,
+        args: [
+          "-e",
+          'require("node:fs").symlinkSync(process.argv[1],Buffer.concat([Buffer.from(process.argv[2]),Buffer.from([0xff])]))',
+          realGitDir,
+          path.join(base, "raw-"),
+        ],
+      });
+      yield* fileSystem.copy(decoyGitDir, decodedDecoyPath);
+      yield* fileSystem.writeFile(
+        path.join(worktree, ".git"),
+        Buffer.concat([Buffer.from("gitdir: "), rawLinkPath, Buffer.from("\n")]),
+      );
+
+      const head = (yield* driver.execute({
+        operation: "test.head",
+        cwd: worktree,
+        args: ["rev-parse", "HEAD"],
+      })).stdout.trim();
+      assert.strictEqual(yield* driver.checkpoints.resolveCleanHead(worktree), head);
+
+      yield* runGit(worktree, ["update-index", "--assume-unchanged", "file.txt"]);
+      yield* fileSystem.writeFileString(path.join(worktree, "file.txt"), "edited\n");
+      assert.isNull(yield* driver.checkpoints.resolveCleanHead(worktree));
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("skips caching when a subdirectory holds an inert .git directory", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-inert-" });
+    const sub = path.join(repo, "sub");
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+
+    yield* fileSystem.makeDirectory(sub, { recursive: true });
+    yield* runGit(repo, ["init"]);
+    yield* runGit(repo, ["config", "user.email", "test@test.com"]);
+    yield* runGit(repo, ["config", "user.name", "Test"]);
+    yield* fileSystem.writeFileString(path.join(sub, "file.txt"), "committed\n");
+    yield* runGit(repo, ["add", "sub/file.txt"]);
+    yield* runGit(repo, ["commit", "-m", "initial"]);
+
+    const inertGit = path.join(sub, ".git");
+    yield* fileSystem.makeDirectory(inertGit);
+    yield* fileSystem.copyFile(path.join(repo, ".git", "index"), path.join(inertGit, "index"));
+
+    const head = (yield* driver.execute({
+      operation: "test.head",
+      cwd: sub,
+      args: ["rev-parse", "HEAD"],
+    })).stdout.trim();
+    assert.strictEqual(yield* driver.checkpoints.resolveCleanHead(sub), head);
+
+    yield* runGit(sub, ["update-index", "--assume-unchanged", "file.txt"]);
+    yield* fileSystem.writeFileString(path.join(sub, "file.txt"), "edited\n");
+    assert.isNull(yield* driver.checkpoints.resolveCleanHead(sub));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("rescans when index content changes on the same inode, size, and mtime", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-inplace-" });
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+
+    yield* runGit(repo, ["init"]);
+    yield* runGit(repo, ["config", "user.email", "test@test.com"]);
+    yield* runGit(repo, ["config", "user.name", "Test"]);
+    yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "committed\n");
+    yield* runGit(repo, ["add", "file.txt"]);
+    yield* runGit(repo, ["commit", "-m", "initial"]);
+    yield* runGit(repo, ["update-index", "--no-assume-unchanged", "file.txt"]);
+
+    const indexPath = path.join(repo, ".git", "index");
+    const origHardlink = path.join(repo, ".git", "index-orig-inode");
+    const fixedSeconds = 1_700_000_000;
+    yield* fileSystem.utimes(indexPath, fixedSeconds, fixedSeconds);
+    const before = yield* fileSystem.stat(indexPath);
+    yield* fileSystem.link(indexPath, origHardlink);
+
+    const head = (yield* driver.execute({
+      operation: "test.head",
+      cwd: repo,
+      args: ["rev-parse", "HEAD"],
+    })).stdout.trim();
+    assert.strictEqual(yield* driver.checkpoints.resolveCleanHead(repo), head);
+
+    yield* runGit(repo, ["update-index", "--assume-unchanged", "file.txt"]);
+    const updatedBytes = yield* fileSystem.readFile(indexPath);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* fileSystem.open(origHardlink, { flag: "r+" });
+        yield* handle.writeAll(updatedBytes);
+        yield* handle.truncate(updatedBytes.byteLength);
+      }),
+    );
+    yield* fileSystem.rename(origHardlink, indexPath);
+    yield* fileSystem.utimes(indexPath, fixedSeconds, fixedSeconds);
+    const after = yield* fileSystem.stat(indexPath);
+    assert.strictEqual(
+      after.ino._tag === "Some" ? after.ino.value : null,
+      before.ino._tag === "Some" ? before.ino.value : null,
+    );
+    assert.strictEqual(after.size, before.size);
+    assert.strictEqual(
+      after.mtime._tag === "Some" ? after.mtime.value.getTime() : null,
+      before.mtime._tag === "Some" ? before.mtime.value.getTime() : null,
+    );
+
+    yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "edited\n");
+    assert.isNull(yield* driver.checkpoints.resolveCleanHead(repo));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 // Forking the server for every git call stalls its event loop in proportion to its RSS.
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   "runs git from the process launcher instead of forking the server",
