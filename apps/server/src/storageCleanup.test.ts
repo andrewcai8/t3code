@@ -32,6 +32,7 @@ import * as ServerConfig from "./config.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import { SCAN_CACHE_FILE_NAME } from "./usage/usageScanCache.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
+import * as CheckpointShadowRepo from "./vcs/checkpointShadowRepo.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { approveLayoutCommands, layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
@@ -760,12 +761,21 @@ const runCleanupTest = <A, E>(
 const legacyCheckpointRef = (threadId: string, turn: number) =>
   `refs/t3/checkpoints/${Base64Url.encode(threadId)}/turn/${turn}`;
 
-const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(function* () {
+const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(function* (
+  rules: Partial<StorageCleanupSettings> = {},
+) {
   const sql = yield* SqlClient.SqlClient;
   const git = yield* GitVcsDriver.GitVcsDriver;
-  const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup, sql);
+  const config = yield* ServerConfig.ServerConfig;
+  const fixture = yield* cleanupFixture(
+    { ...DEFAULT_SERVER_SETTINGS.storageCleanup, ...rules },
+    sql,
+  );
   const { repo, worktree, command } = fixture;
   const timestamp = DateTime.formatIso(at(0));
+  const startedAt = yield* Clock.currentTimeMillis;
+  const daysAgo = (days: number) =>
+    DateTime.formatIso(DateTime.makeUnsafe(startedAt - days * DAY_MS));
   yield* sql`INSERT INTO projection_projects ${sql.insert({
     project_id: "project-1",
     title: "Checkpoint cleanup",
@@ -777,7 +787,17 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
   })}`;
   const addThread = Effect.fn("test.addCheckpointThread")(function* (
     id: string,
-    options: { deleted?: boolean; archived?: boolean; source?: string; legacyOnly?: boolean } = {},
+    options: {
+      deleted?: boolean;
+      archived?: boolean;
+      source?: string;
+      legacyOnly?: boolean;
+      updatedDaysAgo?: number;
+      settled?: boolean;
+      pinned?: boolean;
+      snoozedForDays?: number;
+      running?: boolean;
+    } = {},
   ) {
     const scopeId = CheckpointScopeId.make(`scope:${id}`);
     yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
@@ -788,14 +808,29 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
       runtime_mode: "full-access",
       interaction_mode: "default",
       created_at: timestamp,
-      updated_at: timestamp,
+      updated_at:
+        options.updatedDaysAgo === undefined ? timestamp : daysAgo(options.updatedDaysAgo),
       archived_at: options.archived ? timestamp : null,
       deleted_at: options.deleted ? timestamp : null,
       payload_json: JSON.stringify({
         worktreePath: worktree,
         forkedFrom: options.source ? { type: "run", threadId: options.source } : null,
+        settledAt: options.settled ? daysAgo(40) : null,
+        pinnedAt: options.pinned ? daysAgo(40) : null,
+        snoozedUntil:
+          options.snoozedForDays === undefined ? null : daysAgo(-options.snoozedForDays),
       }),
     })}`;
+    if (options.running)
+      yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+        run_id: `run:${id}`,
+        thread_id: id,
+        ordinal: 1,
+        provider: "codex",
+        status: "running",
+        requested_at: timestamp,
+        payload_json: "{}",
+      })}`;
     if (!options.legacyOnly)
       yield* sql`INSERT INTO orchestration_v2_projection_checkpoint_scopes ${sql.insert({
         scope_id: scopeId,
@@ -817,16 +852,43 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
     for (const ref of refs) yield* command(repo, ["update-ref", ref, "HEAD"]);
     return refs;
   });
-  const listRefs = () =>
+  const listRefsIn = (cwd: string, gitDirArgs: ReadonlyArray<string> = []) =>
     git
       .execute({
         operation: "cleanup-test.list-checkpoints",
-        cwd: repo,
-        args: ["for-each-ref", "--format=%(refname)", "refs/t3/"],
+        cwd,
+        args: [...gitDirArgs, "for-each-ref", "--format=%(refname)", "refs/t3/"],
         maxOutputBytes: 64 * 1024 * 1024,
       })
       .pipe(Effect.map(({ stdout }) => stdout.trim().split("\n").filter(Boolean).sort()));
-  return { ...fixture, sql, addThread, listRefs };
+  // A shadow repository as the driver lays it out, borrowing the repository's objects.
+  const shadow = CheckpointShadowRepo.shadowRepoFor(
+    yield* Path.Path,
+    config.checkpointReposDir,
+    `${repo}/.git`,
+  );
+  const shadowGitDir = CheckpointShadowRepo.gitDirArgs(shadow.repoDir);
+  const addShadowRefs = Effect.fn("test.addShadowRefs")(function* (refs: ReadonlyArray<string>) {
+    if (!(yield* fixture.fs.exists(`${shadow.repoDir}/HEAD`))) {
+      yield* command(config.checkpointReposDir, ["init", "--bare", "--quiet", shadow.repoDir]);
+      yield* fixture.fs.writeFileString(
+        `${shadow.objectsDir}/info/alternates`,
+        `${shadow.commonObjectsDir}\n`,
+      );
+    }
+    const head = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
+    for (const ref of refs)
+      yield* command(shadow.repoDir, [...shadowGitDir, "update-ref", ref, head]);
+  });
+  return {
+    ...fixture,
+    sql,
+    shadow,
+    addThread,
+    addShadowRefs,
+    listRefs: () => listRefsIn(repo),
+    listShadowRefs: () => listRefsIn(shadow.repoDir, shadowGitDir),
+  };
 });
 
 const subagentChatFixture = Effect.fn("test.subagentChatFixture")(function* (
@@ -1368,6 +1430,71 @@ describe("checkpoint ref cleanup", () => {
         yield* service.runNow;
         const remaining = yield* listRefs();
         expect(remaining).toEqual(rejected.toSorted());
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
+  it.live("prunes a deleted thread's refs and capture index from its shadow repository", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, shadow, addThread, addShadowRefs, listRefs, listShadowRefs } =
+          yield* checkpointCleanupFixture();
+        const deleted = yield* addThread("deleted", { deleted: true });
+        const active = yield* addThread("active");
+        yield* addShadowRefs([...deleted, ...active]);
+        const indexRoot = CheckpointCaptureIndex.storeRoot(yield* Path.Path, shadow.repoDir);
+        const captureIndexOf = (ref: string) =>
+          `${indexRoot}/${CheckpointCaptureIndex.scopeDirectoryPrefix(ref.slice(0, ref.lastIndexOf("/") + 1))}cwd`;
+        for (const ref of [deleted[0]!, active[0]!]) {
+          yield* fs.makeDirectory(captureIndexOf(ref), { recursive: true });
+        }
+        yield* service.runNow;
+        expect(yield* listRefs()).toEqual(active.toSorted());
+        expect(yield* listShadowRefs()).toEqual(active.toSorted());
+        expect(yield* fs.exists(captureIndexOf(deleted[0]!))).toBe(false);
+        expect(yield* fs.exists(captureIndexOf(active[0]!))).toBe(true);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
+  it.live("prunes settled threads' checkpoints once checkpointRefsSettledAfterDays passes", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, addThread, addShadowRefs, listRefs, listShadowRefs } =
+          yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+        const old = { updatedDaysAgo: 30 };
+        const expired = [
+          ...(yield* addThread("old-settled", { ...old, settled: true })),
+          ...(yield* addThread("old-archived", { ...old, archived: true })),
+        ];
+        const kept = [
+          ...(yield* addThread("recent-settled", { updatedDaysAgo: 1, settled: true })),
+          ...(yield* addThread("old-unsettled", old)),
+          ...(yield* addThread("old-pinned", { ...old, settled: true, pinned: true })),
+          ...(yield* addThread("old-snoozed", { ...old, settled: true, snoozedForDays: 5 })),
+          ...(yield* addThread("old-running", { ...old, settled: true, running: true })),
+          // A live fork reads its source's checkpoints.
+          ...(yield* addThread("old-source", { ...old, settled: true })),
+          ...(yield* addThread("fork", { updatedDaysAgo: 1, source: "old-source" })),
+        ];
+        yield* addShadowRefs([...expired, ...kept]);
+        yield* service.runNow;
+        expect(yield* listRefs()).toEqual(kept.toSorted());
+        expect(yield* listShadowRefs()).toEqual(kept.toSorted());
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
+  it.live("keeps settled threads' checkpoints while checkpointRefsSettledAfterDays is off", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, addThread, listRefs } = yield* checkpointCleanupFixture();
+        const kept = [
+          ...(yield* addThread("old-settled", { updatedDaysAgo: 30, settled: true })),
+          ...(yield* addThread("old-archived", { updatedDaysAgo: 30, archived: true })),
+        ];
+        yield* service.runNow;
+        expect(yield* listRefs()).toEqual(kept.toSorted());
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
