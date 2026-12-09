@@ -44,6 +44,7 @@ import {
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import * as ServerConfig from "../config.ts";
 import {
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
@@ -421,6 +422,21 @@ export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/
 export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGitWork", {
   defaultValue: () => false,
 });
+
+/**
+ * The folder of checkpoint shadow repositories (`checkpointShadowRepo.ts`). Null writes checkpoints
+ * into the user's repository as releases before it did; only tests leave it unset.
+ */
+export const CheckpointReposDir = Context.Reference<string | null>("t3/vcs/CheckpointReposDir", {
+  defaultValue: () => null,
+});
+
+export const layerCheckpointReposDir = Layer.effect(
+  CheckpointReposDir,
+  Effect.gen(function* () {
+    return (yield* ServerConfig.ServerConfig).checkpointReposDir;
+  }),
+);
 
 export class GitVcsDriver extends Context.Service<
   GitVcsDriver,

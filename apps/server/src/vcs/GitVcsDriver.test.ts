@@ -23,6 +23,7 @@ import * as ServerConfig from "../config.ts";
 import { gitCommandDuration, gitCommandsTotal } from "../observability/Metrics.ts";
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as CheckpointShadowRepo from "./checkpointShadowRepo.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import { runVcsDriverContractSuite } from "./testing/VcsDriverContractHarness.ts";
@@ -2164,6 +2165,267 @@ it.effect("GitVcsDriver reads an absent checkpoint ref as absent despite a Git w
     const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/absent/0");
 
     assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+const makeShadowFixture = Effect.fn("makeShadowFixture")(function* (
+  initArgs: ReadonlyArray<string> = [],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const sandbox = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-shadow-" }),
+  );
+  const reposDir = path.join(sandbox, "checkpoint-repos");
+  const cwd = path.join(sandbox, "repo");
+  yield* fs.makeDirectory(cwd);
+  const makeDriver = GitVcsDriver.makeVcsDriverShape().pipe(
+    Effect.provideService(GitVcsDriver.CheckpointReposDir, reposDir),
+  );
+  const driver = yield* makeDriver;
+  const legacyDriver = yield* GitVcsDriver.makeVcsDriverShape();
+  const git = (args: ReadonlyArray<string>, at = cwd) =>
+    driver.execute({ operation: "checkpoint-shadow-test", cwd: at, args });
+  const write = (relativePath: string, contents: string, at = cwd) =>
+    fs.writeFileString(path.join(at, relativePath), contents);
+  yield* git(["init", "-b", "main", ...initArgs]);
+  yield* git(["config", "user.name", "Test"]);
+  yield* git(["config", "user.email", "test@test.com"]);
+  yield* write("file.txt", "initial\n");
+  yield* git(["add", "."]);
+  yield* git(["commit", "-m", "initial"]);
+  const shadow = CheckpointShadowRepo.shadowRepoFor(path, reposDir, path.join(cwd, ".git"));
+  const shadowGit = (args: ReadonlyArray<string>) =>
+    git([`--git-dir=${shadow.repoDir}`, ...args], shadow.repoDir);
+  const listRefs = (run: typeof git) =>
+    run(["for-each-ref", "--format=%(refname)", "refs/t3"]).pipe(
+      Effect.map((result) => result.stdout.split("\n").filter(Boolean).sort()),
+    );
+  // Everything of T3's the user's repository could hold: refs, objects and scratch indexes.
+  const userRepoState = Effect.gen(function* () {
+    const objects = (yield* git(["count-objects", "-v"])).stdout
+      .split("\n")
+      .filter((line) => /^(?:count|in-pack|packs):/.test(line));
+    const scratch = (yield* fs.readDirectory(path.join(cwd, ".git"))).filter((entry) =>
+      entry.startsWith("t3-checkpoint"),
+    );
+    return { refs: yield* listRefs(git), objects, scratch };
+  });
+  return {
+    fs,
+    path,
+    cwd,
+    makeDriver,
+    driver,
+    legacyDriver,
+    git,
+    write,
+    shadow,
+    shadowGit,
+    userRefs: listRefs(git),
+    shadowRefs: listRefs(shadowGit),
+    userRepoState,
+  };
+});
+
+it.effect("captures checkpoints into the shadow repository and none into the user's", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    const { cwd } = f;
+    const before = yield* f.userRepoState;
+    const head = yield* f.driver.checkpoints.resolveCleanHead(cwd);
+    assert.isNotNull(head);
+    const headRef = CheckpointRef.make("refs/t3/checkpoints/shadow/head");
+    yield* f.driver.checkpoints.captureHeadCheckpoint({ cwd, checkpointRef: headRef, head: head! });
+
+    yield* f.write("file.txt", "changed\n");
+    yield* f.write("untracked.txt", "new\n");
+    const first = CheckpointRef.make("refs/t3/checkpoints/shadow/0");
+    const second = CheckpointRef.make("refs/t3/checkpoints/shadow/1");
+    yield* f.driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: first });
+    yield* f.write("file.txt", "changed again\n");
+    const range = yield* f.driver.checkpoints.captureCheckpoint({
+      cwd,
+      checkpointRef: second,
+      previousCheckpointRef: first,
+    });
+    const copy = CheckpointRef.make("refs/t3/checkpoints/shadow/2");
+    assert.isTrue(
+      yield* f.driver.checkpoints.copyCheckpointRefIfUnchanged({
+        cwd,
+        fromCheckpointRef: second,
+        toCheckpointRef: copy,
+      }),
+    );
+
+    assert.deepStrictEqual(yield* f.userRepoState, before);
+    assert.deepStrictEqual(yield* f.shadowRefs, [first, second, copy, headRef].sort());
+    assert.strictEqual(
+      (yield* f.fs.readFileString(f.path.join(f.shadow.objectsDir, "info", "alternates"))).trim(),
+      f.path.join(cwd, ".git", "objects"),
+    );
+    assert.strictEqual(
+      (yield* f.shadowGit(["show", `${second}:file.txt`])).stdout,
+      "changed again\n",
+    );
+    assert.strictEqual((yield* f.shadowGit(["show", `${second}:untracked.txt`])).stdout, "new\n");
+    assert.strictEqual(range?.from, (yield* f.shadowGit(["rev-parse", first])).stdout.trim());
+    assert.isTrue(yield* f.fs.exists(f.path.join(f.shadow.repoDir, "t3-checkpoint-indexes")));
+    for (const checkpointRef of [headRef, first, second, copy]) {
+      assert.isTrue(yield* f.driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
+    }
+    const patch = yield* f.driver.checkpoints.diffCheckpoints({
+      cwd,
+      fromCheckpointRef: headRef,
+      toCheckpointRef: second,
+      ignoreWhitespace: false,
+    });
+    assert.include(patch, "-initial\n+changed again\n");
+    assert.include(patch, "+++ b/untracked.txt");
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect(
+  "reads, diffs, copies, restores and deletes checkpoints left in the user's repository",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* makeShadowFixture();
+      const { cwd } = f;
+      const legacy = CheckpointRef.make("refs/t3/checkpoints/legacy/0");
+      yield* f.write("file.txt", "legacy\n");
+      yield* f.write("legacy-only.txt", "legacy\n");
+      yield* f.legacyDriver.checkpoints.captureCheckpoint({ cwd, checkpointRef: legacy });
+      assert.deepStrictEqual(yield* f.userRefs, [legacy]);
+      const legacyCommit = (yield* f.git(["rev-parse", legacy])).stdout.trim();
+
+      assert.isTrue(yield* f.driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef: legacy }));
+      yield* f.write("file.txt", "shadow\n");
+      const current = CheckpointRef.make("refs/t3/checkpoints/legacy/1");
+      const range = yield* f.driver.checkpoints.captureCheckpoint({
+        cwd,
+        checkpointRef: current,
+        previousCheckpointRef: legacy,
+      });
+      assert.strictEqual(range?.from, legacyCommit);
+      assert.include(
+        yield* f.driver.checkpoints.diffCheckpoints({
+          cwd,
+          fromCheckpointRef: legacy,
+          toCheckpointRef: current,
+          ignoreWhitespace: false,
+        }),
+        "-legacy\n+shadow\n",
+      );
+
+      const copy = CheckpointRef.make("refs/t3/checkpoints/legacy-copy/0");
+      assert.isTrue(
+        yield* f.driver.checkpoints.copyCheckpointRef({
+          cwd,
+          fromCheckpointRef: legacy,
+          toCheckpointRef: copy,
+        }),
+      );
+      assert.strictEqual((yield* f.shadowGit(["rev-parse", copy])).stdout.trim(), legacyCommit);
+      assert.deepStrictEqual(yield* f.userRefs, [legacy]);
+
+      yield* f.write("file.txt", "edited\n");
+      yield* f.fs.remove(f.path.join(cwd, "legacy-only.txt"));
+      assert.isTrue(
+        yield* f.driver.checkpoints.restoreCheckpoint({
+          cwd,
+          checkpointRef: legacy,
+          fallbackToHead: false,
+        }),
+      );
+      assert.strictEqual(yield* f.fs.readFileString(f.path.join(cwd, "file.txt")), "legacy\n");
+      assert.strictEqual(
+        yield* f.fs.readFileString(f.path.join(cwd, "legacy-only.txt")),
+        "legacy\n",
+      );
+
+      yield* f.driver.checkpoints.deleteCheckpointRefs({
+        cwd,
+        checkpointRefs: [legacy, current, copy],
+      });
+      assert.deepStrictEqual(yield* f.userRefs, []);
+      assert.deepStrictEqual(yield* f.shadowRefs, []);
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("restores a shadow checkpoint into a linked worktree's own index and files", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    const worktree = f.path.join(f.path.dirname(f.cwd), "linked");
+    yield* f.git(["worktree", "add", "-b", "linked", worktree]);
+    yield* f.write("file.txt", "checkpointed\n", worktree);
+    yield* f.git(["add", "file.txt"], worktree);
+    yield* f.write("new.txt", "new\n", worktree);
+    const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/linked/0");
+    yield* f.driver.checkpoints.captureCheckpoint({ cwd: worktree, checkpointRef });
+
+    yield* f.write("file.txt", "later\n", worktree);
+    yield* f.fs.remove(f.path.join(worktree, "new.txt"));
+    yield* f.write("stray.txt", "stray\n", worktree);
+    assert.isTrue(
+      yield* f.driver.checkpoints.restoreCheckpoint({
+        cwd: worktree,
+        checkpointRef,
+        fallbackToHead: false,
+      }),
+    );
+
+    assert.strictEqual(
+      yield* f.fs.readFileString(f.path.join(worktree, "file.txt")),
+      "checkpointed\n",
+    );
+    assert.strictEqual(yield* f.fs.readFileString(f.path.join(worktree, "new.txt")), "new\n");
+    assert.isFalse(yield* f.fs.exists(f.path.join(worktree, "stray.txt")));
+    assert.strictEqual(
+      (yield* f.git(["status", "--porcelain"], worktree)).stdout,
+      " M file.txt\n?? new.txt\n",
+    );
+    assert.deepStrictEqual(yield* f.shadowRefs, [checkpointRef]);
+    assert.deepStrictEqual(yield* f.userRefs, []);
+    assert.isFalse(yield* f.fs.exists(f.path.join(f.cwd, ".git", "refs", "t3")));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("points a shadow repository's alternates back at its repository", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    const head = (yield* f.git(["rev-parse", "HEAD"])).stdout.trim();
+    const first = CheckpointRef.make("refs/t3/checkpoints/alternates/0");
+    yield* f.driver.checkpoints.captureHeadCheckpoint({ cwd: f.cwd, checkpointRef: first, head });
+    const alternates = f.path.join(f.shadow.objectsDir, "info", "alternates");
+    yield* f.fs.writeFileString(alternates, "/elsewhere/objects\n");
+
+    // The shadow reads HEAD's tree through its alternates to commit it.
+    const second = CheckpointRef.make("refs/t3/checkpoints/alternates/1");
+    const driver = yield* f.makeDriver;
+    yield* driver.checkpoints.captureHeadCheckpoint({ cwd: f.cwd, checkpointRef: second, head });
+    assert.strictEqual(
+      (yield* f.fs.readFileString(alternates)).trim(),
+      f.path.join(f.cwd, ".git", "objects"),
+    );
+    assert.deepStrictEqual(yield* f.shadowRefs, [first, second]);
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("keeps a SHA-256 repository's checkpoints in a SHA-256 shadow repository", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture(["--object-format=sha256"]);
+    yield* f.write("file.txt", "changed\n");
+    const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/sha256/0");
+    yield* f.driver.checkpoints.captureCheckpoint({ cwd: f.cwd, checkpointRef });
+    assert.strictEqual(
+      (yield* f.shadowGit(["rev-parse", "--show-object-format"])).stdout.trim(),
+      "sha256",
+    );
+    assert.strictEqual(
+      (yield* f.shadowGit(["show", `${checkpointRef}:file.txt`])).stdout,
+      "changed\n",
+    );
+    assert.deepStrictEqual(yield* f.userRefs, []);
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
