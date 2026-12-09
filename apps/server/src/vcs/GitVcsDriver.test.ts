@@ -198,7 +198,9 @@ it.effect(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-symlink-" });
+      const base = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-symlink-" }),
+      );
       const repo = path.join(base, "real", "repo");
       const worktree = path.join(base, "real", "linked");
       const decoyRepo = path.join(base, "alias", "repo");
@@ -252,7 +254,9 @@ it.effect("follows symlink hops before dotdot inside a relative gitfile target",
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-hop-" });
+    const base = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-hop-" }),
+    );
     const repo = path.join(base, "target", "repo");
     const hopDest = path.join(base, "target", "nested");
     const worktree = path.join(base, "origin", "linked");
@@ -496,6 +500,59 @@ it.effect("skips caching when a subdirectory .git folder has a non-refs HEAD", (
     yield* runGit(sub, ["update-index", "--assume-unchanged", "file.txt"]);
     yield* fileSystem.writeFileString(path.join(sub, "file.txt"), "edited\n");
     assert.isNull(yield* driver.checkpoints.resolveCleanHead(sub));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("skips caching for nested .git folders missing refs or holding commondir", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-nested-" });
+    const reftableSub = path.join(repo, "sub-reftable");
+    const commondirSub = path.join(repo, "sub-commondir");
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+
+    yield* fileSystem.makeDirectory(reftableSub, { recursive: true });
+    yield* fileSystem.makeDirectory(commondirSub, { recursive: true });
+    yield* runGit(repo, ["init"]);
+    yield* runGit(repo, ["config", "user.email", "test@test.com"]);
+    yield* runGit(repo, ["config", "user.name", "Test"]);
+    yield* fileSystem.writeFileString(path.join(reftableSub, "file.txt"), "committed\n");
+    yield* fileSystem.writeFileString(path.join(commondirSub, "file.txt"), "committed\n");
+    yield* runGit(repo, ["add", "sub-reftable/file.txt", "sub-commondir/file.txt"]);
+    yield* runGit(repo, ["commit", "-m", "initial"]);
+
+    const reftableGit = path.join(reftableSub, ".git");
+    yield* fileSystem.makeDirectory(path.join(reftableGit, "objects"), { recursive: true });
+    yield* fileSystem.makeDirectory(path.join(reftableGit, "reftable"), { recursive: true });
+    yield* fileSystem.writeFileString(path.join(reftableGit, "HEAD"), "ref: refs/heads/main\n");
+    yield* fileSystem.copyFile(path.join(repo, ".git", "index"), path.join(reftableGit, "index"));
+
+    const commondirGit = path.join(commondirSub, ".git");
+    yield* fileSystem.makeDirectory(path.join(commondirGit, "objects"), { recursive: true });
+    yield* fileSystem.makeDirectory(path.join(commondirGit, "refs"), { recursive: true });
+    yield* fileSystem.writeFileString(path.join(commondirGit, "HEAD"), "ref: refs/heads/main\n");
+    yield* fileSystem.writeFileString(path.join(commondirGit, "commondir"), "missing-common\n");
+    yield* fileSystem.copyFile(path.join(repo, ".git", "index"), path.join(commondirGit, "index"));
+
+    const head = (yield* driver.execute({
+      operation: "test.head",
+      cwd: repo,
+      args: ["rev-parse", "HEAD"],
+    })).stdout.trim();
+    assert.strictEqual(yield* driver.checkpoints.resolveCleanHead(reftableSub), head);
+    assert.strictEqual(yield* driver.checkpoints.resolveCleanHead(commondirSub), head);
+
+    yield* runGit(repo, [
+      "update-index",
+      "--assume-unchanged",
+      "sub-reftable/file.txt",
+      "sub-commondir/file.txt",
+    ]);
+    yield* fileSystem.writeFileString(path.join(reftableSub, "file.txt"), "edited\n");
+    yield* fileSystem.writeFileString(path.join(commondirSub, "file.txt"), "edited\n");
+    assert.isNull(yield* driver.checkpoints.resolveCleanHead(reftableSub));
+    assert.isNull(yield* driver.checkpoints.resolveCleanHead(commondirSub));
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 

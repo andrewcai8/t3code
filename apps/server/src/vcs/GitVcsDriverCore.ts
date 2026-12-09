@@ -10393,7 +10393,17 @@ const isDirectoryPath = async (dirPath: string): Promise<boolean> => {
   }
 };
 
+const pathExists = async (targetPath: string): Promise<boolean> => {
+  try {
+    await NodeFS.promises.lstat(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const isRealGitDir = async (dir: string, sep: string): Promise<boolean> => {
+  if (await pathExists(joinRawPath(dir, "commondir", sep))) return false;
   const headBytes = await readSmallRegularFile(joinRawPath(dir, "HEAD", sep), 4096);
   if (headBytes === null) return false;
   const headText = decodeGitMetadataUtf8(headBytes);
@@ -10404,8 +10414,7 @@ const isRealGitDir = async (dir: string, sep: string): Promise<boolean> => {
     /^ref:[ \t]*refs\//u.test(head) || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/iu.test(head);
   if (!validHead) return false;
   if (!(await isDirectoryPath(joinRawPath(dir, "objects", sep)))) return false;
-  if (await isDirectoryPath(joinRawPath(dir, "refs", sep))) return true;
-  return await isDirectoryPath(joinRawPath(dir, "reftable", sep));
+  return await isDirectoryPath(joinRawPath(dir, "refs", sep));
 };
 
 export const readGitIndexIdentity = (cwd: string, path: Path.Path): Effect.Effect<string | null> =>
