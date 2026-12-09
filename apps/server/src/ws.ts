@@ -4966,7 +4966,10 @@ export const layer = Layer.unwrap(
                       Layer.provide(SourceControlBuiltInDrivers.layer),
                       Layer.provideMerge(GitVcsDriver.layer),
                       Layer.provide(
-                        VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                        VcsDriverRegistry.layer.pipe(
+                          Layer.provide(VcsProjectConfig.layer),
+                          Layer.provide(GitVcsDriver.layerCheckpointReposDir),
+                        ),
                       ),
                     ),
                   ),
