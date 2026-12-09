@@ -7,6 +7,7 @@ import type * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 
+import { gitBool } from "./checkpointCaptureIndex.ts";
 import type * as VcsDriver from "./VcsDriver.ts";
 
 export interface CheckpointShadowRepo {
@@ -16,7 +17,7 @@ export interface CheckpointShadowRepo {
 }
 
 const OBJECT_LIST_MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
-// Git answers for the empty tree even when no repository stores it, so presence checks miss it.
+// Git reports the empty tree present even when nothing stores it, so write it explicitly.
 const EMPTY_TREES = new Set([
   "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
   "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
@@ -52,7 +53,6 @@ export const alternateObjectDirectories = (
     })
     .join(platform === "win32" ? ";" : ":");
 
-/** Writes into the shadow repository while reading the source repository's objects. */
 export const sourceObjectsEnv = (
   repo: CheckpointShadowRepo,
   platform: NodeJS.Platform,
@@ -70,6 +70,8 @@ export const make = (options: {
 }) => {
   const { execute, fileSystem, path, platform, durableWrite } = options;
   const ready = new Set<string>();
+  const partialClones = new Set<string>();
+  const partialSources = new Map<string, boolean>();
   const locks = new Map<string, Semaphore.Semaphore>();
 
   const renameUnlessPresent = (from: string, to: string) =>
@@ -116,11 +118,7 @@ export const make = (options: {
     cwd: string,
     operation: string,
   ) {
-    if (yield* fileSystem.exists(path.join(repo.repoDir, "HEAD"))) {
-      // Shadows used to borrow the source's objects, which the source's own `git gc` can prune.
-      yield* fileSystem.remove(path.join(repo.objectsDir, "info", "alternates"), { force: true });
-      return;
-    }
+    if (yield* fileSystem.exists(path.join(repo.repoDir, "HEAD"))) return;
     const format = yield* execute({
       operation,
       cwd,
@@ -133,26 +131,49 @@ export const make = (options: {
     yield* createAtomically(repo, objectFormat, operation);
   });
 
-  const ensure = (repo: CheckpointShadowRepo, cwd: string, operation: string) =>
+  const once = <E>(done: Set<string>, repoDir: string, effect: Effect.Effect<void, E>) =>
     Effect.suspend(() => {
-      if (ready.has(repo.repoDir)) return Effect.void;
-      let lock = locks.get(repo.repoDir);
+      if (done.has(repoDir)) return Effect.void;
+      let lock = locks.get(repoDir);
       if (lock === undefined) {
         lock = Semaphore.makeUnsafe(1);
-        locks.set(repo.repoDir, lock);
+        locks.set(repoDir, lock);
       }
       return lock.withPermits(1)(
         Effect.suspend(() =>
-          ready.has(repo.repoDir)
+          done.has(repoDir)
             ? Effect.void
-            : initialize(repo, cwd, operation).pipe(
-                Effect.tap(() => Effect.sync(() => ready.add(repo.repoDir))),
-              ),
+            : effect.pipe(Effect.tap(() => Effect.sync(() => done.add(repoDir)))),
         ),
       );
-    }).pipe(
+    });
+
+  const ensure = (repo: CheckpointShadowRepo, cwd: string, operation: string) =>
+    once(ready, repo.repoDir, initialize(repo, cwd, operation)).pipe(
       Effect.mapError(
         (cause) => new VcsCheckpointStorageError({ operation, cwd, stage: "isolate", cause }),
+      ),
+    );
+
+  // Git tolerates a missing object only when a promisor pack names it and a promisor remote exists.
+  const markPartialClone = (repo: CheckpointShadowRepo, operation: string) =>
+    once(
+      partialClones,
+      repo.repoDir,
+      Effect.forEach(
+        [
+          ["core.repositoryformatversion", "1"],
+          ["extensions.partialclone", "origin"],
+          // Bare repositories write bitmaps on `git gc`, which need every object present.
+          ["repack.writeBitmaps", "false"],
+        ] as const,
+        ([key, value]) =>
+          execute({
+            operation,
+            cwd: repo.repoDir,
+            args: [...gitDirArgs(repo.repoDir), "config", key, value],
+          }),
+        { discard: true },
       ),
     );
 
@@ -206,6 +227,35 @@ export const make = (options: {
     );
   });
 
+  // Only a partial clone may lack objects its own trees name; anywhere else that is corruption.
+  const isPartialClone = Effect.fnUntraced(function* (
+    repo: CheckpointShadowRepo,
+    operation: string,
+  ) {
+    const known = partialSources.get(repo.repoDir);
+    if (known !== undefined) return known;
+    const config = yield* execute({
+      operation,
+      cwd: repo.repoDir,
+      args: [
+        ...gitDirArgs(path.dirname(repo.commonObjectsDir)),
+        "config",
+        "-z",
+        "--get-regexp",
+        "^(extensions\\.partialclone|remote\\..+\\.promisor)$",
+      ],
+      allowNonZeroExit: true,
+    });
+    const partial = config.stdout.split("\0").some((record) => {
+      const newline = record.indexOf("\n");
+      const key = newline === -1 ? record : record.slice(0, newline);
+      const value = newline === -1 ? null : record.slice(newline + 1);
+      return key === "extensions.partialclone" ? Boolean(value) : key !== "" && gitBool(value);
+    });
+    partialSources.set(repo.repoDir, partial);
+    return partial;
+  });
+
   /**
    * Copies everything a checkpoint commit needs to be read on its own into the shadow: the commit,
    * its parents, and their trees. A parent whose own parents stay behind becomes a shallow
@@ -235,6 +285,7 @@ export const make = (options: {
       const parents = lineage[0]?.slice(1) ?? [];
       const grandparents = new Set(parents.flatMap((parent) => parentsOf.get(parent) ?? []));
 
+      const partialClone = yield* isPartialClone(repo, operation);
       const newest = yield* run(
         ["for-each-ref", "--count=1", "--sort=-committerdate", "--format=%(tree)", "refs/t3/"],
         { allowNonZeroExit: true },
@@ -246,6 +297,7 @@ export const make = (options: {
           [
             "rev-list",
             "--objects",
+            ...(partialClone ? ["--missing=print"] : []),
             `${commit}^{tree}`,
             ...parents.map((parent) => `${parent}^{tree}`),
             ...(base === undefined ? [] : [`^${base}`]),
@@ -262,11 +314,15 @@ export const make = (options: {
           continue;
         }
         const candidates = new Set([commit, ...parents]);
+        let promised = false;
         for (const line of listed.stdout.split("\n")) {
-          if (line !== "") candidates.add(line.split(" ", 1)[0]!);
+          if (line.startsWith("?")) promised = true;
+          else if (line !== "") candidates.add(line.split(" ", 1)[0]!);
         }
-        // Without alternates, so only objects the shadow holds itself count as present.
+        // Without alternates, so only objects the shadow holds itself count as present. A shadow
+        // marked as a partial clone would otherwise try to fetch each absent one.
         const checked = yield* run(["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+          env: { GIT_NO_LAZY_FETCH: "1" },
           stdin: `${[...candidates, ...grandparents, ...(base === undefined ? [] : [base])].join("\n")}\n`,
           maxOutputBytes: OBJECT_LIST_MAX_OUTPUT_BYTES,
           outputMode: "error",
@@ -287,9 +343,13 @@ export const make = (options: {
             stdin: "",
           });
         }
-        const copied = [...candidates].filter((oid) => missing.has(oid));
+        // Trees naming never-fetched blobs go into a promisor pack even when the shadow holds them.
+        const copied = promised
+          ? [...candidates]
+          : [...candidates].filter((oid) => missing.has(oid));
         if (copied.length > 0) {
-          yield* run(
+          if (promised) yield* markPartialClone(repo, operation);
+          const packed = yield* run(
             [
               ...durableWrite,
               "-c",
@@ -302,6 +362,16 @@ export const make = (options: {
             ],
             { env: borrowing, stdin: `${copied.join("\n")}\n` },
           );
+          if (promised) {
+            const marker = path.join(
+              repo.objectsDir,
+              "pack",
+              `pack-${packed.stdout.trim()}.promisor`,
+            );
+            yield* Effect.scoped(
+              Effect.flatMap(fileSystem.open(marker, { flag: "w" }), (file) => file.sync),
+            );
+          }
         }
         const boundary = parents.filter((parent) =>
           (parentsOf.get(parent) ?? []).some(

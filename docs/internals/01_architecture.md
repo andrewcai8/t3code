@@ -59,12 +59,9 @@ turns, rollback and restore line up behind the capture.
 
 Checkpoints use hidden Git refs so workspace snapshots never add commits to the user's branch.
 They live in a bare repository T3 owns per Git common directory (`checkpoint-repos/` in the state
-directory), never in the user's `.git`. That repository borrows nothing: before a ref is written,
-the checkpoint commit, its parents and all their trees and blobs are copied in, and a parent whose
-own history stays behind is recorded in its `shallow` file (see
-[checkpointShadowRepo.ts](../../apps/server/src/vcs/checkpointShadowRepo.ts)). The user can rewrite
-history and run `git gc --prune=now` without breaking a checkpoint. Commands that run in the
-worktree reach checkpoint objects only through `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Server Git never
+directory), never in the user's `.git`. That repository borrows no objects from the user's, so
+rewriting history or running `git gc --prune=now` there never breaks a retained checkpoint (see
+[checkpointShadowRepo.ts](../../apps/server/src/vcs/checkpointShadowRepo.ts)). Server Git never
 runs `gc` on its own, so storage cleanup does for these repositories. Refs written before this stay
 in the user's repository, where checkpoints still read and delete them.
 

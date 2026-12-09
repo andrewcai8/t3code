@@ -9798,20 +9798,35 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           detail: "Could not rewrite the repository's Git config.",
           cause,
         });
+      const branchInUse = Effect.gen(function* () {
+        if (yield* branchExists(input.cwd, input.branch)) return true;
+        // An orphan branch checked out in a worktree has no ref until its first commit.
+        const worktrees = yield* run(["worktree", "list", "--porcelain"]);
+        return (
+          worktrees.exitCode !== 0 ||
+          worktrees.stdoutTruncated ||
+          worktrees.stdout.split("\n").includes(`branch refs/heads/${input.branch}`)
+        );
+      });
       return yield* withSharedConfigLock(
         input.cwd,
         Effect.gen(function* () {
+          const commonDir = yield* resolveGitCommonDir(input.cwd);
           const config = yield* fileSystem
-            .realPath(path.join(yield* resolveGitCommonDir(input.cwd), "config"))
+            .realPath(path.join(commonDir, "config"))
             .pipe(Effect.mapError(configFailed));
           const { mode } = yield* fileSystem.stat(config).pipe(Effect.mapError(configFailed));
           // Git's own config lock, so an external `git config` cannot edit the section meanwhile.
           const lock = `${config}.lock`;
+          // `git branch` takes only the ref's lock, which it retries for 100 ms by default.
+          const ref = path.join(commonDir, "refs", "heads", input.branch);
+          const refLock = `${ref}.lock`;
           const scratch = path.join(
             path.dirname(config),
             `t3-config-edit-${yield* random.uuidV4()}`,
           );
           let locked = false;
+          let refLocked = false;
           let renamed = false;
           return yield* Effect.gen(function* () {
             const staged = yield* Effect.scoped(
@@ -9825,15 +9840,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 );
                 if (file === null) return false;
                 locked = true;
-                if (yield* branchExists(input.cwd, input.branch)) return false;
-                // An orphan branch checked out in a worktree has no ref until its first commit.
-                const worktrees = yield* run(["worktree", "list", "--porcelain"]);
-                if (
-                  worktrees.exitCode !== 0 ||
-                  worktrees.stdoutTruncated ||
-                  worktrees.stdout.split("\n").includes(`branch refs/heads/${input.branch}`)
-                )
-                  return false;
+                if (yield* branchInUse) return false;
                 const current = yield* run([
                   "config",
                   "--file",
@@ -9862,6 +9869,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             );
             if (!staged) return false;
             yield* fileSystem.chmod(lock, mode & 0o7777).pipe(Effect.mapError(configFailed));
+            const refsDir = yield* fileSystem.stat(path.dirname(ref)).pipe(Effect.option);
+            if (Option.isSome(refsDir) && refsDir.value.type === "Directory") {
+              const acquired = yield* fileSystem
+                .writeFile(refLock, new Uint8Array(), { flag: "wx" })
+                .pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      refLocked = true;
+                    }),
+                  ),
+                  Effect.as(true),
+                  Effect.catchIf(
+                    (cause) => cause.reason._tag === "AlreadyExists",
+                    () => Effect.succeed(false),
+                  ),
+                  Effect.mapError(configFailed),
+                  Effect.uninterruptible,
+                );
+              if (!acquired) return false;
+            }
+            // The branch may have been created since the first check; now it cannot be.
+            if (yield* branchInUse) return false;
             yield* fileSystem.rename(lock, config).pipe(Effect.mapError(configFailed));
             renamed = true;
             return true;
@@ -9871,6 +9900,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 Effect.all([
                   fileSystem.remove(scratch, { force: true }),
                   locked && !renamed ? fileSystem.remove(lock, { force: true }) : Effect.void,
+                  refLocked ? fileSystem.remove(refLock, { force: true }) : Effect.void,
                 ]).pipe(Effect.ignore),
               ),
             ),

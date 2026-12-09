@@ -9977,7 +9977,7 @@ it.layer(layerTest)("stale branch config removal", (it) => {
     }),
   );
 
-  it.effect("keeps a key another Git process adds while the section is being checked", () =>
+  it.effect("blocks an outside git config write while the stale section is checked", () =>
     Effect.gen(function* () {
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
       const platform = yield* HostProcess.Platform;
@@ -10027,11 +10027,69 @@ it.layer(layerTest)("stale branch config removal", (it) => {
       const pushRemote = yield* git(cwd, ["config", "--get", "branch.stale.pushRemote"]).pipe(
         Effect.orElseSucceed(() => null),
       );
-      // Git refuses the external write while the sweep holds its config lock, so nothing is lost.
       assert.isDefined(external);
       assert.notStrictEqual(external, 0);
       assert.isTrue(removed);
       assert.isNull(pushRemote);
+    }),
+  );
+
+  it.effect("keeps the section of a branch recreated after the first branch check", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const platform = yield* HostProcess.Platform;
+      const { cwd, config } = yield* repoWithStaleSection;
+      const before = yield* fs.readFileString(config);
+      let created: number | null | undefined;
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          const handle = yield* delegate.spawn(command);
+          const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+          if (
+            created !== undefined ||
+            !args.includes("show-ref") ||
+            !args.includes("refs/heads/stale")
+          )
+            return handle;
+          return ChildProcessSpawner.makeHandle({
+            ...handle,
+            exitCode: handle.exitCode.pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  created = NodeChildProcess.spawnSync(
+                    "git",
+                    ["-C", cwd, "branch", "--no-track", "stale"],
+                    {
+                      env: {
+                        ...process.env,
+                        ...unsetInheritedRepositoryEnv(process.env, platform),
+                      },
+                    },
+                  ).status;
+                }),
+              ),
+            ),
+          });
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+
+      assert.isFalse(
+        yield* driver.removeStaleBranchConfig({ cwd, branch: "stale", entries: staleEntries }),
+      );
+      assert.strictEqual(created, 0);
+      assert.strictEqual(yield* fs.readFileString(config), before);
+      assert.deepStrictEqual(
+        (yield* fs.readDirectory(NodePath.join(cwd, ".git"))).filter((entry) =>
+          entry.endsWith(".lock"),
+        ),
+        [],
+      );
+      assert.isFalse(yield* fs.exists(NodePath.join(cwd, ".git", "refs", "heads", "stale.lock")));
     }),
   );
 });

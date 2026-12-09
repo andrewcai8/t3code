@@ -374,10 +374,12 @@ const cleanupFixture = (
     let statusCommands = 0;
     let gitInspections = 0;
     const gitCwds: string[] = [];
-    let afterGit: {
+    type GitHook = {
       readonly matches: (input: GitVcsDriver.ExecuteGitInput) => boolean;
       readonly run: Effect.Effect<void>;
-    } | null = null;
+    };
+    let beforeGit: GitHook | null = null;
+    let afterGit: GitHook | null = null;
     const worktreeListCalls: Array<string> = [];
     let snapshotReads = 0;
     let terminals: TerminalSummary[] = [];
@@ -414,6 +416,11 @@ const cleanupFixture = (
               (input.args.includes("remove") || input.args.includes("--porcelain"))
             )
               yield* fs.writeFileString(`${worktree}/tracked.txt`, "late edit\n");
+            const before = beforeGit;
+            if (before !== null && before.matches(input)) {
+              beforeGit = null;
+              yield* before.run;
+            }
             const result = yield* git.execute(input);
             const hook = afterGit;
             if (hook !== null && hook.matches(input)) {
@@ -661,6 +668,12 @@ const cleanupFixture = (
       },
       setOnSnapshotRead: (hook: Effect.Effect<void>) => {
         onSnapshotRead = hook;
+      },
+      beforeGit: (
+        matches: (input: GitVcsDriver.ExecuteGitInput) => boolean,
+        run: Effect.Effect<void>,
+      ) => {
+        beforeGit = { matches, run };
       },
       afterGit: (
         matches: (input: GitVcsDriver.ExecuteGitInput) => boolean,
@@ -1603,6 +1616,40 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
+  it.live("restores the checkpoints of a thread reopened while its refs were being deleted", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+        const { service, sql, repo, command, shadow, addThread, addShadowRefs } = fixture;
+        const reopened = yield* addThread("reopened", { updatedDaysAgo: 30, archived: true });
+        yield* addThread("expired", { updatedDaysAgo: 30, archived: true });
+        for (const ref of reopened) yield* command(repo, ["update-ref", "-d", ref]);
+        yield* addShadowRefs(reopened);
+        const shadowGit = [`--git-dir=${shadow.repoDir}`];
+        const commits = Effect.forEach(reopened, (ref) =>
+          command(shadow.repoDir, [...shadowGit, "rev-parse", ref]).pipe(
+            Effect.map((result) => result.stdout.trim()),
+          ),
+        );
+        const before = yield* commits;
+        fixture.beforeGit(
+          (input) =>
+            input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+            input.cwd === shadow.repoDir,
+          sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`.pipe(
+            Effect.asVoid,
+            Effect.orDie,
+          ),
+        );
+        yield* service.runNow;
+        expect(yield* fixture.listRefs()).toEqual([]);
+        expect(yield* fixture.listShadowRefs()).toEqual(reopened.toSorted());
+        expect(yield* commits).toEqual(before);
+        yield* command(shadow.repoDir, [...shadowGit, "fsck", "--full", "--no-dangling"]);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
   it.live(
     "prunes a deleted thread's checkpoints from its submodule and the submodule's shadow",
     () =>
@@ -1698,6 +1745,51 @@ describe("checkpoint ref cleanup", () => {
           const kept = active.toSorted();
           expect(yield* stores.listRefsIn(submodule)).toEqual(kept);
           expect(yield* submoduleShadow.listRefs()).toEqual(kept);
+        }).pipe(Effect.provide(Sqlite.layerMemory)),
+      ),
+  );
+
+  it.live(
+    "prunes a deleted thread's checkpoints from submodule shadows of a removed linked worktree",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, command, addThread, shadowStoreFor } =
+            yield* checkpointCleanupFixture();
+          const sandbox = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+          const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.test"];
+          const allowFile = ["-c", "protocol.file.allow=always"];
+          const makeSource = Effect.fnUntraced(function* (name: string) {
+            const source = `${sandbox}/${name}`;
+            yield* command(sandbox, ["init", "-b", "main", source]);
+            yield* fs.writeFileString(`${source}/${name}.txt`, `${name}\n`);
+            yield* command(source, ["add", "."]);
+            yield* command(source, [...identity, "commit", "-m", name]);
+            return source;
+          });
+          const nested = yield* makeSource("nested");
+          const lib = yield* makeSource("lib");
+          yield* command(lib, [...allowFile, "submodule", "add", nested, "nested"]);
+          yield* command(lib, [...identity, "commit", "-m", "add nested"]);
+          yield* command(repo, [...allowFile, "submodule", "add", lib, "sub"]);
+          yield* command(repo, [...identity, "commit", "-m", "add submodule"]);
+          const linked = `${sandbox}/linked-host`;
+          yield* command(repo, ["worktree", "add", "--detach", linked]);
+          yield* command(linked, [...allowFile, "submodule", "update", "--init", "--recursive"]);
+          const deleted = yield* addThread("deleted", { deleted: true });
+          const active = yield* addThread("active");
+          const shadows = yield* Effect.forEach([`${linked}/sub`, `${linked}/sub/nested`], (cwd) =>
+            command(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).pipe(
+              Effect.flatMap((result) => fs.realPath(result.stdout.trim())),
+              Effect.flatMap(shadowStoreFor),
+            ),
+          );
+          for (const shadow of shadows) yield* shadow.addRefs([...deleted, ...active]);
+          yield* fs.remove(linked, { recursive: true });
+          yield* command(repo, ["worktree", "prune"]);
+          expect(yield* fs.exists(`${repo}/.git/worktrees/linked-host`)).toBe(false);
+          yield* service.runNow;
+          for (const shadow of shadows) expect(yield* shadow.listRefs()).toEqual(active.toSorted());
         }).pipe(Effect.provide(Sqlite.layerMemory)),
       ),
   );

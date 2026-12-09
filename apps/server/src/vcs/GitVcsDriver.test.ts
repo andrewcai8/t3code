@@ -1658,7 +1658,9 @@ it.effect.each(["committed", "unborn"] as const)(
         "write-tree",
         "commit-tree",
         // Copies what the shadow does not hold yet: HEAD's commit and tree for a committed HEAD.
+        // A process's first copy also reads whether the repository is a partial clone.
         "rev-list",
+        "config",
         "for-each-ref",
         "rev-list",
         "cat-file",
@@ -2485,24 +2487,6 @@ it.effect("restores a shadow checkpoint into a linked worktree's own index and f
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
-it.effect("drops the alternates file a shadow repository used to borrow objects through", () =>
-  Effect.gen(function* () {
-    const f = yield* makeShadowFixture();
-    const head = (yield* f.git(["rev-parse", "HEAD"])).stdout.trim();
-    const first = CheckpointRef.make("refs/t3/checkpoints/alternates/0");
-    yield* f.driver.checkpoints.captureHeadCheckpoint({ cwd: f.cwd, checkpointRef: first, head });
-    const alternates = f.path.join(f.shadow.objectsDir, "info", "alternates");
-    yield* f.fs.writeFileString(alternates, `${f.path.join(f.cwd, ".git", "objects")}\n`);
-
-    const second = CheckpointRef.make("refs/t3/checkpoints/alternates/1");
-    const driver = yield* f.makeDriver;
-    yield* driver.checkpoints.captureHeadCheckpoint({ cwd: f.cwd, checkpointRef: second, head });
-    assert.isFalse(yield* f.fs.exists(alternates));
-    assert.deepStrictEqual(yield* f.shadowRefs, [first, second]);
-    yield* f.shadowGit(["fsck", "--full", "--no-dangling"]);
-  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
-);
-
 it.effect(
   "keeps clean, dirty and copied checkpoints restorable after the repository prunes their objects",
   () =>
@@ -2632,6 +2616,74 @@ it.effect("keeps a shallow clone's checkpoints intact after the clone is unshall
       }),
     );
     assert.strictEqual(yield* f.fs.readFileString(f.path.join(clone, "file.txt")), "dirty\n");
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("captures, restores and diffs checkpoints of a blobless sparse clone", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    yield* f.fs.makeDirectory(f.path.join(f.cwd, "in"));
+    yield* f.fs.makeDirectory(f.path.join(f.cwd, "out"));
+    yield* f.write("in/a.txt", "a\n");
+    yield* f.write("out/b.txt", "b\n");
+    yield* f.git(["add", "."]);
+    yield* f.git(["commit", "-m", "folders"]);
+    yield* f.git(["config", "uploadpack.allowFilter", "true"]);
+    const clone = f.path.join(f.path.dirname(f.cwd), "partial");
+    yield* f.git(["clone", "--quiet", "--filter=blob:none", "--sparse", `file://${f.cwd}`, clone]);
+    yield* f.git(["sparse-checkout", "set", "in"], clone);
+    const outside = (yield* f.git(["rev-parse", "HEAD:out/b.txt"])).stdout.trim();
+    const fetched = yield* f.driver.execute({
+      operation: "checkpoint-shadow-test",
+      cwd: clone,
+      args: ["cat-file", "-e", outside],
+      env: { GIT_NO_LAZY_FETCH: "1" },
+      allowNonZeroExit: true,
+    });
+    assert.notStrictEqual(fetched.exitCode, 0);
+    const shadow = yield* checkpointRepositoryOf(f.driver, clone);
+    const head = (yield* f.git(["rev-parse", "HEAD"], clone)).stdout.trim();
+    const clean = CheckpointRef.make("refs/t3/checkpoints/partial/0");
+    yield* f.driver.checkpoints.captureHeadCheckpoint({ cwd: clone, checkpointRef: clean, head });
+    yield* f.write("in/a.txt", "dirty\n", clone);
+    const dirty = CheckpointRef.make("refs/t3/checkpoints/partial/1");
+    yield* f.driver.checkpoints.captureCheckpoint({
+      cwd: clone,
+      checkpointRef: dirty,
+      previousCheckpointRef: clean,
+    });
+
+    for (const args of [
+      ["gc", "--quiet", "--prune=now"],
+      ["fsck", "--full"],
+    ]) {
+      const result = yield* shadow.git(args);
+      assert.strictEqual(result.exitCode, 0);
+      assert.strictEqual(result.stderr, "");
+    }
+    assert.include(
+      yield* f.driver.checkpoints.diffCheckpoints({
+        cwd: clone,
+        fromCheckpointRef: clean,
+        toCheckpointRef: dirty,
+        ignoreWhitespace: false,
+      }),
+      "-a\n+dirty\n",
+    );
+    for (const [checkpointRef, expected] of [
+      [clean, "a\n"],
+      [dirty, "dirty\n"],
+    ] as const) {
+      assert.isTrue(
+        yield* f.driver.checkpoints.restoreCheckpoint({
+          cwd: clone,
+          checkpointRef,
+          fallbackToHead: false,
+        }),
+      );
+      assert.strictEqual(yield* f.fs.readFileString(f.path.join(clone, "in", "a.txt")), expected);
+      assert.isFalse(yield* f.fs.exists(f.path.join(clone, "out")));
+    }
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
