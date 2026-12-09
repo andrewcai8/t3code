@@ -10095,4 +10095,59 @@ it.layer(layerTest)("stale branch config removal", (it) => {
       );
     }),
   );
+
+  it.effect("restores the removed keys of a recreated branch beside a key written since", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const platform = yield* HostProcess.Platform;
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const branch = "topic/stale";
+      const entries = [
+        `branch.${branch}.remote\norigin`,
+        `branch.${branch}.merge\nrefs/heads/${branch}`,
+      ];
+      for (const entry of entries) {
+        const [key = "", value = ""] = entry.split("\n");
+        yield* git(cwd, ["config", "--add", key, value]);
+      }
+      const config = NodePath.join(cwd, ".git", "config");
+      const outside = (args: ReadonlyArray<string>) =>
+        NodeChildProcess.spawnSync("git", ["-C", cwd, ...args], {
+          env: { ...process.env, ...unsetInheritedRepositoryEnv(process.env, platform) },
+        }).status;
+      let recreated: number | null | undefined;
+      let described: number | null | undefined;
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.FileSystem.of({
+            ...fs,
+            rename: (from, to) =>
+              Effect.suspend(() => {
+                if (recreated !== undefined || to !== config) return fs.rename(from, to);
+                recreated = outside(["branch", "--no-track", branch]);
+                return fs.rename(from, to).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      described = outside(["config", `branch.${branch}.description`, "wip"]);
+                    }),
+                  ),
+                );
+              }),
+          }),
+        ),
+        Effect.provide(layerServerConfig),
+      );
+
+      assert.isFalse(yield* driver.removeStaleBranchConfig({ cwd, branch, entries }));
+      assert.strictEqual(recreated, 0);
+      assert.strictEqual(described, 0);
+      const kept = yield* git(cwd, ["config", "-z", "--get-regexp", `^branch\\.${branch}\\.`]);
+      assert.deepStrictEqual(kept.split("\0").filter(Boolean), [
+        `branch.${branch}.description\nwip`,
+        ...entries,
+      ]);
+    }),
+  );
 });

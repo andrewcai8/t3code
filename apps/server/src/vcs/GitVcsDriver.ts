@@ -2420,6 +2420,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const commit =
         shadowCommit ?? (yield* resolveCommitIn(input.cwd, [], input.fromCheckpointRef));
       if (commit === null || (yield* listSubmodules(input.cwd)).length > 0) return false;
+      // A shadow ref of the same name would hide one left in the user's repository.
+      if ((yield* resolveShadowOrLegacyCommit(input.cwd, input.toCheckpointRef, shadow)) !== null)
+        return true;
       if (shadowCommit === null)
         yield* shadowRepos.materialize(shadow, commit, VcsProcess.CHECKPOINT_CAPTURE_OPERATION);
       return yield* execute({

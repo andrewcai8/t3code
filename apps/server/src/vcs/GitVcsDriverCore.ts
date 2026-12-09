@@ -9893,15 +9893,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           yield* rewrite(
             24,
             Effect.gen(function* () {
-              if ((yield* section).stdout !== "") return false;
+              // A key written since the removal is the new branch's own and stays as it is.
+              const present = new Set(
+                (yield* section).stdout.split("\0").map((entry) => entry.split("\n", 1)[0]),
+              );
               for (const entry of input.entries) {
                 const newline = entry.indexOf("\n");
+                const key = newline === -1 ? entry : entry.slice(0, newline);
+                if (present.has(key)) continue;
                 const added = yield* run([
                   "config",
                   "--file",
                   scratch,
                   "--add",
-                  newline === -1 ? entry : entry.slice(0, newline),
+                  key,
                   newline === -1 ? "true" : entry.slice(newline + 1),
                 ]);
                 if (added.exitCode !== 0) return false;

@@ -2449,6 +2449,47 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("copies no checkpoint over one of the same name left in the user's repository", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    const { cwd } = f;
+    const destination = CheckpointRef.make("refs/t3/checkpoints/legacy/1");
+    yield* f.write("file.txt", "legacy\n");
+    yield* f.git(["add", "file.txt"]);
+    const legacyTree = (yield* f.git(["write-tree"])).stdout.trim();
+    yield* f.git(["reset", "--quiet"]);
+    const legacyCommit = (yield* f.git([
+      "commit-tree",
+      legacyTree,
+      "-p",
+      "HEAD",
+      "-m",
+      "legacy",
+    ])).stdout.trim();
+    yield* f.git(["update-ref", destination, legacyCommit]);
+    yield* f.write("file.txt", "shadow\n");
+    const source = CheckpointRef.make("refs/t3/checkpoints/legacy/0");
+    yield* f.driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: source });
+
+    assert.isTrue(
+      yield* f.driver.checkpoints.copyCheckpointRef({
+        cwd,
+        fromCheckpointRef: source,
+        toCheckpointRef: destination,
+      }),
+    );
+    assert.deepStrictEqual(yield* f.shadowRefs, [source]);
+    assert.isTrue(
+      yield* f.driver.checkpoints.restoreCheckpoint({
+        cwd,
+        checkpointRef: destination,
+        fallbackToHead: false,
+      }),
+    );
+    assert.strictEqual(yield* f.fs.readFileString(f.path.join(cwd, "file.txt")), "legacy\n");
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("restores a shadow checkpoint into a linked worktree's own index and files", () =>
   Effect.gen(function* () {
     const f = yield* makeShadowFixture();
