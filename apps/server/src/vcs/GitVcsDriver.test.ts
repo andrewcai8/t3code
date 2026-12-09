@@ -16,6 +16,7 @@ import * as PlatformError from "effect/PlatformError";
 import { ChildProcessSpawner } from "effect/process";
 import * as Metric from "effect/Metric";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 
 import { CheckpointRef, GitCommandError, VcsProcessExitError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -2201,7 +2202,6 @@ const makeShadowFixture = Effect.fn("makeShadowFixture")(function* (
     run(["for-each-ref", "--format=%(refname)", "refs/t3"]).pipe(
       Effect.map((result) => result.stdout.split("\n").filter(Boolean).sort()),
     );
-  // Everything of T3's the user's repository could hold: refs, objects and scratch indexes.
   const userRepoState = Effect.gen(function* () {
     const objects = (yield* git(["count-objects", "-v"])).stdout
       .split("\n")
@@ -2399,7 +2399,6 @@ it.effect("points a shadow repository's alternates back at its repository", () =
     const alternates = f.path.join(f.shadow.objectsDir, "info", "alternates");
     yield* f.fs.writeFileString(alternates, "/elsewhere/objects\n");
 
-    // The shadow reads HEAD's tree through its alternates to commit it.
     const second = CheckpointRef.make("refs/t3/checkpoints/alternates/1");
     const driver = yield* f.makeDriver;
     yield* driver.checkpoints.captureHeadCheckpoint({ cwd: f.cwd, checkpointRef: second, head });
@@ -2426,6 +2425,117 @@ it.effect("keeps a SHA-256 repository's checkpoints in a SHA-256 shadow reposito
       "changed\n",
     );
     assert.deepStrictEqual(yield* f.userRefs, []);
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("restores a sparse linked worktree without adding objects to its repository", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    yield* f.fs.makeDirectory(f.path.join(f.cwd, "in"));
+    yield* f.fs.makeDirectory(f.path.join(f.cwd, "out"));
+    yield* f.write("in/a.txt", "a\n");
+    yield* f.write("out/b.txt", "b\n");
+    yield* f.git(["add", "."]);
+    yield* f.git(["commit", "-m", "folders"]);
+    const worktree = f.path.join(f.path.dirname(f.cwd), "sparse");
+    yield* f.git(["worktree", "add", "-b", "sparse", worktree]);
+    yield* f.git(["sparse-checkout", "set", "--cone", "--sparse-index", "in"], worktree);
+    yield* f.write("in/a.txt", "checkpointed\n", worktree);
+    yield* f.write("in/new.txt", "new\n", worktree);
+    const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/sparse/0");
+    yield* f.driver.checkpoints.captureCheckpoint({ cwd: worktree, checkpointRef });
+    yield* f.write("out/b.txt", "moved on\n");
+    yield* f.git(["commit", "-am", "outside the cone"]);
+    yield* f.git(["merge", "--ff-only", "main"], worktree);
+    yield* f.write("in/a.txt", "later\n", worktree);
+    yield* f.fs.remove(f.path.join(worktree, "in", "new.txt"));
+
+    const before = yield* f.userRepoState;
+    assert.isTrue(
+      yield* f.driver.checkpoints.restoreCheckpoint({
+        cwd: worktree,
+        checkpointRef,
+        fallbackToHead: false,
+      }),
+    );
+    assert.deepStrictEqual(yield* f.userRepoState, before);
+    assert.strictEqual(
+      yield* f.fs.readFileString(f.path.join(worktree, "in", "a.txt")),
+      "checkpointed\n",
+    );
+    assert.strictEqual(yield* f.fs.readFileString(f.path.join(worktree, "in", "new.txt")), "new\n");
+    assert.strictEqual(yield* f.fs.readFileString(f.path.join(worktree, "out", "b.txt")), "b\n");
+    assert.strictEqual(
+      (yield* f.git(["status", "--porcelain"], worktree)).stdout,
+      " M in/a.txt\n M out/b.txt\n?? in/new.txt\n",
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("keeps a SHA-1 repository's checkpoints in SHA-1 when Git defaults to SHA-256", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "init.defaultObjectFormat");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", "sha256");
+    yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+    yield* f.write("file.txt", "changed\n");
+    const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/sha1/0");
+    yield* f.driver.checkpoints.captureCheckpoint({ cwd: f.cwd, checkpointRef });
+    assert.strictEqual(
+      (yield* f.shadowGit(["rev-parse", "--show-object-format"])).stdout.trim(),
+      "sha1",
+    );
+    assert.strictEqual(
+      (yield* f.shadowGit(["show", `${checkpointRef}:file.txt`])).stdout,
+      "changed\n",
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("repairs stale alternates when two servers open the shadow repository at once", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    const head = (yield* f.git(["rev-parse", "HEAD"])).stdout.trim();
+    const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/alternates/0");
+    yield* f.driver.checkpoints.captureHeadCheckpoint({ cwd: f.cwd, checkpointRef, head });
+    const infoDir = f.path.join(f.shadow.objectsDir, "info");
+    const alternates = f.path.join(infoDir, "alternates");
+    yield* f.fs.writeFileString(alternates, "/elsewhere/objects\n");
+    const bothStaged = yield* Deferred.make<void>();
+    let staged = 0;
+    const racingFs: FileSystem.FileSystem = {
+      ...f.fs,
+      writeFileString: (target, data, options) =>
+        f.fs
+          .writeFileString(target, data, options)
+          .pipe(
+            Effect.andThen(
+              target.startsWith(`${alternates}.`) && ++staged === 2
+                ? Deferred.succeed(bothStaged, undefined)
+                : Effect.void,
+            ),
+          ),
+      rename: (from, to) =>
+        (to === alternates ? Deferred.await(bothStaged) : Effect.void).pipe(
+          Effect.andThen(f.fs.rename(from, to)),
+        ),
+    };
+    yield* Effect.forEach(
+      [0, 1],
+      () =>
+        CheckpointShadowRepo.make(f.driver.execute, racingFs, f.path).ensure(
+          f.shadow,
+          f.cwd,
+          "checkpoint-shadow-test",
+        ),
+      { concurrency: "unbounded", discard: true },
+    );
+    assert.strictEqual(
+      (yield* f.fs.readFileString(alternates)).trim(),
+      f.path.join(f.cwd, ".git", "objects"),
+    );
+    assert.deepStrictEqual(yield* f.fs.readDirectory(infoDir), ["alternates"]);
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 

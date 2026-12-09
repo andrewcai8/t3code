@@ -12,7 +12,7 @@ import * as VcsProcess from "./VcsProcess.ts";
 /**
  * Each checkpoint scope keeps the scratch index of its last capture, so the next capture's
  * `git add` trusts the stat data of files it already hashed instead of rehashing every untracked
- * or modified file. The index lives beside the checkpoint refs, never in the worktree.
+ * or modified file.
  */
 const DIRECTORY = "t3-checkpoint-indexes";
 // Archived threads stop capturing; their indexes age out instead of waiting for a delete.
@@ -400,7 +400,6 @@ export const make = (
       readonly head: string;
       readonly tree: string;
       readonly indexConfig: ReadonlyArray<string>;
-      /** Reaches the objects the index names. */
       readonly env: NodeJS.ProcessEnv;
     }) {
       const { directory } = input.location;

@@ -116,6 +116,7 @@ const backgroundGitProcesses = Semaphore.makeUnsafe(2);
 const FETCH_REMOTE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const WORKTREE_INDEX_REFRESH_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
+const STALE_BRANCH_CONFIG_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 49_000;
@@ -181,7 +182,7 @@ const FETCHED_OBJECTS_REPACK_FAILURE_COOLDOWN = Duration.days(1);
 const FETCHED_OBJECTS_REPACK_TIMEOUT = Duration.minutes(5);
 // Git's defaults for `gc.autoPackLimit` and `gc.auto`.
 const FETCHED_OBJECTS_PACK_LIMIT = 50;
-const FETCHED_OBJECTS_LOOSE_LIMIT = 6_700;
+export const FETCHED_OBJECTS_LOOSE_LIMIT = 6_700;
 
 const STATUS_UPSTREAM_REFRESH_FAILURE_BASE_COOLDOWN = Duration.seconds(30);
 const STATUS_UPSTREAM_REFRESH_FAILURE_MAX_COOLDOWN = Duration.minutes(15);
@@ -9782,6 +9783,44 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
   });
 
+  const removeStaleBranchConfig: GitVcsDriver.GitVcsDriver["Service"]["removeStaleBranchConfig"] =
+    Effect.fn("GitVcsDriver.removeStaleBranchConfig")(function* (input) {
+      const run = (args: ReadonlyArray<string>) =>
+        executeGit("GitVcsDriver.removeStaleBranchConfig", input.cwd, args, {
+          allowNonZeroExit: true,
+          maxOutputBytes: STALE_BRANCH_CONFIG_MAX_OUTPUT_BYTES,
+        });
+      return yield* withSharedConfigLock(
+        input.cwd,
+        Effect.gen(function* () {
+          if (yield* branchExists(input.cwd, input.branch)) return false;
+          // An orphan branch checked out in a worktree has no ref until its first commit.
+          const worktrees = yield* run(["worktree", "list", "--porcelain"]);
+          if (
+            worktrees.exitCode !== 0 ||
+            worktrees.stdoutTruncated ||
+            worktrees.stdout.split("\n").includes(`branch refs/heads/${input.branch}`)
+          )
+            return false;
+          const current = yield* run([
+            "config",
+            "--local",
+            "-z",
+            "--get-regexp",
+            `^branch\\.${input.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[^.]+$`,
+          ]);
+          if (current.stdout !== input.entries.map((entry) => `${entry}\0`).join("")) return false;
+          const removed = yield* run([
+            "config",
+            "--local",
+            "--remove-section",
+            `branch.${input.branch}`,
+          ]);
+          return removed.exitCode === 0;
+        }),
+      );
+    });
+
   const renameBranch: GitVcsDriver.GitVcsDriver["Service"]["renameBranch"] = Effect.fn(
     "renameBranch",
   )(function* (input) {
@@ -10319,6 +10358,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     deleteLocalBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, deleteLocalBranch(input));
     }),
+    removeStaleBranchConfig,
     renameBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, renameBranch(input));
     }),

@@ -617,6 +617,15 @@ export class GitVcsDriver extends Context.Service<
     readonly deleteLocalBranch: (
       input: GitDeleteLocalBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
+    /**
+     * Removes `branch.<branch>` while the branch has no ref or worktree and its entries are still
+     * `entries`, as `git config -z --get-regexp` prints them. True when it removed the section.
+     */
+    readonly removeStaleBranchConfig: (input: {
+      readonly cwd: string;
+      readonly branch: string;
+      readonly entries: ReadonlyArray<string>;
+    }) => Effect.Effect<boolean, GitCommandError>;
     readonly renameBranch: (
       input: GitRenameBranchInput,
     ) => Effect.Effect<GitRenameBranchResult, GitCommandError>;
@@ -1173,7 +1182,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     return shadow;
   });
   type Shadow = CheckpointShadowRepo.CheckpointShadowRepo | null;
-  // Runs a ref command in the shadow repository, or in the worktree when checkpoints live there.
   const inCheckpointRepo = (cwd: string, shadow: Shadow, args: ReadonlyArray<string>) =>
     shadow === null
       ? { cwd, args }
@@ -1181,8 +1189,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           cwd: shadow.repoDir,
           args: [...CheckpointShadowRepo.gitDirArgs(shadow.repoDir), ...args],
         };
-  // Commands in the worktree read checkpoint objects through this.
-  const shadowObjectsEnv = (shadow: Shadow): NodeJS.ProcessEnv =>
+  const objectsEnv = (shadow: Shadow): NodeJS.ProcessEnv =>
     shadow === null
       ? {}
       : {
@@ -1191,8 +1198,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             hostPlatform,
           ),
         };
-  // Refs written before shadow repositories stay in the user's repository and are read there.
-  const resolveCheckpointCommit = Effect.fnUntraced(function* (
+  const resolveShadowOrLegacyCommit = Effect.fnUntraced(function* (
     cwd: string,
     checkpointRef: string,
     shadow: Shadow,
@@ -1207,7 +1213,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           );
     return shadowCommit ?? (yield* resolveCommitIn(cwd, [], checkpointRef));
   });
-  // A revision Git in the worktree resolves: the shadow's commit, else the legacy ref by name.
   const checkpointRevision = (checkpointRef: string, shadow: Shadow) =>
     shadow === null
       ? Effect.succeed(checkpointRef)
@@ -1475,7 +1480,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const { gitCommonDir, indexPath, topLevel, prefix, headExists, head } =
         yield* resolveCaptureRepository(input.cwd);
       const shadow = yield* checkpointShadow(input.cwd, gitCommonDir);
-      // Scratch indexes sit beside the checkpoint refs, out of the user's repository.
       const checkpointGitDir = shadow?.repoDir ?? gitCommonDir;
       // Read before the snapshot and pinned to the same HEAD: a switch that lands while files are
       // being staged then belongs to the next checkpoint instead of being applied to this one.
@@ -1500,7 +1504,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const sharedObjects = path.join(gitCommonDir, "objects");
       const checkpointObjects = shadow?.objectsDir ?? sharedObjects;
       // Isolate bulk-checkin packs so cleanup cannot remove another Git writer's objects.
-      // Inside the store they publish to, so publishing is a hard link.
       const privateObjects = yield* Effect.acquireRelease(
         fileSystem
           .makeTempDirectory({ directory: checkpointObjects, prefix: "tmp_objdir-t3-checkpoint-" })
@@ -2391,7 +2394,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ? `${lastMove.at} ${headMoves.filter((move) => move.at === lastMove.at).length}`
             : undefined;
         const shadow = yield* checkpointShadow(input.cwd);
-        // The shadow reads `head` through its alternates and keeps the commit for itself.
         const commit = yield* execute({
           operation,
           ...inCheckpointRepo(input.cwd, shadow, [
@@ -2424,12 +2426,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     hasCheckpointRef: Effect.fn("GitVcsDriver.checkpoints.hasCheckpointRef")(function* (input) {
       const shadow = yield* checkpointShadow(input.cwd);
-      return (yield* resolveCheckpointCommit(input.cwd, input.checkpointRef, shadow)) !== null;
+      return (yield* resolveShadowOrLegacyCommit(input.cwd, input.checkpointRef, shadow)) !== null;
     }),
 
     copyCheckpointRef: Effect.fn("GitVcsDriver.checkpoints.copyCheckpointRef")(function* (input) {
       const shadow = yield* checkpointShadow(input.cwd);
-      const commit = yield* resolveCheckpointCommit(input.cwd, input.fromCheckpointRef, shadow);
+      const commit = yield* resolveShadowOrLegacyCommit(input.cwd, input.fromCheckpointRef, shadow);
       if (commit === null || (yield* listSubmodules(input.cwd)).length > 0) return false;
       return yield* execute({
         operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
@@ -2445,7 +2447,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         Effect.as(true),
         Effect.catch((error) =>
           Effect.flatMap(
-            resolveCheckpointCommit(input.cwd, input.toCheckpointRef, shadow),
+            resolveShadowOrLegacyCommit(input.cwd, input.toCheckpointRef, shadow),
             (existing) => (existing === null ? Effect.fail(error) : Effect.succeed(true)),
           ),
         ),
@@ -2459,7 +2461,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const from = input.fromCheckpointRef;
       const shadow = yield* checkpointShadow(input.cwd);
       const fromRevision = yield* checkpointRevision(from, shadow);
-      const objectsEnv = shadowObjectsEnv(shadow);
+      const env = objectsEnv(shadow);
       // A checkpoint's first parent is the HEAD it was captured on; one without has no kept index.
       const resolved = yield* execute({
         operation,
@@ -2474,7 +2476,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           `${fromRevision}^{tree}`,
           `${fromRevision}^1`,
         ],
-        env: objectsEnv,
+        env,
         allowNonZeroExit: true,
       });
       // Git before 2.31 echoes --path-format, and a path containing a newline spans lines.
@@ -2490,7 +2492,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           checkpointRef: input.toCheckpointRef,
           cwd: input.cwd,
         }),
-        env: objectsEnv,
+        env,
         fingerprint: Effect.gen(function* () {
           const config = yield* readCaptureConfig(input.cwd);
           return yield* captureIndexes.fingerprint({
@@ -2540,9 +2542,18 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const operation = "GitVcsDriver.checkpoints.restoreCheckpoint";
 
       const shadow = yield* checkpointShadow(input.cwd);
-      // Restore writes the worktree's own index and files, reading the checkpoint from the shadow.
-      const objectsEnv = shadowObjectsEnv(shadow);
-      let commitOid = yield* resolveCheckpointCommit(input.cwd, input.checkpointRef, shadow);
+      // A sparse index makes restore write trees, which belong beside the checkpoint.
+      const env: NodeJS.ProcessEnv =
+        shadow === null
+          ? {}
+          : {
+              GIT_OBJECT_DIRECTORY: shadow.objectsDir,
+              GIT_ALTERNATE_OBJECT_DIRECTORIES: CheckpointShadowRepo.alternateObjectDirectories(
+                [shadow.commonObjectsDir],
+                hostPlatform,
+              ),
+            };
+      let commitOid = yield* resolveShadowOrLegacyCommit(input.cwd, input.checkpointRef, shadow);
 
       if (!commitOid && input.fallbackToHead === true) {
         commitOid = yield* resolveHeadCommit(input.cwd);
@@ -2558,7 +2569,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         operation,
         cwd: input.cwd,
         args: ["ls-files", "--cached", `--with-tree=${commitOid}`, "-z", "--", ...scope],
-        env: objectsEnv,
+        env,
       });
       const config =
         tracked.stdout.length > 0
@@ -2620,7 +2631,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             "--",
             ...scope,
           ],
-          env: objectsEnv,
+          env,
           onSpawn,
         });
         yield* restoreAll;
@@ -2703,7 +2714,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 "--pathspec-file-nul",
               ],
               stdin: manual.map((entry) => `:(top,literal)${entry}\0`).join(""),
-              env: objectsEnv,
+              env,
             });
           }
         }
@@ -2811,8 +2822,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
       const diffExclusions = excludedPathspecs(input.excludePaths);
       const shadow = yield* checkpointShadow(input.cwd);
-      // Diffed in the worktree, not the shadow, so its attributes and config shape the patch.
-      const objectsEnv = shadowObjectsEnv(shadow);
+      const env = objectsEnv(shadow);
       let fromRevision: string;
       let toRevision: string;
       if (input.range !== undefined) {
@@ -2822,7 +2832,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         toRevision = yield* checkpointRevision(input.toCheckpointRef, shadow);
         const from =
           input.fallbackFromToHead === true
-            ? yield* resolveCheckpointCommit(input.cwd, input.fromCheckpointRef, shadow)
+            ? yield* resolveShadowOrLegacyCommit(input.cwd, input.fromCheckpointRef, shadow)
             : yield* checkpointRevision(input.fromCheckpointRef, shadow);
         if (from === null) {
           const headCommit = yield* resolveHeadCommit(input.cwd);
@@ -2837,7 +2847,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           }
           fromRevision = headCommit;
         } else {
-          fromRevision = yield* resolveTurnStart(input.cwd, from, toRevision, objectsEnv);
+          fromRevision = yield* resolveTurnStart(input.cwd, from, toRevision, env);
         }
       }
 
@@ -2867,7 +2877,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               ? ["--", ":(top)", ...diffExclusions]
               : []),
         ],
-        env: objectsEnv,
+        env,
         allowNonZeroExit: true,
         maxOutputBytes: input.maxOutputBytes ?? VcsDriver.CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
         outputMode: input.format === "numstat" ? "error" : "truncate",
@@ -2889,7 +2899,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     listAuthoredPaths: Effect.fn("GitVcsDriver.checkpoints.listAuthoredPaths")(function* (input) {
       const operation = "GitVcsDriver.checkpoints.listAuthoredPaths";
       const shadow = yield* checkpointShadow(input.cwd);
-      const objectsEnv = shadowObjectsEnv(shadow);
+      const env = objectsEnv(shadow);
       const { turnStart, to, capturedAt, startHead, endHead } =
         input.range === undefined
           ? yield* Effect.gen(function* () {
@@ -2898,7 +2908,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 input.cwd,
                 yield* checkpointRevision(input.fromCheckpointRef, shadow),
                 to,
-                objectsEnv,
+                env,
               );
               const heads = yield* execute({
                 operation,
@@ -2910,7 +2920,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   `${turnStart}^{commit}`,
                   `${to}^{commit}`,
                 ],
-                env: objectsEnv,
+                env,
               });
               const [fromLine = "", toLine = ""] = heads.stdout.trimEnd().split("\n");
               const [capturedAt = "", startHead = ""] = fromLine.split(" ");
@@ -2936,7 +2946,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           args: ["-c", "log.showSignature=false", ...args],
           ...(stdin === undefined ? {} : { stdin }),
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
-          env: objectsEnv,
+          env,
           maxOutputBytes: VcsDriver.CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
           outputMode: "error",
         }).pipe(Effect.map((result) => result.stdout.split("\n").filter((line) => line !== "")));
@@ -2957,7 +2967,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             "--no-ext-diff",
           ],
           ...(stdin === undefined ? {} : { stdin }),
-          env: objectsEnv,
+          env,
           maxOutputBytes: VcsDriver.CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
           outputMode: "error",
         }).pipe(Effect.map((result) => result.stdout.split("\0")));
@@ -3156,7 +3166,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     deleteCheckpointRefs: Effect.fn("GitVcsDriver.checkpoints.deleteCheckpointRefs")(
       function* (input) {
-        // Best effort like each delete: storage cleanup removes what a missed shadow still holds.
         const shadow = yield* locateShadow(input.cwd).pipe(Effect.orElseSucceed(() => null));
         const shadowExists =
           shadow !== null &&

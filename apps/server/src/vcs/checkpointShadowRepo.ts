@@ -2,7 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import { VcsCheckpointStorageError } from "@t3tools/contracts";
-import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
@@ -10,11 +10,6 @@ import * as Semaphore from "effect/Semaphore";
 
 import type * as VcsDriver from "./VcsDriver.ts";
 
-/**
- * A bare repository T3 owns for one Git common directory. It holds that repository's checkpoint
- * refs and the objects only they reach, and borrows everything else through its alternates file,
- * so the user's repository gains neither.
- */
 export interface CheckpointShadowRepo {
   readonly repoDir: string;
   readonly objectsDir: string;
@@ -50,6 +45,32 @@ export const alternateObjectDirectories = (
     })
     .join(platform === "win32" ? ";" : ":");
 
+const alternatesFile = (path: Path.Path, repoDir: string) =>
+  path.join(repoDir, "objects", "info", "alternates");
+
+/**
+ * Copies the source repository's shallow boundary into the shadow, because `git gc` walks
+ * checkpoint parents into the source's history and fails at a parent a shallow clone lacks.
+ */
+export const syncShallow = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  repoDir: string,
+) {
+  const [source = ""] = (yield* fileSystem.readFileString(alternatesFile(path, repoDir))).split(
+    "\n",
+  );
+  const sourceShallow = path.join(path.dirname(unquoteGitPatchPath(source)), "shallow");
+  const shallow = path.join(repoDir, "shallow");
+  if (!(yield* fileSystem.exists(sourceShallow))) {
+    yield* fileSystem.remove(shallow, { force: true });
+    return;
+  }
+  const staged = `${shallow}.${NodeCrypto.randomUUID()}.tmp`;
+  yield* fileSystem.copyFile(sourceShallow, staged);
+  yield* fileSystem.rename(staged, shallow);
+});
+
 export const make = (
   execute: VcsDriver.VcsDriver["Service"]["execute"],
   fileSystem: FileSystem.FileSystem,
@@ -58,34 +79,27 @@ export const make = (
   const ready = new Set<string>();
   const locks = new Map<string, Semaphore.Semaphore>();
 
-  const initialize = Effect.fnUntraced(function* (
+  const renameUnlessPresent = (from: string, to: string) =>
+    fileSystem
+      .rename(from, to)
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.flatMap(fileSystem.exists(path.join(to, "HEAD")), (exists) =>
+            exists ? Effect.void : Effect.fail(cause),
+          ),
+        ),
+      );
+
+  const createAtomically = Effect.fnUntraced(function* (
     repo: CheckpointShadowRepo,
-    cwd: string,
+    objectFormat: string | undefined,
+    alternates: string,
     operation: string,
   ) {
-    const alternates = `${quoteGitPatchPath(repo.commonObjectsDir)}\n`;
-    const alternatesFile = (repoDir: string) => path.join(repoDir, "objects", "info", "alternates");
-    if (yield* fileSystem.exists(path.join(repo.repoDir, "HEAD"))) {
-      const current = yield* fileSystem
-        .readFileString(alternatesFile(repo.repoDir))
-        .pipe(Effect.orElseSucceed(() => ""));
-      if (current === alternates) return;
-      const staged = `${alternatesFile(repo.repoDir)}.tmp`;
-      yield* fileSystem.writeFileString(staged, alternates);
-      yield* fileSystem.rename(staged, alternatesFile(repo.repoDir));
-      return;
-    }
     const reposDir = path.dirname(repo.repoDir);
     yield* fileSystem.makeDirectory(reposDir, { recursive: true });
-    // Built aside and renamed into place, so no reader ever sees one without its alternates.
     const staging = yield* fileSystem.makeTempDirectory({ directory: reposDir, prefix: ".init-" });
     yield* Effect.gen(function* () {
-      const format = yield* execute({
-        operation,
-        cwd,
-        args: ["rev-parse", "--show-object-format"],
-        allowNonZeroExit: true,
-      });
       yield* execute({
         operation,
         cwd: staging,
@@ -94,25 +108,43 @@ export const make = (
           "--bare",
           "--quiet",
           "--template=",
-          ...(format.exitCode === 0 && format.stdout.trim() === "sha256"
-            ? ["--object-format=sha256"]
-            : []),
+          ...(objectFormat === undefined ? [] : [`--object-format=${objectFormat}`]),
         ],
       });
-      yield* fileSystem.writeFileString(alternatesFile(staging), alternates);
-      yield* fileSystem.rename(staging, repo.repoDir).pipe(
-        // Another server sharing this state directory got there first.
-        Effect.catch((cause) =>
-          Effect.flatMap(fileSystem.exists(path.join(repo.repoDir, "HEAD")), (exists) =>
-            exists ? Effect.void : Effect.fail(cause),
-          ),
-        ),
-      );
+      yield* fileSystem.writeFileString(alternatesFile(path, staging), alternates);
+      yield* renameUnlessPresent(staging, repo.repoDir);
     }).pipe(
       Effect.ensuring(
         fileSystem.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore),
       ),
     );
+  });
+
+  const initialize = Effect.fnUntraced(function* (
+    repo: CheckpointShadowRepo,
+    cwd: string,
+    operation: string,
+  ) {
+    const alternates = `${quoteGitPatchPath(repo.commonObjectsDir)}\n`;
+    const target = alternatesFile(path, repo.repoDir);
+    if (yield* fileSystem.exists(path.join(repo.repoDir, "HEAD"))) {
+      const current = yield* fileSystem.readFileString(target).pipe(Effect.orElseSucceed(() => ""));
+      if (current === alternates) return;
+      const staged = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+      yield* fileSystem.writeFileString(staged, alternates);
+      yield* fileSystem.rename(staged, target);
+      return;
+    }
+    const format = yield* execute({
+      operation,
+      cwd,
+      args: ["rev-parse", "--show-object-format"],
+      allowNonZeroExit: true,
+    });
+    // An older Git echoes the unknown option and only writes SHA-1.
+    const objectFormat =
+      format.exitCode === 0 ? /^(sha1|sha256)$/.exec(format.stdout.trim())?.[1] : undefined;
+    yield* createAtomically(repo, objectFormat, alternates, operation);
   });
 
   const ensure = (repo: CheckpointShadowRepo, cwd: string, operation: string) =>

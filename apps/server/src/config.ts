@@ -48,7 +48,6 @@ export interface ServerDerivedPaths {
   /** Where workflow definition files live. In the home itself: they are the user's own code. */
   readonly workflowsDir: string;
   readonly worktreeCheckoutCacheDir: string;
-  /** Bare repositories holding checkpoint refs, so the user's repositories never gain them. */
   readonly checkpointReposDir: string;
   readonly attachmentsDir: string;
   readonly browserArtifactsDir: string;
