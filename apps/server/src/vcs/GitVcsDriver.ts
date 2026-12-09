@@ -44,10 +44,10 @@ import {
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
-import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import {
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
+  readGitIndexIdentity,
   splitNullSeparatedGitStdoutPaths,
 } from "./GitVcsDriverCore.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
@@ -1280,87 +1280,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   };
 
   const unflaggedIndexIdentityByCwd = new Map<string, string>();
-  const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-  const decodeStrictUtf8 = (bytes: Uint8Array): string | null => {
-    if (bytes.includes(0)) return null;
-    try {
-      return strictUtf8.decode(bytes);
-    } catch {
-      return null;
-    }
-  };
-
-  const joinRawPath = (base: string, tail: string) =>
-    base.endsWith(path.sep) || base.endsWith("/") ? `${base}${tail}` : `${base}${path.sep}${tail}`;
-
-  const isGitDir = Effect.fnUntraced(function* (dir: string) {
-    const headPath = joinRawPath(dir, "HEAD");
-    const headStat = yield* fileSystem.stat(headPath);
-    if (headStat.type !== "File" || headStat.size > 4096n) return false;
-    const headText = decodeStrictUtf8(yield* fileSystem.readFile(headPath));
-    if (headText === null) return false;
-    const head = headText.trim();
-    const validHead = /^ref:[ \t]*\S/u.test(head) || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/iu.test(head);
-    if (!validHead) return false;
-    const hasObjects = yield* fileSystem.stat(joinRawPath(dir, "objects")).pipe(
-      Effect.map((info) => info.type === "Directory"),
-      Effect.orElseSucceed(() => false),
-    );
-    if (!hasObjects) return false;
-    const hasRefs = yield* fileSystem.stat(joinRawPath(dir, "refs")).pipe(
-      Effect.map((info) => info.type === "Directory"),
-      Effect.orElseSucceed(() => false),
-    );
-    if (hasRefs) return true;
-    return yield* fileSystem.stat(joinRawPath(dir, "reftable")).pipe(
-      Effect.map((info) => info.type === "Directory"),
-      Effect.orElseSucceed(() => false),
-    );
-  });
-
-  const indexIdentityOf = Effect.fnUntraced(
-    function* (cwd: string) {
-      const dotGit = joinRawPath(cwd, ".git");
-      const dotGitInfo = yield* fileSystem.stat(dotGit);
-      let gitDir: string | undefined;
-      if (dotGitInfo.type === "Directory") {
-        if (!(yield* isGitDir(dotGit))) return null;
-        gitDir = dotGit;
-      } else if (dotGitInfo.type === "File" && dotGitInfo.size <= 65_536n) {
-        const text = decodeStrictUtf8(yield* fileSystem.readFile(dotGit));
-        if (text === null) return null;
-        gitDir = parseGitfileTarget(text);
-      }
-      if (gitDir === undefined) return null;
-      const rawGitDir = path.isAbsolute(gitDir) ? gitDir : joinRawPath(cwd, gitDir);
-      const indexPath = joinRawPath(rawGitDir, "index");
-      const preStat = yield* fileSystem.stat(indexPath);
-      if (preStat.type !== "File" || preStat.size < 12n) return null;
-      return yield* Effect.scoped(
-        Effect.gen(function* () {
-          const indexFile = yield* fileSystem.open(indexPath, { flag: "r" });
-          const info = yield* indexFile.stat;
-          if (
-            info.type !== "File" ||
-            info.size < 12n ||
-            Option.isNone(info.mtime) ||
-            Option.isNone(info.ino) ||
-            info.ino.value === 0n
-          ) {
-            return null;
-          }
-          const tailLen = Number(info.size < 32n ? info.size : 32n);
-          const tail = yield* indexFile.readAlloc(tailLen, {
-            position: info.size - BigInt(tailLen),
-          });
-          if (Option.isNone(tail) || tail.value.byteLength !== tailLen) return null;
-          return `${info.dev}:${info.ino.value}:${info.mtime.value.getTime()}:${info.size}:${Buffer.from(tail.value).toString("hex")}`;
-        }),
-      );
-    },
-    Effect.orElseSucceed(() => null),
-  );
+  const indexIdentityOf = (cwd: string) => readGitIndexIdentity(cwd, path);
 
   // Status hides edits to assume-unchanged and skip-worktree entries; a capture reads them.
   const hasFlaggedIndexEntries = Effect.fn("GitVcsDriver.hasFlaggedIndexEntries")(function* (

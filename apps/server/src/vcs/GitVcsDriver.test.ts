@@ -24,6 +24,7 @@ import { gitCommandDuration, gitCommandsTotal } from "../observability/Metrics.t
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { readGitIndexIdentity } from "./GitVcsDriverCore.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import { runVcsDriverContractSuite } from "./testing/VcsDriverContractHarness.ts";
 
@@ -461,6 +462,118 @@ it.effect("rescans when index content changes on the same inode, size, and mtime
     yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "edited\n");
     assert.isNull(yield* driver.checkpoints.resolveCleanHead(repo));
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("skips caching when a subdirectory .git folder has a non-refs HEAD", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-badhead-" });
+    const sub = path.join(repo, "sub");
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+
+    yield* fileSystem.makeDirectory(sub, { recursive: true });
+    yield* runGit(repo, ["init"]);
+    yield* runGit(repo, ["config", "user.email", "test@test.com"]);
+    yield* runGit(repo, ["config", "user.name", "Test"]);
+    yield* fileSystem.writeFileString(path.join(sub, "file.txt"), "committed\n");
+    yield* runGit(repo, ["add", "sub/file.txt"]);
+    yield* runGit(repo, ["commit", "-m", "initial"]);
+
+    const decoyGit = path.join(sub, ".git");
+    yield* fileSystem.makeDirectory(path.join(decoyGit, "objects"), { recursive: true });
+    yield* fileSystem.makeDirectory(path.join(decoyGit, "refs"), { recursive: true });
+    yield* fileSystem.writeFileString(path.join(decoyGit, "HEAD"), "ref: garbage\n");
+    yield* fileSystem.copyFile(path.join(repo, ".git", "index"), path.join(decoyGit, "index"));
+
+    const head = (yield* driver.execute({
+      operation: "test.head",
+      cwd: sub,
+      args: ["rev-parse", "HEAD"],
+    })).stdout.trim();
+    assert.strictEqual(yield* driver.checkpoints.resolveCleanHead(sub), head);
+
+    yield* runGit(sub, ["update-index", "--assume-unchanged", "file.txt"]);
+    yield* fileSystem.writeFileString(path.join(sub, "file.txt"), "edited\n");
+    assert.isNull(yield* driver.checkpoints.resolveCleanHead(sub));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("skips caching when index.skipHash is enabled", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-skiphash-" });
+    const repo = path.join(base, "repo");
+    const worktree = path.join(base, "linked");
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+
+    yield* fileSystem.makeDirectory(repo, { recursive: true });
+    yield* runGit(repo, ["init"]);
+    yield* runGit(repo, ["config", "user.email", "test@test.com"]);
+    yield* runGit(repo, ["config", "user.name", "Test"]);
+    yield* runGit(repo, ["config", "index.skipHash", "true"]);
+    yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "committed\n");
+    yield* runGit(repo, ["add", "file.txt"]);
+    yield* runGit(repo, ["commit", "-m", "initial"]);
+    yield* runGit(repo, ["worktree", "add", "--detach", worktree]);
+    yield* runGit(worktree, ["update-index", "--no-assume-unchanged", "file.txt"]);
+
+    const gitDir = (yield* driver.execute({
+      operation: "test.gitDir",
+      cwd: worktree,
+      args: ["rev-parse", "--path-format=absolute", "--git-dir"],
+    })).stdout.trim();
+    const indexPath = path.join(gitDir, "index");
+    const origHardlink = path.join(gitDir, "index-orig-inode");
+    const fixedSeconds = 1_700_000_000;
+    yield* fileSystem.utimes(indexPath, fixedSeconds, fixedSeconds);
+    yield* fileSystem.link(indexPath, origHardlink);
+
+    const head = (yield* driver.execute({
+      operation: "test.head",
+      cwd: worktree,
+      args: ["rev-parse", "HEAD"],
+    })).stdout.trim();
+    assert.strictEqual(yield* driver.checkpoints.resolveCleanHead(worktree), head);
+
+    yield* runGit(worktree, ["update-index", "--assume-unchanged", "file.txt"]);
+    const updatedBytes = yield* fileSystem.readFile(indexPath);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* fileSystem.open(origHardlink, { flag: "r+" });
+        yield* handle.writeAll(updatedBytes);
+        yield* handle.truncate(updatedBytes.byteLength);
+      }),
+    );
+    yield* fileSystem.rename(origHardlink, indexPath);
+    yield* fileSystem.utimes(indexPath, fixedSeconds, fixedSeconds);
+
+    yield* fileSystem.writeFileString(path.join(worktree, "file.txt"), "edited\n");
+    assert.isNull(yield* driver.checkpoints.resolveCleanHead(worktree));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "returns null without blocking when the index path is a FIFO",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-clean-head-fifo-" });
+
+      yield* runGit(repo, ["init"]);
+      yield* fileSystem.remove(path.join(repo, ".git", "index"), { force: true });
+      yield* vcsProcess.run({
+        operation: "test.mkfifo",
+        command: "mkfifo",
+        cwd: repo,
+        args: [path.join(repo, ".git", "index")],
+      });
+
+      assert.isNull(yield* readGitIndexIdentity(repo, path));
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
 // Forking the server for every git call stalls its event loop in proportion to its RSS.
