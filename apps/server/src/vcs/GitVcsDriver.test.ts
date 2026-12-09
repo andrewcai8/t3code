@@ -2449,6 +2449,32 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("deletes the checkpoints beside one whose ref lock is held", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    const { cwd } = f;
+    const legacy = [0, 1].map((n) => CheckpointRef.make(`refs/t3/checkpoints/legacy/${n}`));
+    for (const ref of legacy) yield* f.git(["update-ref", ref, "HEAD"]);
+    const shadow = [0, 1].map((n) => CheckpointRef.make(`refs/t3/checkpoints/shadow/${n}`));
+    for (const checkpointRef of shadow) {
+      yield* f.driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    }
+    for (const lock of [
+      f.path.join(cwd, ".git", `${legacy[0]}.lock`),
+      f.path.join(f.shadow.repoDir, `${shadow[0]}.lock`),
+    ]) {
+      yield* f.fs.makeDirectory(f.path.dirname(lock), { recursive: true });
+      yield* f.fs.writeFileString(lock, "");
+    }
+    yield* f.driver.checkpoints.deleteCheckpointRefs({
+      cwd,
+      checkpointRefs: [...legacy, ...shadow],
+    });
+    assert.deepStrictEqual(yield* f.userRefs, [legacy[0]!]);
+    assert.deepStrictEqual(yield* f.shadowRefs, [shadow[0]!]);
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("copies no checkpoint over one of the same name left in the user's repository", () =>
   Effect.gen(function* () {
     const f = yield* makeShadowFixture();

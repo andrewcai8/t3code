@@ -3157,12 +3157,22 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             Effect.forEach(
               Arr.chunksOf(input.checkpointRefs, CHECKPOINT_REFS_PER_DELETE),
               (refs) =>
-                execute({
-                  operation: "GitVcsDriver.checkpoints.deleteCheckpointRefs",
-                  cwd: repository.cwd,
-                  args: [...repository.args, "update-ref", "--no-deref", "-z", "--stdin"],
-                  stdin: refs.map((ref) => `delete ${ref}\0\0`).join(""),
-                  allowNonZeroExit: true,
+                Effect.gen(function* () {
+                  const remove = (args: ReadonlyArray<string>, stdin?: string) =>
+                    execute({
+                      operation: "GitVcsDriver.checkpoints.deleteCheckpointRefs",
+                      cwd: repository.cwd,
+                      args: [...repository.args, "update-ref", "--no-deref", ...args],
+                      ...(stdin === undefined ? {} : { stdin }),
+                      allowNonZeroExit: true,
+                    });
+                  const batch = yield* remove(
+                    ["-z", "--stdin"],
+                    refs.map((ref) => `delete ${ref}\0\0`).join(""),
+                  );
+                  // One held ref lock aborts the whole transaction, so the rest go one at a time.
+                  if (batch.exitCode === 0 || refs.length === 1) return;
+                  for (const ref of refs) yield* remove(["-d", ref]);
                 }),
               { discard: true },
             ),

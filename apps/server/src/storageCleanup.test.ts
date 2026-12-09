@@ -1725,11 +1725,12 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
-  it.live("skips gc on a shadow where a held ref lock kept a reopened checkpoint out", () =>
+  it.live("restores a reopened checkpoint a held ref lock kept out, with no gc until then", () =>
     runCleanupTest(
       Effect.gen(function* () {
         const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
         const { service, sql, fs, repo, command, shadow, addThread, addShadowRefs } = fixture;
+        const pendingRestores = `${(yield* ServerConfig.ServerConfig).checkpointReposDir}/pending-restores.json`;
         const reopened = yield* addThread("reopened", { updatedDaysAgo: 30, archived: true });
         yield* addThread("expired", { updatedDaysAgo: 30, archived: true });
         for (const ref of reopened) yield* command(repo, ["update-ref", "-d", ref]);
@@ -1766,6 +1767,14 @@ describe("checkpoint ref cleanup", () => {
         );
         expect(gcRan).toBe(false);
         expect(yield* shadowGit(["cat-file", "-t", only])).toBe("commit");
+        expect(yield* fs.exists(pendingRestores)).toBe(true);
+
+        yield* fs.remove(lock);
+        yield* service.runNow;
+        expect(yield* fixture.listShadowRefs()).toEqual(reopened.toSorted());
+        expect(yield* shadowGit(["rev-parse", blocked])).toBe(only);
+        expect(gcRan).toBe(true);
+        expect(yield* fs.exists(pendingRestores)).toBe(false);
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
