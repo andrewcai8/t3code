@@ -3072,37 +3072,65 @@ const make = Effect.gen(function* () {
     const initialPending = yield* readPendingRestores;
     let failedPending: DeletedCheckpointRef[] = [];
     let heldExpiredPending: DeletedCheckpointRef[] = [];
-    const writePending = () => {
-      const combined = [...heldExpiredPending, ...failedPending];
-      return combined.length === 0
-        ? fs.remove(pendingRestoresPath, { force: true })
-        : writeFileStringAtomically({
-            filePath: pendingRestoresPath,
-            contents: `${JSON.stringify(combined)}\n`,
-          }).pipe(
-            Effect.provideService(FileSystem.FileSystem, fs),
-            Effect.provideService(Path.Path, path),
-          );
+    let pendingNeedsSync = false;
+    const mergePending = (
+      existing: ReadonlyArray<DeletedCheckpointRef>,
+      added: ReadonlyArray<DeletedCheckpointRef>,
+    ) => {
+      const merged = new Map<string, DeletedCheckpointRef>();
+      for (const ref of existing) merged.set(`${ref.store}\0${ref.ref}`, ref);
+      for (const ref of added) merged.set(`${ref.store}\0${ref.ref}`, ref);
+      return [...merged.values()];
     };
-    const holdPending = (missing: ReadonlyArray<DeletedCheckpointRef>) => {
-      for (const ref of missing) incompleteRestores.add(ref.store);
-      failedPending = [...failedPending, ...missing];
-      return writePending();
+    const writePending = (
+      nextHeld: ReadonlyArray<DeletedCheckpointRef>,
+      nextFailed: ReadonlyArray<DeletedCheckpointRef>,
+    ) => {
+      const combined = [...nextHeld, ...nextFailed];
+      return (
+        combined.length === 0
+          ? fs.remove(pendingRestoresPath, { force: true })
+          : writeFileStringAtomically({
+              filePath: pendingRestoresPath,
+              contents: `${JSON.stringify(combined)}\n`,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            )
+      ).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            heldExpiredPending = [...nextHeld];
+            failedPending = [...nextFailed];
+            pendingNeedsSync = false;
+          }),
+        ),
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            pendingNeedsSync = true;
+          }),
+        ),
+      );
     };
     if (initialPending.length > 0) {
       const expired = yield* stillExpired([...new Set(initialPending.map((ref) => ref.threadId))]);
       const retry = initialPending.filter((ref) => !expired.has(ref.threadId));
-      heldExpiredPending = initialPending.filter((ref) => expired.has(ref.threadId));
-      const missing = yield* Effect.forEach(
-        Object.entries(Arr.groupBy(retry, (ref) => ref.store)),
-        ([store, refs]) =>
-          restoreCheckpointRefs(store, refs).pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("checkpoint ref restore failed", { cause }).pipe(Effect.as(refs)),
+      const nextHeld = initialPending.filter((ref) => expired.has(ref.threadId));
+      if (retry.length > 0) {
+        const missing = (yield* Effect.forEach(
+          Object.entries(Arr.groupBy(retry, (ref) => ref.store)),
+          ([store, refs]) =>
+            restoreCheckpointRefs(store, refs).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("checkpoint ref restore failed", { cause }).pipe(Effect.as(refs)),
+              ),
             ),
-          ),
-      );
-      yield* holdPending(missing.flat());
+        )).flat();
+        for (const ref of missing) incompleteRestores.add(ref.store);
+        yield* writePending(nextHeld, missing);
+      } else {
+        heldExpiredPending = nextHeld;
+      }
     }
     const prefixesByThread = new Map<string, Set<string>>();
     // Only live threads reopen, and with them the deleted fork ancestors they read, so the sweep
@@ -3200,6 +3228,8 @@ const make = Effect.gen(function* () {
         }
       }
       const newlyMissing: DeletedCheckpointRef[] = [];
+      const missingByThread = new Map<string, DeletedCheckpointRef[]>();
+      const restoredKeys = new Set<string>();
       for (const [store, refs] of byStore) {
         const missing = yield* restoreCheckpointRefs(store, refs).pipe(
           Effect.catch((cause) =>
@@ -3208,18 +3238,37 @@ const make = Effect.gen(function* () {
         );
         const missingSet = new Set(missing);
         for (const ref of refs) {
-          if (!missingSet.has(ref) && !priorPendingRefs.has(ref)) refCount -= 1;
+          if (missingSet.has(ref)) {
+            incompleteRestores.add(ref.store);
+            newlyMissing.push(ref);
+            const list = missingByThread.get(ref.threadId) ?? [];
+            list.push(ref);
+            missingByThread.set(ref.threadId, list);
+          } else {
+            restoredKeys.add(`${ref.store}\0${ref.ref}`);
+            if (!priorPendingRefs.has(ref)) refCount -= 1;
+          }
         }
-        newlyMissing.push(...missing);
       }
-      const priorHeldCount = heldExpiredPending.length;
-      heldExpiredPending = heldExpiredPending.filter((ref) => !reopened.has(ref.threadId));
+      for (const threadId of reopened) {
+        const remaining = missingByThread.get(threadId);
+        if (remaining !== undefined && remaining.length > 0) {
+          deletedByReopenable.set(threadId, remaining);
+        } else {
+          deletedByReopenable.delete(threadId);
+        }
+      }
+      const heldBefore = heldExpiredPending.length;
+      heldExpiredPending = heldExpiredPending.filter(
+        (ref) => !restoredKeys.has(`${ref.store}\0${ref.ref}`),
+      );
+      const nextHeld = heldExpiredPending.filter((ref) => !reopened.has(ref.threadId));
+      const nextFailed =
+        newlyMissing.length > 0 ? mergePending(failedPending, newlyMissing) : failedPending;
+      if (newlyMissing.length > 0 || nextHeld.length !== heldBefore) {
+        yield* writePending(nextHeld, nextFailed);
+      }
       for (const threadId of reopened) deletedByReopenable.delete(threadId);
-      if (newlyMissing.length > 0) {
-        yield* holdPending(newlyMissing);
-      } else if (heldExpiredPending.length !== priorHeldCount) {
-        yield* writePending();
-      }
       return reopened;
     });
     const pruneStore = Effect.fnUntraced(function* (
@@ -3280,9 +3329,8 @@ const make = Effect.gen(function* () {
     const settled = yield* restoreReopened(new Map()).pipe(
       Effect.andThen(
         Effect.suspend(() => {
-          if (heldExpiredPending.length === 0) return Effect.void;
-          heldExpiredPending = [];
-          return writePending();
+          if (heldExpiredPending.length === 0 && !pendingNeedsSync) return Effect.void;
+          return writePending([], failedPending);
         }),
       ),
       Effect.as(true),
