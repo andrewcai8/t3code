@@ -44,6 +44,7 @@ import {
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import {
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
@@ -1278,22 +1279,37 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     GIT_COMMITTER_EMAIL: "t3code@users.noreply.github.com",
   };
 
-  // Index files known to hold no assume-unchanged or skip-worktree entry, by their stat. Setting
-  // either flag rewrites the index, so a matching stat spares the scan that looks for them.
-  const unflaggedIndexes = new Map<string, string>();
+  const unflaggedIndexIdentityByCwd = new Map<string, string>();
+
+  const joinRawPath = (base: string, tail: string) =>
+    base.endsWith(path.sep) || base.endsWith("/") ? `${base}${tail}` : `${base}${path.sep}${tail}`;
+
+  const indexIdentityOf = Effect.fnUntraced(
+    function* (cwd: string) {
+      const dotGit = joinRawPath(cwd, ".git");
+      const gitDir =
+        (yield* fileSystem.stat(dotGit)).type === "Directory"
+          ? dotGit
+          : parseGitfileTarget(yield* fileSystem.readFileString(dotGit));
+      if (gitDir === undefined) return null;
+      const rawGitDir = path.isAbsolute(gitDir) ? gitDir : joinRawPath(cwd, gitDir);
+      const info = yield* fileSystem.stat(joinRawPath(rawGitDir, "index"));
+      if (Option.isNone(info.mtime) || Option.isNone(info.ino) || info.ino.value === 0n) {
+        return null;
+      }
+      return `${info.dev}:${info.ino.value}:${info.mtime.value.getTime()}:${info.size}`;
+    },
+    Effect.orElseSucceed(() => null),
+  );
 
   // Status hides edits to assume-unchanged and skip-worktree entries; a capture reads them.
   const hasFlaggedIndexEntries = Effect.fn("GitVcsDriver.hasFlaggedIndexEntries")(function* (
     cwd: string,
   ) {
-    // A linked worktree keeps its index elsewhere; it is scanned every time.
-    const indexStat = yield* fileSystem.stat(path.join(cwd, ".git", "index")).pipe(
-      Effect.map((info) =>
-        Option.isSome(info.mtime) ? `${info.mtime.value.getTime()}:${info.size}` : null,
-      ),
-      Effect.orElseSucceed(() => null),
-    );
-    if (indexStat !== null && unflaggedIndexes.get(cwd) === indexStat) return false;
+    const indexIdentity = yield* indexIdentityOf(cwd);
+    if (indexIdentity !== null && unflaggedIndexIdentityByCwd.get(cwd) === indexIdentity) {
+      return false;
+    }
     let flagged = false;
     let recordStart = true;
     yield* vcsProcess.run({
@@ -1318,8 +1334,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         }
       },
     });
-    if (flagged) unflaggedIndexes.delete(cwd);
-    else if (indexStat !== null) unflaggedIndexes.set(cwd, indexStat);
+    if (flagged) unflaggedIndexIdentityByCwd.delete(cwd);
+    else if (indexIdentity !== null) unflaggedIndexIdentityByCwd.set(cwd, indexIdentity);
     return flagged;
   });
   const captureIndexes = CheckpointCaptureIndex.make(execute, fileSystem, path);
