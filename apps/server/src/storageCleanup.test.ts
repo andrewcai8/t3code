@@ -1836,7 +1836,7 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
-  it.live("keeps a locked restore on disk when every post-delete pending-file write fails", () =>
+  it.live("keeps a locked restore across sweeps when every pending-file write fails", () =>
     runCleanupTest(
       Effect.gen(function* () {
         const baseFs = yield* FileSystem.FileSystem;
@@ -1899,7 +1899,7 @@ describe("checkpoint ref cleanup", () => {
         yield* service.runNow;
         expect(renameFailures).toBeGreaterThanOrEqual(2);
         expect(gcRan).toBe(false);
-        expect(yield* fs.exists(pendingRestores)).toBe(true);
+        expect(yield* fs.exists(pendingRestores)).toBe(false);
 
         failRenames = false;
         yield* fs.remove(lock);
@@ -1912,47 +1912,39 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
-  it.live("leaves reopenable checkpoint refs intact when the pre-delete pending write fails", () =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        const baseFs = yield* FileSystem.FileSystem;
-        const pendingRestores = `${(yield* ServerConfig.ServerConfig).checkpointReposDir}/pending-restores.json`;
-        const wrappedFs: FileSystem.FileSystem = {
-          ...baseFs,
-          rename: (oldPath, newPath) =>
-            newPath === pendingRestores
-              ? Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "Unknown",
-                    module: "FileSystem",
-                    method: "rename",
-                    pathOrDescriptor: newPath,
-                  }),
-                )
-              : baseFs.rename(oldPath, newPath),
-        };
-        const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 }).pipe(
-          Effect.provideService(FileSystem.FileSystem, wrappedFs),
-        );
-        const { service, fs, repo, command, shadow, addThread, addShadowRefs } = fixture;
-        const expired = yield* addThread("expired", { updatedDaysAgo: 30, archived: true });
-        for (const ref of expired) yield* command(repo, ["update-ref", "-d", ref]);
-        yield* addShadowRefs(expired);
-        let deleteRan = false;
-        fixture.beforeGit(
-          (input) =>
-            input.operation === "StorageCleanup.deleteCheckpointRefs" &&
-            input.cwd === shadow.repoDir,
-          Effect.sync(() => {
-            deleteRan = true;
-          }),
-        );
-        yield* service.runNow;
-        expect(deleteRan).toBe(false);
-        expect(yield* fixture.listShadowRefs()).toEqual(expired.toSorted());
-        expect(yield* fs.exists(pendingRestores)).toBe(false);
-      }).pipe(Effect.provide(Sqlite.layerMemory)),
-    ),
+  it.live(
+    "does not resurrect a checkpoint ref deleted concurrently when guarded delete fails",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+          const { service, sql, fs, repo, command, shadow, addThread, addShadowRefs } = fixture;
+          const pendingRestores = `${(yield* ServerConfig.ServerConfig).checkpointReposDir}/pending-restores.json`;
+          const reopened = yield* addThread("reopened", { updatedDaysAgo: 30, archived: true });
+          for (const ref of reopened) yield* command(repo, ["update-ref", "-d", ref]);
+          yield* addShadowRefs(reopened);
+          const discarded = reopened[2]!;
+          fixture.beforeGit(
+            (input) =>
+              input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+              input.cwd === shadow.repoDir,
+            Effect.all([
+              sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`,
+              command(shadow.repoDir, [
+                `--git-dir=${shadow.repoDir}`,
+                "update-ref",
+                "-d",
+                discarded,
+              ]),
+            ]).pipe(Effect.asVoid, Effect.orDie),
+          );
+          yield* service.runNow;
+          expect(yield* fixture.listShadowRefs()).toEqual(
+            reopened.filter((ref) => ref !== discarded).toSorted(),
+          );
+          expect(yield* fs.exists(pendingRestores)).toBe(false);
+        }).pipe(Effect.provide(Sqlite.layerMemory)),
+      ),
   );
 
   it.live("skips gc when unlinking pending-restores.json fails after a reopened restore", () =>
