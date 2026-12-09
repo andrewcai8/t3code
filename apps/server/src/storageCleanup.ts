@@ -147,6 +147,8 @@ const CHECKPOINT_PREFIXES_PER_QUERY = 64;
 // About 1 MB of ref names per listing. Deleting a packed ref rewrites the whole packed-refs
 // file, so larger pages mean fewer rewrites.
 const CHECKPOINT_REFS_PER_PAGE = 10_000;
+// Repositories with tens of thousands of branches print past Git's default output cap.
+const BRANCH_LIST_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
@@ -3000,6 +3002,80 @@ const make = Effect.gen(function* () {
         );
     }
   });
+  // Git keeps a branch's config section when it cannot lock the config to delete it, and other
+  // tools delete refs alone, so sections of deleted branches pile up in the shared config.
+  const cleanStaleBranchConfig = Effect.fn("StorageCleanup.cleanStaleBranchConfig")(function* () {
+    const roots = new Set(
+      (yield* projectStore.listShells())
+        .map((project) => project.workspaceRoot)
+        .filter((root) => !isWslSharePath(root)),
+    );
+    for (const cwd of roots) {
+      yield* Effect.gen(function* () {
+        if (!(yield* fs.exists(cwd))) return;
+        const run = (args: ReadonlyArray<string>, maxOutputBytes = 64 * 1024) =>
+          git.execute({
+            operation: "StorageCleanup.staleBranchConfig",
+            cwd,
+            args,
+            allowNonZeroExit: true,
+            maxOutputBytes,
+          });
+        // Exit 1 lists no section; 128 is no repository.
+        const keys = yield* run(
+          ["config", "--local", "-z", "--name-only", "--get-regexp", "^branch\\."],
+          BRANCH_LIST_MAX_OUTPUT_BYTES,
+        );
+        if (keys.exitCode !== 0) return;
+        // `branch.<name>.<key>`: the name may hold dots, the key cannot.
+        const configured = new Set(
+          keys.stdout.split("\0").flatMap((key) => {
+            const end = key.lastIndexOf(".");
+            return end > "branch.".length ? [key.slice("branch.".length, end)] : [];
+          }),
+        );
+        const heads = yield* run(
+          ["for-each-ref", "--format=%(refname)", "refs/heads/"],
+          BRANCH_LIST_MAX_OUTPUT_BYTES,
+        );
+        if (heads.exitCode !== 0) return;
+        for (const ref of heads.stdout.split("\n"))
+          configured.delete(ref.slice("refs/heads/".length));
+        if (configured.size === 0) return;
+        // An orphan branch checked out in a worktree has no ref until its first commit.
+        const worktrees = yield* run(
+          ["worktree", "list", "--porcelain"],
+          BRANCH_LIST_MAX_OUTPUT_BYTES,
+        );
+        if (worktrees.exitCode !== 0) return;
+        for (const line of worktrees.stdout.split("\n")) {
+          if (line.startsWith("branch refs/heads/"))
+            configured.delete(line.slice("branch refs/heads/".length));
+        }
+        let removed = 0;
+        for (const name of configured) {
+          // A branch created since the listing keeps its section.
+          if (
+            (yield* run(["rev-parse", "--verify", "--quiet", `refs/heads/${name}`])).exitCode === 0
+          )
+            continue;
+          const result = yield* git.execute({
+            operation: "StorageCleanup.staleBranchConfig",
+            cwd,
+            args: ["config", "--local", "--remove-section", `branch.${name}`],
+            // Exit 128 when another writer removed it first.
+            allowNonZeroExit: true,
+            writesSharedConfig: true,
+          });
+          if (result.exitCode === 0) removed++;
+        }
+        if (removed > 0)
+          yield* Effect.logInfo("storage cleanup removed stale branch config", { removed });
+      }).pipe(
+        Effect.catch((cause) => Effect.logWarning("stale branch config cleanup failed", { cause })),
+      );
+    }
+  });
   // Only deleted threads' worktrees wait on session stops: any stop while one waits, or a stop inside one kept for another reason.
   // A deletion stays pending until a sweep that started after it finishes.
   let deletedWorktreeWaits = true;
@@ -3182,6 +3258,9 @@ const make = Effect.gen(function* () {
         ...(settings.subagentChatsAfterDays === null ? [] : [subagentChatsEntry()]),
       ]);
     }
+    yield* cleanStaleBranchConfig().pipe(
+      Effect.catch((cause) => Effect.logWarning("stale branch config cleanup failed", { cause })),
+    );
     for (const category of [
       {
         kind: "browser-artifacts" as const,

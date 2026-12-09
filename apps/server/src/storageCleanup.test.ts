@@ -370,6 +370,7 @@ const cleanupFixture = (
     let fullStatusCalls = 0;
     let statusCommands = 0;
     let gitInspections = 0;
+    const gitCwds: string[] = [];
     const worktreeListCalls: Array<string> = [];
     let snapshotReads = 0;
     let terminals: TerminalSummary[] = [];
@@ -397,6 +398,7 @@ const cleanupFixture = (
         execute: (input) =>
           Effect.gen(function* () {
             gitInspections++;
+            gitCwds.push(input.cwd);
             if (input.args[0] === "status") statusCommands++;
             // Before Git's own clean check: inside `git worktree remove`, or on
             // Windows the same status check the removal makes before deleting.
@@ -697,6 +699,7 @@ const cleanupFixture = (
           ];
         }),
       gitInspections: () => gitInspections,
+      gitCwds: () => gitCwds,
       worktreeListCalls: () => [...worktreeListCalls],
       fullStatusCalls: () => fullStatusCalls,
       statusCommands: () => statusCommands,
@@ -3790,7 +3793,8 @@ describe("storage cleanup reports and local file policies", () => {
           reason,
           bytes: null,
         });
-        expect(fixture.gitInspections()).toBe(0);
+        // A full sweep still reads the project repository's branch config.
+        expect(fixture.gitCwds().filter((cwd) => cwd !== fixture.repo)).toEqual([]);
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
       }),
     ),
