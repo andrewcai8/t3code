@@ -1836,18 +1836,19 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
-  it.live("retries persisting a locked restore after a transient pending-file write failure", () =>
+  it.live("keeps a locked restore on disk when every post-delete pending-file write fails", () =>
     runCleanupTest(
       Effect.gen(function* () {
         const baseFs = yield* FileSystem.FileSystem;
         const pendingRestores = `${(yield* ServerConfig.ServerConfig).checkpointReposDir}/pending-restores.json`;
-        let failNextRename = true;
+        let failRenames = false;
+        let renameFailures = 0;
         const wrappedFs: FileSystem.FileSystem = {
           ...baseFs,
           rename: (oldPath, newPath) =>
-            newPath === pendingRestores && failNextRename
+            newPath === pendingRestores && failRenames
               ? Effect.suspend(() => {
-                  failNextRename = false;
+                  renameFailures += 1;
                   return Effect.fail(
                     PlatformError.systemError({
                       _tag: "Unknown",
@@ -1880,6 +1881,9 @@ describe("checkpoint ref cleanup", () => {
             input.operation === "StorageCleanup.deleteCheckpointRefs" &&
             input.cwd === shadow.repoDir,
           Effect.all([
+            Effect.sync(() => {
+              failRenames = true;
+            }),
             sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`,
             fs.makeDirectory(lock.slice(0, lock.lastIndexOf("/")), { recursive: true }),
             fs.writeFileString(lock, ""),
@@ -1893,16 +1897,60 @@ describe("checkpoint ref cleanup", () => {
           }),
         );
         yield* service.runNow;
-        expect(failNextRename).toBe(false);
+        expect(renameFailures).toBeGreaterThanOrEqual(2);
         expect(gcRan).toBe(false);
         expect(yield* fs.exists(pendingRestores)).toBe(true);
 
+        failRenames = false;
         yield* fs.remove(lock);
         yield* service.runNow;
         expect(yield* fixture.listShadowRefs()).toEqual(reopened.toSorted());
         expect(yield* shadowGit(["rev-parse", blocked])).toBe(only);
         expect(yield* fs.exists(pendingRestores)).toBe(false);
         expect(gcRan).toBe(true);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
+  it.live("leaves reopenable checkpoint refs intact when the pre-delete pending write fails", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const pendingRestores = `${(yield* ServerConfig.ServerConfig).checkpointReposDir}/pending-restores.json`;
+        const wrappedFs: FileSystem.FileSystem = {
+          ...baseFs,
+          rename: (oldPath, newPath) =>
+            newPath === pendingRestores
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "Unknown",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: newPath,
+                  }),
+                )
+              : baseFs.rename(oldPath, newPath),
+        };
+        const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 }).pipe(
+          Effect.provideService(FileSystem.FileSystem, wrappedFs),
+        );
+        const { service, fs, repo, command, shadow, addThread, addShadowRefs } = fixture;
+        const expired = yield* addThread("expired", { updatedDaysAgo: 30, archived: true });
+        for (const ref of expired) yield* command(repo, ["update-ref", "-d", ref]);
+        yield* addShadowRefs(expired);
+        let deleteRan = false;
+        fixture.beforeGit(
+          (input) =>
+            input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+            input.cwd === shadow.repoDir,
+          Effect.sync(() => {
+            deleteRan = true;
+          }),
+        );
+        yield* service.runNow;
+        expect(deleteRan).toBe(false);
+        expect(yield* fixture.listShadowRefs()).toEqual(expired.toSorted());
+        expect(yield* fs.exists(pendingRestores)).toBe(false);
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );

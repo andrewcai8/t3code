@@ -2801,6 +2801,9 @@ const make = Effect.gen(function* () {
       stillExpired: (
         threadIds: ReadonlyArray<string>,
       ) => Effect.Effect<ReadonlySet<string>, SqlError.SqlError>,
+      beforeDelete: (
+        refs: ReadonlyArray<DeletedCheckpointRef>,
+      ) => Effect.Effect<void, PlatformError>,
       afterDelete: (
         deleted: ReadonlyMap<string, ReadonlyArray<DeletedCheckpointRef>>,
       ) => Effect.Effect<ReadonlySet<string>, SqlError.SqlError | GitCommandError | PlatformError>,
@@ -2827,6 +2830,14 @@ const make = Effect.gen(function* () {
         const expired = yield* stillExpired(threadsOf(refs));
         const deletable = refs.filter((ref) => expired.has(ownerOf(ref.name)!));
         if (deletable.length === 0) return 0;
+        const batch: DeletedCheckpointRef[] = deletable.map((ref) => ({
+          store,
+          threadId: ownerOf(ref.name)!,
+          ref: ref.name,
+          oid: ref.oid,
+          symref: ref.symref,
+        }));
+        yield* beforeDelete(batch);
         // The listed value guards each delete, so a checkpoint written again since stays.
         yield* git.execute({
           operation: "StorageCleanup.deleteCheckpointRefs",
@@ -2838,11 +2849,10 @@ const make = Effect.gen(function* () {
             .join(""),
         });
         const deleted = new Map<string, DeletedCheckpointRef[]>();
-        for (const ref of deletable) {
-          const threadId = ownerOf(ref.name)!;
-          const refs = deleted.get(threadId) ?? [];
-          refs.push({ store, threadId, ref: ref.name, oid: ref.oid, symref: ref.symref });
-          deleted.set(threadId, refs);
+        for (const ref of batch) {
+          const threadRefs = deleted.get(ref.threadId) ?? [];
+          threadRefs.push(ref);
+          deleted.set(ref.threadId, threadRefs);
         }
         const reopened = yield* afterDelete(deleted);
         return deletable.filter((ref) => !reopened.has(ownerOf(ref.name)!)).length;
@@ -3071,7 +3081,7 @@ const make = Effect.gen(function* () {
     const incompleteRestores = new Set<string>();
     const initialPending = yield* readPendingRestores;
     let failedPending: DeletedCheckpointRef[] = [];
-    let heldExpiredPending: DeletedCheckpointRef[] = [];
+    let heldPending: DeletedCheckpointRef[] = [];
     let pendingNeedsSync = false;
     const mergePending = (
       existing: ReadonlyArray<DeletedCheckpointRef>,
@@ -3086,7 +3096,7 @@ const make = Effect.gen(function* () {
       nextHeld: ReadonlyArray<DeletedCheckpointRef>,
       nextFailed: ReadonlyArray<DeletedCheckpointRef>,
     ) => {
-      const combined = [...nextHeld, ...nextFailed];
+      const combined = mergePending(nextFailed, nextHeld);
       return (
         combined.length === 0
           ? fs.remove(pendingRestoresPath, { force: true })
@@ -3100,7 +3110,7 @@ const make = Effect.gen(function* () {
       ).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
-            heldExpiredPending = [...nextHeld];
+            heldPending = [...nextHeld];
             failedPending = [...nextFailed];
             pendingNeedsSync = false;
           }),
@@ -3129,7 +3139,7 @@ const make = Effect.gen(function* () {
         for (const ref of missing) incompleteRestores.add(ref.store);
         yield* writePending(nextHeld, missing);
       } else {
-        heldExpiredPending = nextHeld;
+        heldPending = nextHeld;
       }
     }
     const prefixesByThread = new Map<string, Set<string>>();
@@ -3189,46 +3199,51 @@ const make = Effect.gen(function* () {
       }
       return owners;
     });
-    const deletedByReopenable = new Map<string, DeletedCheckpointRef[]>();
-    const priorPendingRefs = new Set<DeletedCheckpointRef>(heldExpiredPending);
-    for (const ref of heldExpiredPending) {
-      const tracked = deletedByReopenable.get(ref.threadId) ?? [];
-      tracked.push(ref);
-      deletedByReopenable.set(ref.threadId, tracked);
-    }
+    const deletedThisSweep = new Set<string>();
     let refCount = 0;
+    const recordPendingBeforeDelete = Effect.fnUntraced(function* (
+      refs: ReadonlyArray<DeletedCheckpointRef>,
+    ) {
+      const heldThreads = new Set(heldPending.map((ref) => ref.threadId));
+      const tracked = refs.filter(
+        (ref) => reopenable.has(ref.threadId) || heldThreads.has(ref.threadId),
+      );
+      if (tracked.length === 0) return;
+      yield* writePending(mergePending(heldPending, tracked), failedPending);
+    });
     // After every batch and once more before any `gc`, a thread no longer expired gets back the refs
     // the sweep deleted: from every store if it is reopenable, else those of the batch.
     const restoreReopened = Effect.fnUntraced(function* (
       deleted: ReadonlyMap<string, ReadonlyArray<DeletedCheckpointRef>>,
     ) {
-      for (const [threadId, refs] of deleted) {
+      for (const refs of deleted.values()) {
         refCount += refs.length;
-        if (!reopenable.has(threadId) && !deletedByReopenable.has(threadId)) continue;
-        const tracked = deletedByReopenable.get(threadId) ?? [];
-        for (const ref of refs) tracked.push(ref);
-        deletedByReopenable.set(threadId, tracked);
+        for (const ref of refs) deletedThisSweep.add(`${ref.store}\0${ref.ref}`);
       }
-      const threadIds = [...new Set([...deleted.keys(), ...deletedByReopenable.keys()])];
+      const heldByThread = new Map<string, DeletedCheckpointRef[]>();
+      for (const ref of heldPending) {
+        const refs = heldByThread.get(ref.threadId) ?? [];
+        refs.push(ref);
+        heldByThread.set(ref.threadId, refs);
+      }
+      const threadIds = [...new Set([...deleted.keys(), ...heldByThread.keys()])];
       if (threadIds.length === 0) return new Set<string>();
       const expired = yield* stillExpired(threadIds);
       const reopened = new Set(threadIds.filter((threadId) => !expired.has(threadId)));
       if (reopened.size === 0) return reopened;
       const byStore = new Map<string, DeletedCheckpointRef[]>();
       for (const threadId of reopened) {
-        const seen = new Set<string>();
-        const allRefs = deletedByReopenable.get(threadId) ?? deleted.get(threadId) ?? [];
-        for (const ref of [...allRefs].reverse()) {
-          const key = `${ref.store}\0${ref.ref}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
+        const combined = mergePending(
+          heldByThread.get(threadId) ?? [],
+          deleted.get(threadId) ?? [],
+        );
+        for (const ref of combined) {
           const refs = byStore.get(ref.store) ?? [];
           refs.push(ref);
           byStore.set(ref.store, refs);
         }
       }
       const newlyMissing: DeletedCheckpointRef[] = [];
-      const missingByThread = new Map<string, DeletedCheckpointRef[]>();
       const restoredKeys = new Set<string>();
       for (const [store, refs] of byStore) {
         const missing = yield* restoreCheckpointRefs(store, refs).pipe(
@@ -3238,37 +3253,27 @@ const make = Effect.gen(function* () {
         );
         const missingSet = new Set(missing);
         for (const ref of refs) {
+          const key = `${ref.store}\0${ref.ref}`;
           if (missingSet.has(ref)) {
             incompleteRestores.add(ref.store);
             newlyMissing.push(ref);
-            const list = missingByThread.get(ref.threadId) ?? [];
-            list.push(ref);
-            missingByThread.set(ref.threadId, list);
           } else {
-            restoredKeys.add(`${ref.store}\0${ref.ref}`);
-            if (!priorPendingRefs.has(ref)) refCount -= 1;
+            restoredKeys.add(key);
+            if (deletedThisSweep.delete(key)) refCount -= 1;
           }
         }
       }
-      for (const threadId of reopened) {
-        const remaining = missingByThread.get(threadId);
-        if (remaining !== undefined && remaining.length > 0) {
-          deletedByReopenable.set(threadId, remaining);
-        } else {
-          deletedByReopenable.delete(threadId);
-        }
-      }
-      const heldBefore = heldExpiredPending.length;
-      heldExpiredPending = heldExpiredPending.filter(
-        (ref) => !restoredKeys.has(`${ref.store}\0${ref.ref}`),
+      const heldBefore = heldPending.length;
+      heldPending = mergePending(
+        heldPending.filter((ref) => !restoredKeys.has(`${ref.store}\0${ref.ref}`)),
+        newlyMissing,
       );
-      const nextHeld = heldExpiredPending.filter((ref) => !reopened.has(ref.threadId));
+      const nextHeld = heldPending.filter((ref) => !reopened.has(ref.threadId));
       const nextFailed =
         newlyMissing.length > 0 ? mergePending(failedPending, newlyMissing) : failedPending;
       if (newlyMissing.length > 0 || nextHeld.length !== heldBefore) {
         yield* writePending(nextHeld, nextFailed);
       }
-      for (const threadId of reopened) deletedByReopenable.delete(threadId);
       return reopened;
     });
     const pruneStore = Effect.fnUntraced(function* (
@@ -3276,7 +3281,13 @@ const make = Effect.gen(function* () {
       owners: ReadonlyMap<string, string>,
     ) {
       yield* CheckpointCaptureIndex.removeForScopes(fs, path, store, new Set(owners.keys()));
-      yield* deleteScopedCheckpointRefs(store, owners, stillExpired, restoreReopened);
+      yield* deleteScopedCheckpointRefs(
+        store,
+        owners,
+        stillExpired,
+        recordPendingBeforeDelete,
+        restoreReopened,
+      );
     });
     const visited = new Set<string>();
     for (const [commonDir, threadIds] of repositories) {
@@ -3329,7 +3340,7 @@ const make = Effect.gen(function* () {
     const settled = yield* restoreReopened(new Map()).pipe(
       Effect.andThen(
         Effect.suspend(() => {
-          if (heldExpiredPending.length === 0 && !pendingNeedsSync) return Effect.void;
+          if (heldPending.length === 0 && !pendingNeedsSync) return Effect.void;
           return writePending([], failedPending);
         }),
       ),
