@@ -58,6 +58,15 @@ checkpoint as pending, and command decisions still see the run as `waiting`, so 
 turns, rollback and restore line up behind the capture.
 
 Checkpoints use hidden Git refs so workspace snapshots never add commits to the user's branch.
+They live in a bare repository T3 owns per Git common directory (`checkpoint-repos/` in the state
+directory), never in the user's `.git`: it holds the refs and the objects only they reach, and
+borrows the rest through `objects/info/alternates` (see
+[checkpointShadowRepo.ts](../../apps/server/src/vcs/checkpointShadowRepo.ts)). Commands that run in
+the worktree reach checkpoint objects only through `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Server Git
+never runs `gc` on its own, so storage cleanup does for these repositories, and the user's `git gc`
+can still prune a borrowed object that only a checkpoint needs. Refs written before this stay in
+the user's repository, where checkpoints still read and delete them.
+
 Reverting a checkpoint must coordinate workspace state with the provider conversation: if the
 provider cannot roll back its conversation, reject the revert before touching the filesystem.
 
