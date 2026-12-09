@@ -10034,32 +10034,36 @@ it.layer(layerTest)("stale branch config removal", (it) => {
     }),
   );
 
-  it.effect("keeps the section of a branch recreated after the first branch check", () =>
+  it.effect.each([
+    { branch: "topic/stale", recreate: "branch --no-track topic/stale" },
+    { branch: "stale", recreate: "switch --orphan stale" },
+  ])("keeps the section of a branch that `git $recreate` makes before the rename", (probe) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
       const platform = yield* HostProcess.Platform;
-      const { cwd, config } = yield* repoWithStaleSection;
-      const before = yield* fs.readFileString(config);
-      let created: number | null | undefined;
-      const spawner = ChildProcessSpawner.make((command) =>
-        Effect.gen(function* () {
-          const handle = yield* delegate.spawn(command);
-          const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
-          if (
-            created !== undefined ||
-            !args.includes("show-ref") ||
-            !args.includes("refs/heads/stale")
-          )
-            return handle;
-          return ChildProcessSpawner.makeHandle({
-            ...handle,
-            exitCode: handle.exitCode.pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  created = NodeChildProcess.spawnSync(
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const entries = [
+        `branch.${probe.branch}.remote\norigin`,
+        `branch.${probe.branch}.merge\nrefs/heads/${probe.branch}`,
+      ];
+      for (const entry of entries) {
+        const [key = "", value = ""] = entry.split("\n");
+        yield* git(cwd, ["config", "--add", key, value]);
+      }
+      const config = NodePath.join(cwd, ".git", "config");
+      let recreated: number | null | undefined;
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.FileSystem.of({
+            ...fs,
+            rename: (from, to) =>
+              Effect.suspend(() => {
+                if (recreated === undefined && to === config)
+                  recreated = NodeChildProcess.spawnSync(
                     "git",
-                    ["-C", cwd, "branch", "--no-track", "stale"],
+                    ["-C", cwd, ...probe.recreate.split(" ")],
                     {
                       env: {
                         ...process.env,
@@ -10067,29 +10071,28 @@ it.layer(layerTest)("stale branch config removal", (it) => {
                       },
                     },
                   ).status;
-                }),
-              ),
-            ),
-          });
-        }),
-      );
-      const driver = yield* makeGitVcsDriverCore().pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                return fs.rename(from, to);
+              }),
+          }),
+        ),
         Effect.provide(layerServerConfig),
       );
 
-      assert.isFalse(
-        yield* driver.removeStaleBranchConfig({ cwd, branch: "stale", entries: staleEntries }),
-      );
-      assert.strictEqual(created, 0);
-      assert.strictEqual(yield* fs.readFileString(config), before);
+      assert.isFalse(yield* driver.removeStaleBranchConfig({ cwd, branch: probe.branch, entries }));
+      assert.strictEqual(recreated, 0);
+      const kept = yield* git(cwd, [
+        "config",
+        "-z",
+        "--get-regexp",
+        `^branch\\.${probe.branch}\\.`,
+      ]);
+      assert.deepStrictEqual(kept.split("\0").filter(Boolean), entries);
       assert.deepStrictEqual(
-        (yield* fs.readDirectory(NodePath.join(cwd, ".git"))).filter((entry) =>
-          entry.endsWith(".lock"),
+        (yield* fs.readDirectory(NodePath.join(cwd, ".git"))).filter(
+          (entry) => entry.endsWith(".lock") || entry.startsWith("t3-config-edit-"),
         ),
         [],
       );
-      assert.isFalse(yield* fs.exists(NodePath.join(cwd, ".git", "refs", "heads", "stale.lock")));
     }),
   );
 });

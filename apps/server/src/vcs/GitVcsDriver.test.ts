@@ -2687,6 +2687,52 @@ it.effect("captures, restores and diffs checkpoints of a blobless sparse clone",
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("lets gc prune an expired dirty checkpoint of a blobless sparse clone", () =>
+  Effect.gen(function* () {
+    const f = yield* makeShadowFixture();
+    yield* f.fs.makeDirectory(f.path.join(f.cwd, "in"));
+    yield* f.fs.makeDirectory(f.path.join(f.cwd, "out"));
+    yield* f.write("in/a.txt", "a\n");
+    yield* f.write("out/b.txt", "b\n");
+    yield* f.git(["add", "."]);
+    yield* f.git(["commit", "-m", "folders"]);
+    yield* f.git(["config", "uploadpack.allowFilter", "true"]);
+    const clone = f.path.join(f.path.dirname(f.cwd), "partial");
+    yield* f.git(["clone", "--quiet", "--filter=blob:none", "--sparse", `file://${f.cwd}`, clone]);
+    yield* f.git(["sparse-checkout", "set", "in"], clone);
+    const shadow = yield* checkpointRepositoryOf(f.driver, clone);
+    yield* f.write("in/a.txt", "dirty\n", clone);
+    yield* f.fs.makeDirectory(f.path.join(clone, "out"));
+    yield* f.write("out/new.txt", "beside a never-fetched file\n", clone);
+    const dirty = CheckpointRef.make("refs/t3/checkpoints/partial/0");
+    yield* f.driver.checkpoints.captureCheckpoint({ cwd: clone, checkpointRef: dirty });
+    const offline = (args: ReadonlyArray<string>) =>
+      f.driver.execute({
+        operation: "checkpoint-shadow-test",
+        cwd: shadow.repoDir,
+        args: [...CheckpointShadowRepo.gitDirArgs(shadow.repoDir), ...args],
+        env: { GIT_NO_LAZY_FETCH: "1" },
+        allowNonZeroExit: true,
+      });
+    yield* shadow.git(["gc", "--quiet", "--prune=now"]);
+    assert.deepStrictEqual(
+      yield* Effect.forEach([`${dirty}:in/a.txt`, `${dirty}:out/new.txt`], (spec) =>
+        offline(["cat-file", "-p", spec]).pipe(Effect.map((result) => result.stdout)),
+      ),
+      ["dirty\n", "beside a never-fetched file\n"],
+    );
+    const commit = (yield* shadow.git(["rev-parse", dirty])).stdout.trim();
+    const blob = (yield* shadow.git(["rev-parse", `${dirty}:in/a.txt`])).stdout.trim();
+
+    yield* shadow.git(["update-ref", "-d", dirty]);
+    yield* shadow.git(["gc", "--quiet", "--prune=now"]);
+    yield* shadow.git(["fsck", "--full"]);
+    for (const oid of [commit, blob]) {
+      assert.notStrictEqual((yield* offline(["cat-file", "-e", oid])).exitCode, 0);
+    }
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("keeps a SHA-256 repository's checkpoints in a SHA-256 shadow repository", () =>
   Effect.gen(function* () {
     const f = yield* makeShadowFixture(["--object-format=sha256"]);

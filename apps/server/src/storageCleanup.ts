@@ -150,6 +150,12 @@ const CHECKPOINT_PREFIXES_PER_QUERY = 64;
 // file, so larger pages mean fewer rewrites.
 const CHECKPOINT_REFS_PER_PAGE = 10_000;
 const CHECKPOINT_REF_FORMAT = "--format=%(refname)%00%(objectname)%00%(symref)";
+interface DeletedCheckpointRef {
+  readonly store: string;
+  readonly ref: string;
+  readonly oid: string;
+  readonly symref: string;
+}
 const BRANCH_LIST_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -2747,15 +2753,47 @@ const make = Effect.gen(function* () {
   });
 
   const reportRef = yield* SubscriptionRef.make<StorageCleanupReport | null>(null);
+  // `create` never overwrites a ref, and one written again since its delete fails the whole
+  // transaction, so the rest then go one at a time.
+  const restoreCheckpointRefs = Effect.fn("StorageCleanup.restoreCheckpointRefs")(function* (
+    store: string,
+    refs: ReadonlyArray<DeletedCheckpointRef>,
+  ) {
+    const create = (stdin: string) =>
+      git.execute({
+        operation: "StorageCleanup.restoreCheckpointRefs",
+        cwd: store,
+        args: [
+          ...CheckpointShadowRepo.gitDirArgs(store),
+          "update-ref",
+          "--no-deref",
+          "-z",
+          "--stdin",
+        ],
+        stdin,
+        allowNonZeroExit: true,
+      });
+    const command = (ref: DeletedCheckpointRef) =>
+      ref.symref === ""
+        ? `create ${ref.ref}\0${ref.oid}\0`
+        : `symref-create ${ref.ref}\0${ref.symref}\0`;
+    if ((yield* create(refs.map(command).join(""))).exitCode === 0) return refs.length;
+    let restored = 0;
+    for (const ref of refs) if ((yield* create(command(ref))).exitCode === 0) restored++;
+    return restored;
+  });
   const deleteScopedCheckpointRefs = Effect.fn("StorageCleanup.deleteScopedCheckpointRefs")(
     function* (
-      cwd: string,
-      gitDirArgs: ReadonlyArray<string>,
+      store: string,
       owners: ReadonlyMap<string, string>,
       stillExpired: (
         threadIds: ReadonlyArray<string>,
       ) => Effect.Effect<ReadonlySet<string>, SqlError.SqlError>,
+      afterDelete: (
+        deleted: ReadonlyMap<string, ReadonlyArray<DeletedCheckpointRef>>,
+      ) => Effect.Effect<ReadonlySet<string>, SqlError.SqlError | GitCommandError>,
     ) {
+      const gitDirArgs = CheckpointShadowRepo.gitDirArgs(store);
       const owned = [...owners.keys()];
       const ownerOf = (ref: string) => owners.get(ref.slice(0, ref.lastIndexOf("/") + 1));
       const ownedCheckpointRef = (line: string) => {
@@ -2769,16 +2807,8 @@ const make = Effect.gen(function* () {
       const threadsOf = (refs: ReadonlyArray<CheckpointRefEntry>) => [
         ...new Set(refs.map((ref) => ownerOf(ref.name)!)),
       ];
-      const updateRefs = (operation: string, stdin: string) =>
-        git.execute({
-          operation,
-          cwd,
-          // A symbolic checkpoint is changed itself, never its branch/tag target.
-          args: [...gitDirArgs, "update-ref", "--no-deref", "-z", "--stdin"],
-          stdin,
-        });
       // A thread reopened since the sweep selected it keeps its refs, so ask right before each
-      // delete, and again after it: one reopened in between gets its refs back before any `gc`.
+      // delete. One reopened after it gets them back from `afterDelete`.
       const deleteCheckpointRefBatch = Effect.fnUntraced(function* (
         refs: ReadonlyArray<CheckpointRefEntry>,
       ) {
@@ -2786,27 +2816,24 @@ const make = Effect.gen(function* () {
         const deletable = refs.filter((ref) => expired.has(ownerOf(ref.name)!));
         if (deletable.length === 0) return 0;
         // The listed value guards each delete, so a checkpoint written again since stays.
-        yield* updateRefs(
-          "StorageCleanup.deleteCheckpointRefs",
-          deletable
+        yield* git.execute({
+          operation: "StorageCleanup.deleteCheckpointRefs",
+          cwd: store,
+          // A symbolic checkpoint is changed itself, never its branch/tag target.
+          args: [...gitDirArgs, "update-ref", "--no-deref", "-z", "--stdin"],
+          stdin: deletable
             .map((ref) => `delete ${ref.name}\0${ref.symref === "" ? ref.oid : ""}\0`)
             .join(""),
-        );
-        const stillGone = yield* stillExpired(threadsOf(deletable));
-        const restored = deletable.filter((ref) => !stillGone.has(ownerOf(ref.name)!));
-        const direct = restored.filter((ref) => ref.symref === "");
-        if (direct.length > 0)
-          yield* updateRefs(
-            "StorageCleanup.restoreCheckpointRefs",
-            direct.map((ref) => `create ${ref.name}\0${ref.oid}\0`).join(""),
-          );
-        for (const ref of restored.filter((ref) => ref.symref !== ""))
-          yield* git.execute({
-            operation: "StorageCleanup.restoreCheckpointRefs",
-            cwd,
-            args: [...gitDirArgs, "symbolic-ref", ref.name, ref.symref],
-          });
-        return deletable.length - restored.length;
+        });
+        const deleted = new Map<string, DeletedCheckpointRef[]>();
+        for (const ref of deletable) {
+          const threadId = ownerOf(ref.name)!;
+          const refs = deleted.get(threadId) ?? [];
+          refs.push({ store, ref: ref.name, oid: ref.oid, symref: ref.symref });
+          deleted.set(threadId, refs);
+        }
+        const reopened = yield* afterDelete(deleted);
+        return deletable.filter((ref) => !reopened.has(ownerOf(ref.name)!)).length;
       });
       const streamRemainingCheckpointRefs = Effect.fnUntraced(function* (
         patterns: ReadonlyArray<string>,
@@ -2819,8 +2846,8 @@ const make = Effect.gen(function* () {
         };
         const streamed = yield* processRunner.run({
           command: "git",
-          args: ["-C", cwd, ...gitDirArgs, "for-each-ref", CHECKPOINT_REF_FORMAT, ...patterns],
-          cwd,
+          args: ["-C", store, ...gitDirArgs, "for-each-ref", CHECKPOINT_REF_FORMAT, ...patterns],
+          cwd: store,
           env: { GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
           outputMode: "truncate",
           maxOutputBytes: 1,
@@ -2840,19 +2867,16 @@ const make = Effect.gen(function* () {
           return yield* new GitCommandError({
             operation: "StorageCleanup.listCheckpointRefs",
             command: "git for-each-ref",
-            cwd,
+            cwd: store,
             detail: streamed.stderr.trim().split(/\r?\n/)[0]?.slice(0, 1000) || "command failed",
           });
         }
-        let deleted = 0;
         for (let offset = 0; offset < matching.length; offset += CHECKPOINT_REFS_PER_PAGE) {
-          deleted += yield* deleteCheckpointRefBatch(
+          yield* deleteCheckpointRefBatch(
             matching.slice(offset, offset + CHECKPOINT_REFS_PER_PAGE),
           );
         }
-        return deleted;
       });
-      let refCount = 0;
       for (let start = 0; start < owned.length; start += CHECKPOINT_PREFIXES_PER_QUERY) {
         const patterns = owned
           .slice(start, start + CHECKPOINT_PREFIXES_PER_QUERY)
@@ -2863,7 +2887,7 @@ const make = Effect.gen(function* () {
         while (true) {
           const result = yield* git.execute({
             operation: "StorageCleanup.listCheckpointRefs",
-            cwd,
+            cwd: store,
             args: [
               ...gitDirArgs,
               "for-each-ref",
@@ -2877,15 +2901,13 @@ const make = Effect.gen(function* () {
           if (listed.length === 0) break;
           const refs = listed.flatMap(ownedCheckpointRef);
           const deleted = refs.length > 0 ? yield* deleteCheckpointRefBatch(refs) : 0;
-          refCount += deleted;
           if (listed.length < CHECKPOINT_REFS_PER_PAGE) break;
           if (deleted < listed.length) {
-            refCount += yield* streamRemainingCheckpointRefs(patterns);
+            yield* streamRemainingCheckpointRefs(patterns);
             break;
           }
         }
       }
-      return refCount;
     },
   );
   const expiredCheckpointThreads = (
@@ -2895,6 +2917,7 @@ const make = Effect.gen(function* () {
   ) =>
     sql<{
       threadId: string;
+      deleted: number;
       worktreePath: string | null;
       workspaceRoot: string | null;
       scopeId: string | null;
@@ -2931,7 +2954,7 @@ const make = Effect.gen(function* () {
         JOIN retained_checkpoint_ancestry retained ON retained.thread_id = t.thread_id
         WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
       )
-      SELECT t.thread_id AS "threadId",
+      SELECT t.thread_id AS "threadId", t.deleted_at IS NOT NULL AS deleted,
         json_extract(t.payload_json, '$.worktreePath') AS "worktreePath",
         p.workspace_root AS "workspaceRoot", s.scope_id AS "scopeId",
         json_extract(s.payload_json, '$.cwd') AS cwd
@@ -2970,6 +2993,37 @@ const make = Effect.gen(function* () {
     }
     return found;
   });
+  // Git never prunes a promisor pack, even once no ref reaches it. When a partial clone's shadow
+  // holds no checkpoint, its packs lose that mark so `gc` can, except one written within the day
+  // by a capture that may not have published its ref yet.
+  const releasePromisorPacks = Effect.fn("StorageCleanup.releasePromisorPacks")(function* (
+    repoDir: string,
+    now: number,
+  ) {
+    const gitDirArgs = CheckpointShadowRepo.gitDirArgs(repoDir);
+    const partial = yield* git.execute({
+      operation: "StorageCleanup.maintainCheckpointRepository",
+      cwd: repoDir,
+      args: [...gitDirArgs, "config", "--get", "extensions.partialclone"],
+      allowNonZeroExit: true,
+    });
+    if (partial.exitCode !== 0) return;
+    const packDir = path.join(repoDir, "objects", "pack");
+    const marks = (yield* fs.readDirectory(packDir)).filter((entry) => entry.endsWith(".promisor"));
+    if (marks.length === 0) return;
+    const refs = yield* git.execute({
+      operation: "StorageCleanup.maintainCheckpointRepository",
+      cwd: repoDir,
+      args: [...gitDirArgs, "for-each-ref", "--count=1", "--format=%(refname)"],
+    });
+    if (refs.stdout.trim() !== "") return;
+    for (const mark of marks) {
+      const file = path.join(packDir, mark);
+      const { mtime } = yield* fs.stat(file);
+      if (Option.exists(mtime, (time) => time.getTime() < now - DAY_MS))
+        yield* fs.remove(file, { force: true });
+    }
+  });
   const cleanCheckpointRefs = Effect.fn("StorageCleanup.cleanCheckpointRefs")(function* (
     settledAfterDays: number | null,
     now: number,
@@ -2980,8 +3034,11 @@ const make = Effect.gen(function* () {
         : DateTime.formatIso(DateTime.makeUnsafe(now - settledAfterDays * DAY_MS));
     const nowIso = DateTime.formatIso(DateTime.makeUnsafe(now));
     const prefixesByThread = new Map<string, Set<string>>();
+    // Deleted threads never reopen, so the sweep keeps track of only the others' deleted refs.
+    const reopenable = new Set<string>();
     const targets = new Map<string, Set<string>>();
     for (const row of yield* expiredCheckpointThreads(settledCutoff, nowIso)) {
+      if (row.deleted === 0) reopenable.add(row.threadId);
       // Refs belong to threads this database deleted, archived or settled, never to ones it has no
       // row for: another T3 home can own refs in the same Git repository.
       const prefixes =
@@ -3036,24 +3093,48 @@ const make = Effect.gen(function* () {
       }
       return owners;
     });
+    const deletedByLiveThread = new Map<string, DeletedCheckpointRef[]>();
+    let refCount = 0;
+    // After every batch and once more before any `gc`, a thread reopened mid-sweep gets back the
+    // refs the sweep deleted from every store; a deleted fork ancestor it needs, those of the batch.
+    const restoreReopened = Effect.fnUntraced(function* (
+      deleted: ReadonlyMap<string, ReadonlyArray<DeletedCheckpointRef>>,
+    ) {
+      for (const [threadId, refs] of deleted) {
+        refCount += refs.length;
+        if (!reopenable.has(threadId)) continue;
+        const tracked = deletedByLiveThread.get(threadId) ?? [];
+        for (const ref of refs) tracked.push(ref);
+        deletedByLiveThread.set(threadId, tracked);
+      }
+      const threadIds = [...new Set([...deleted.keys(), ...deletedByLiveThread.keys()])];
+      if (threadIds.length === 0) return new Set<string>();
+      const expired = yield* stillExpired(threadIds);
+      const reopened = new Set(threadIds.filter((threadId) => !expired.has(threadId)));
+      const byStore = new Map<string, DeletedCheckpointRef[]>();
+      for (const threadId of reopened) {
+        for (const ref of deletedByLiveThread.get(threadId) ?? deleted.get(threadId) ?? []) {
+          const refs = byStore.get(ref.store) ?? [];
+          refs.push(ref);
+          byStore.set(ref.store, refs);
+        }
+      }
+      for (const [store, refs] of byStore) refCount -= yield* restoreCheckpointRefs(store, refs);
+      for (const threadId of reopened) deletedByLiveThread.delete(threadId);
+      return reopened;
+    });
     const pruneStore = Effect.fnUntraced(function* (
       store: string,
       owners: ReadonlyMap<string, string>,
     ) {
       yield* CheckpointCaptureIndex.removeForScopes(fs, path, store, new Set(owners.keys()));
-      return yield* deleteScopedCheckpointRefs(
-        store,
-        CheckpointShadowRepo.gitDirArgs(store),
-        owners,
-        stillExpired,
-      );
+      yield* deleteScopedCheckpointRefs(store, owners, stillExpired, restoreReopened);
     });
     const visited = new Set<string>();
     for (const [commonDir, threadIds] of repositories) {
       yield* Effect.gen(function* () {
         const owners = yield* ownersOf(threadIds);
         if (owners.size === 0) return;
-        let refCount = 0;
         // Git keeps the submodules a linked worktree initializes under that worktree's own Git dir.
         const submodules = [
           ...(yield* gitDirsUnder(path.join(commonDir, "modules"))),
@@ -3075,10 +3156,8 @@ const make = Effect.gen(function* () {
           const stores = (yield* fs.exists(path.join(shadow.repoDir, "HEAD")))
             ? [gitDir, shadow.repoDir]
             : [gitDir];
-          for (const store of stores) refCount += yield* pruneStore(store, owners);
+          for (const store of stores) yield* pruneStore(store, owners);
         }
-        if (refCount > 0)
-          yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount });
       }).pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
@@ -3086,22 +3165,32 @@ const make = Effect.gen(function* () {
     // Shadows of moved or deleted repositories, and of submodules in a removed linked worktree,
     // are reachable only from here. They and every expired thread belong to this T3 home alone.
     const owners = yield* ownersOf(new Set(prefixesByThread.keys()));
-    for (const entry of yield* fs
+    const shadows = (yield* fs
       .readDirectory(config.checkpointReposDir)
-      .pipe(Effect.orElseSucceed((): string[] => []))) {
-      if (!entry.endsWith(".git")) continue;
-      const repoDir = path.join(config.checkpointReposDir, entry);
-      if (owners.size > 0 && !visited.has(repoDir))
-        yield* Effect.gen(function* () {
-          if (!(yield* fs.exists(path.join(repoDir, "HEAD")))) return;
-          const refCount = yield* pruneStore(repoDir, owners);
-          if (refCount > 0)
-            yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount });
-        }).pipe(
-          Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
-        );
-      yield* git
-        .execute({
+      .pipe(Effect.orElseSucceed((): string[] => [])))
+      .filter((entry) => entry.endsWith(".git"))
+      .map((entry) => path.join(config.checkpointReposDir, entry));
+    for (const repoDir of shadows) {
+      if (owners.size === 0 || visited.has(repoDir)) continue;
+      yield* Effect.gen(function* () {
+        if (yield* fs.exists(path.join(repoDir, "HEAD"))) yield* pruneStore(repoDir, owners);
+      }).pipe(
+        Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
+      );
+    }
+    const settled = yield* restoreReopened(new Map()).pipe(
+      Effect.as(true),
+      Effect.catch((cause) =>
+        Effect.logWarning("checkpoint ref restore failed", { cause }).pipe(Effect.as(false)),
+      ),
+    );
+    if (refCount > 0)
+      yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount });
+    if (!settled) return;
+    for (const repoDir of shadows) {
+      yield* Effect.gen(function* () {
+        yield* releasePromisorPacks(repoDir, now);
+        yield* git.execute({
           operation: "StorageCleanup.maintainCheckpointRepository",
           cwd: repoDir,
           args: [
@@ -3115,12 +3204,12 @@ const make = Effect.gen(function* () {
             "--quiet",
           ],
           timeoutMs: 10 * 60_000,
-        })
-        .pipe(
-          Effect.catch((cause) =>
-            Effect.logWarning("checkpoint repository maintenance failed", { cause }),
-          ),
-        );
+        });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("checkpoint repository maintenance failed", { cause }),
+        ),
+      );
     }
   });
   // Git keeps a branch's config section when it cannot lock the config to delete it, and other

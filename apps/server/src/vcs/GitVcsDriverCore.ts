@@ -9808,103 +9808,108 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           worktrees.stdout.split("\n").includes(`branch refs/heads/${input.branch}`)
         );
       });
+      const sectionPattern = `^branch\\.${input.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[^.]+$`;
       return yield* withSharedConfigLock(
         input.cwd,
         Effect.gen(function* () {
-          const commonDir = yield* resolveGitCommonDir(input.cwd);
           const config = yield* fileSystem
-            .realPath(path.join(commonDir, "config"))
+            .realPath(path.join(yield* resolveGitCommonDir(input.cwd), "config"))
             .pipe(Effect.mapError(configFailed));
           const { mode } = yield* fileSystem.stat(config).pipe(Effect.mapError(configFailed));
           // Git's own config lock, so an external `git config` cannot edit the section meanwhile.
           const lock = `${config}.lock`;
-          // `git branch` takes only the ref's lock, which it retries for 100 ms by default.
-          const ref = path.join(commonDir, "refs", "heads", input.branch);
-          const refLock = `${ref}.lock`;
           const scratch = path.join(
             path.dirname(config),
             `t3-config-edit-${yield* random.uuidV4()}`,
           );
-          let locked = false;
-          let refLocked = false;
-          let renamed = false;
-          return yield* Effect.gen(function* () {
-            const staged = yield* Effect.scoped(
-              Effect.gen(function* () {
-                const file = yield* fileSystem.open(lock, { flag: "wx" }).pipe(
-                  Effect.catchIf(
-                    (cause) => cause.reason._tag === "AlreadyExists",
-                    () => Effect.succeed(null),
-                  ),
-                  Effect.mapError(configFailed),
-                );
-                if (file === null) return false;
-                locked = true;
-                if (yield* branchInUse) return false;
-                const current = yield* run([
-                  "config",
-                  "--file",
-                  config,
-                  "-z",
-                  "--get-regexp",
-                  `^branch\\.${input.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[^.]+$`,
-                ]);
-                if (current.stdout !== input.entries.map((entry) => `${entry}\0`).join(""))
-                  return false;
-                yield* fileSystem.copyFile(config, scratch).pipe(Effect.mapError(configFailed));
-                const removed = yield* run([
+          const section = run(["config", "--file", config, "-z", "--get-regexp", sectionPattern]);
+          const rewrite = Effect.fnUntraced(function* (
+            retries: number,
+            edit: Effect.Effect<boolean, GitCommandError>,
+          ) {
+            let locked = false;
+            return yield* Effect.gen(function* () {
+              const staged = yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const file = yield* fileSystem.open(lock, { flag: "wx" }).pipe(
+                    Effect.retry({
+                      while: (cause) => cause.reason._tag === "AlreadyExists",
+                      times: retries,
+                      schedule: Schedule.spaced("10 millis"),
+                    }),
+                    Effect.catchIf(
+                      (cause) => cause.reason._tag === "AlreadyExists",
+                      () => Effect.succeed(null),
+                    ),
+                    Effect.mapError(configFailed),
+                  );
+                  if (file === null) return false;
+                  locked = true;
+                  yield* fileSystem.copyFile(config, scratch).pipe(Effect.mapError(configFailed));
+                  if (!(yield* edit)) return false;
+                  yield* Effect.gen(function* () {
+                    yield* file.writeAll(yield* fileSystem.readFile(scratch));
+                    yield* file.sync;
+                  }).pipe(Effect.mapError(configFailed));
+                  return true;
+                }),
+              );
+              if (!staged) return false;
+              yield* fileSystem.chmod(lock, mode & 0o7777).pipe(Effect.mapError(configFailed));
+              yield* fileSystem.rename(lock, config).pipe(Effect.mapError(configFailed));
+              locked = false;
+              return true;
+            }).pipe(
+              Effect.ensuring(
+                Effect.suspend(() =>
+                  Effect.all([
+                    fileSystem.remove(scratch, { force: true }),
+                    locked ? fileSystem.remove(lock, { force: true }) : Effect.void,
+                  ]).pipe(Effect.ignore),
+                ),
+              ),
+            );
+          });
+          const removed = yield* rewrite(
+            0,
+            Effect.gen(function* () {
+              if (yield* branchInUse) return false;
+              if ((yield* section).stdout !== input.entries.map((entry) => `${entry}\0`).join(""))
+                return false;
+              const result = yield* run([
+                "config",
+                "--file",
+                scratch,
+                "--remove-section",
+                `branch.${input.branch}`,
+              ]);
+              return result.exitCode === 0;
+            }),
+          );
+          if (!removed) return false;
+          // `git branch` and `git switch --orphan` never take the config lock, so either may have
+          // recreated the branch until the rename landed. Its section then goes back.
+          if (!(yield* branchInUse)) return true;
+          yield* rewrite(
+            24,
+            Effect.gen(function* () {
+              if ((yield* section).stdout !== "") return false;
+              for (const entry of input.entries) {
+                const newline = entry.indexOf("\n");
+                const added = yield* run([
                   "config",
                   "--file",
                   scratch,
-                  "--remove-section",
-                  `branch.${input.branch}`,
+                  "--add",
+                  newline === -1 ? entry : entry.slice(0, newline),
+                  newline === -1 ? "true" : entry.slice(newline + 1),
                 ]);
-                if (removed.exitCode !== 0) return false;
-                yield* Effect.gen(function* () {
-                  yield* file.writeAll(yield* fileSystem.readFile(scratch));
-                  yield* file.sync;
-                }).pipe(Effect.mapError(configFailed));
-                return true;
-              }),
-            );
-            if (!staged) return false;
-            yield* fileSystem.chmod(lock, mode & 0o7777).pipe(Effect.mapError(configFailed));
-            const refsDir = yield* fileSystem.stat(path.dirname(ref)).pipe(Effect.option);
-            if (Option.isSome(refsDir) && refsDir.value.type === "Directory") {
-              const acquired = yield* fileSystem
-                .writeFile(refLock, new Uint8Array(), { flag: "wx" })
-                .pipe(
-                  Effect.tap(() =>
-                    Effect.sync(() => {
-                      refLocked = true;
-                    }),
-                  ),
-                  Effect.as(true),
-                  Effect.catchIf(
-                    (cause) => cause.reason._tag === "AlreadyExists",
-                    () => Effect.succeed(false),
-                  ),
-                  Effect.mapError(configFailed),
-                  Effect.uninterruptible,
-                );
-              if (!acquired) return false;
-            }
-            // The branch may have been created since the first check; now it cannot be.
-            if (yield* branchInUse) return false;
-            yield* fileSystem.rename(lock, config).pipe(Effect.mapError(configFailed));
-            renamed = true;
-            return true;
-          }).pipe(
-            Effect.ensuring(
-              Effect.suspend(() =>
-                Effect.all([
-                  fileSystem.remove(scratch, { force: true }),
-                  locked && !renamed ? fileSystem.remove(lock, { force: true }) : Effect.void,
-                  refLocked ? fileSystem.remove(refLock, { force: true }) : Effect.void,
-                ]).pipe(Effect.ignore),
-              ),
-            ),
+                if (added.exitCode !== 0) return false;
+              }
+              return true;
+            }),
           );
+          return false;
         }),
       );
     });

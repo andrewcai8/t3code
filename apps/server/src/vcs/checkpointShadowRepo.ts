@@ -274,6 +274,68 @@ export const make = (options: {
           args: [...gitDirArgs(repo.repoDir), ...args],
           ...input,
         });
+      const pack = (objects: Iterable<string>) =>
+        run(
+          [
+            ...durableWrite,
+            "-c",
+            "pack.compression=1",
+            "pack-objects",
+            "--window=0",
+            "--depth=0",
+            "-q",
+            path.join(repo.objectsDir, "pack", "pack"),
+          ],
+          { env: borrowing, stdin: `${[...objects].join("\n")}\n` },
+        ).pipe(Effect.map((packed) => packed.stdout.trim()));
+      const listObjects = (args: ReadonlyArray<string>, stdin: string, env = borrowing) =>
+        run(args, {
+          env,
+          stdin,
+          maxOutputBytes: OBJECT_LIST_MAX_OUTPUT_BYTES,
+          outputMode: "error",
+        }).pipe(Effect.map((result) => result.stdout));
+      // Git keeps an object a promisor pack names only while some promisor pack holds it, so
+      // the trees naming a never-fetched object take everything under them along. The rest stays
+      // in ordinary packs, which `git gc` prunes once no checkpoint reaches it.
+      const promisorObjects = Effect.fnUntraced(function* (
+        candidates: ReadonlySet<string>,
+        promised: ReadonlySet<string>,
+      ) {
+        const trees = (yield* listObjects(
+          ["cat-file", "--batch-check=%(objecttype) %(objectname)"],
+          `${[...candidates].join("\n")}\n`,
+        ))
+          .split("\n")
+          .filter((line) => line.startsWith("tree "))
+          .map((line) => line.slice("tree ".length));
+        const empty = [...EMPTY_TREES].find((oid) => oid.length === trees[0]?.length);
+        if (empty === undefined) return new Set<string>();
+        // Each line diffs a tree against the empty one: its own entries, without reading below.
+        const entries = yield* listObjects(
+          ["diff-tree", "-z", "--stdin"],
+          trees.map((tree) => `${empty} ${tree}\n`).join(""),
+          { ...borrowing, GIT_NO_LAZY_FETCH: "1" },
+        );
+        const naming = new Set<string>();
+        let tree = "";
+        for (const [, header, entry] of entries.matchAll(
+          /[0-9a-f]+ ([0-9a-f]+)\n|:\S+ \S+ \S+ (\S+) \S+\0[^\0]*\0/g,
+        )) {
+          if (header !== undefined) tree = header;
+          else if (promised.has(entry!)) naming.add(tree);
+        }
+        if (naming.size === 0) return naming;
+        return new Set(
+          (yield* listObjects(
+            ["rev-list", "--objects", "--missing=print", "--stdin"],
+            `${[...naming].join("\n")}\n`,
+          ))
+            .split("\n")
+            .filter((line) => line !== "" && !line.startsWith("?"))
+            .map((line) => line.split(" ", 1)[0]!),
+        );
+      });
       const lineage = (yield* run(
         ["rev-list", "--no-walk=unsorted", "--format=%H %P", commit, `${commit}^@`],
         { env: borrowing },
@@ -314,9 +376,9 @@ export const make = (options: {
           continue;
         }
         const candidates = new Set([commit, ...parents]);
-        let promised = false;
+        const promised = new Set<string>();
         for (const line of listed.stdout.split("\n")) {
-          if (line.startsWith("?")) promised = true;
+          if (line.startsWith("?")) promised.add(line.slice(1));
           else if (line !== "") candidates.add(line.split(" ", 1)[0]!);
         }
         // Without alternates, so only objects the shadow holds itself count as present. A shadow
@@ -343,36 +405,22 @@ export const make = (options: {
             stdin: "",
           });
         }
-        // Trees naming never-fetched blobs go into a promisor pack even when the shadow holds them.
-        const copied = promised
-          ? [...candidates]
-          : [...candidates].filter((oid) => missing.has(oid));
-        if (copied.length > 0) {
-          if (promised) yield* markPartialClone(repo, operation);
-          const packed = yield* run(
-            [
-              ...durableWrite,
-              "-c",
-              "pack.compression=1",
-              "pack-objects",
-              "--window=0",
-              "--depth=0",
-              "-q",
-              path.join(repo.objectsDir, "pack", "pack"),
-            ],
-            { env: borrowing, stdin: `${copied.join("\n")}\n` },
+        // A promisor pack takes these even when the shadow already holds them in an ordinary one.
+        const promisor =
+          promised.size === 0 ? new Set<string>() : yield* promisorObjects(candidates, promised);
+        if (promisor.size > 0) {
+          yield* markPartialClone(repo, operation);
+          const marker = path.join(
+            repo.objectsDir,
+            "pack",
+            `pack-${yield* pack(promisor)}.promisor`,
           );
-          if (promised) {
-            const marker = path.join(
-              repo.objectsDir,
-              "pack",
-              `pack-${packed.stdout.trim()}.promisor`,
-            );
-            yield* Effect.scoped(
-              Effect.flatMap(fileSystem.open(marker, { flag: "w" }), (file) => file.sync),
-            );
-          }
+          yield* Effect.scoped(
+            Effect.flatMap(fileSystem.open(marker, { flag: "w" }), (file) => file.sync),
+          );
         }
+        const copied = [...candidates].filter((oid) => missing.has(oid) && !promisor.has(oid));
+        if (copied.length > 0) yield* pack(copied);
         const boundary = parents.filter((parent) =>
           (parentsOf.get(parent) ?? []).some(
             (grandparent) => missing.has(grandparent) && !candidates.has(grandparent),
