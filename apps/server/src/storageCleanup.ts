@@ -153,6 +153,7 @@ const CHECKPOINT_PREFIXES_PER_QUERY = 64;
 const CHECKPOINT_REFS_PER_PAGE = 10_000;
 const CHECKPOINT_REF_FORMAT = "--format=%(refname)%00%(objectname)%00%(symref)";
 const CHECKPOINT_HOLD_PREFIX = "refs/t3-hold";
+const CHECKPOINT_SYMREF_HOLD_PREFIX = "refs/t3-hold-sym";
 interface HeldCheckpointRef {
   readonly holdRef: string;
   readonly threadId: string;
@@ -2833,6 +2834,25 @@ const make = Effect.gen(function* () {
     }
     return remaining;
   });
+  const makeSymrefHoldTag = Effect.fn("StorageCleanup.makeSymrefHoldTag")(function* (
+    store: string,
+    oid: string,
+    symref: string,
+  ) {
+    const gitDirArgs = CheckpointShadowRepo.gitDirArgs(store);
+    const type = (yield* git.execute({
+      operation: "StorageCleanup.makeSymrefHoldTag",
+      cwd: store,
+      args: [...gitDirArgs, "cat-file", "-t", oid],
+    })).stdout.trim();
+    const tag = yield* git.execute({
+      operation: "StorageCleanup.makeSymrefHoldTag",
+      cwd: store,
+      args: [...gitDirArgs, "mktag"],
+      stdin: `object ${oid}\ntype ${type}\ntag t3-hold\ntagger T3 Cleanup <cleanup@t3.local> 0 +0000\n\n${symref}\n`,
+    });
+    return tag.stdout.trim();
+  });
   const deleteScopedCheckpointRefs = Effect.fn("StorageCleanup.deleteScopedCheckpointRefs")(
     function* (
       store: string,
@@ -2893,11 +2913,16 @@ const make = Effect.gen(function* () {
             if (hold.replace !== undefined) {
               commands.push(dropHoldCommand(hold.replace));
             }
-            commands.push(
-              ref.symref === ""
-                ? `update ${hold.holdRef}\0${ref.oid}\0\0delete ${ref.name}\0${ref.oid}\0`
-                : `update ${hold.holdRef}\0${ref.oid}\0\0symref-delete ${ref.name}\0${ref.symref}\0`,
-            );
+            if (ref.symref === "") {
+              commands.push(
+                `update ${hold.holdRef}\0${ref.oid}\0\0delete ${ref.name}\0${ref.oid}\0`,
+              );
+            } else {
+              const tagOid = yield* makeSymrefHoldTag(store, ref.oid, ref.symref);
+              commands.push(
+                `update ${hold.holdRef}\0${tagOid}\0\0symref-delete ${ref.name}\0${ref.symref}\0`,
+              );
+            }
           } else {
             commands.push(
               ref.symref === ""
@@ -3157,44 +3182,29 @@ const make = Effect.gen(function* () {
       yield* digest.digest(Digest.sha256, new TextEncoder().encode(checkpointReposRealDir)),
     ).slice(0, 16);
     const holdPrefix = `${CHECKPOINT_HOLD_PREFIX}/${homeKey}/`;
-    const encodeHoldRef = (threadId: string, ref: string, symref: string) => {
-      const suffix = ref.slice("refs/t3/".length);
-      const prefix = `${holdPrefix}${Base64Url.encode(threadId)}`;
-      if (symref === "") return `${prefix}/ref/${suffix}`;
-      const encoded = Base64Url.encode(symref);
-      const chunks: string[] = [];
-      for (let i = 0; i < encoded.length; i += 120) chunks.push(encoded.slice(i, i + 120));
-      return `${prefix}/sym/${chunks.length}/${chunks.join("/")}/${suffix}`;
-    };
-    const parseHoldRef = (line: string): HeldCheckpointRef | null => {
-      const [holdRef = "", oid = ""] = line.split("\0");
-      if (!holdRef.startsWith(holdPrefix)) return null;
-      const parts = holdRef.slice(holdPrefix.length).split("/");
-      const encodedThreadId = parts[0];
-      const kind = parts[1];
-      if (!encodedThreadId || !kind) return null;
-      const threadId = Base64Url.decodeString(encodedThreadId);
+    const symrefHoldPrefix = `${CHECKPOINT_SYMREF_HOLD_PREFIX}/${homeKey}/`;
+    const encodeHoldRef = (threadId: string, ref: string, symref: string) =>
+      `${symref === "" ? holdPrefix : symrefHoldPrefix}${Base64Url.encode(threadId)}/${ref.slice("refs/t3/".length)}`;
+    const parseHoldRef = (
+      prefix: string,
+      line: string,
+      isSymref: boolean,
+    ): HeldCheckpointRef | null => {
+      const [holdRef = "", oid = "", symref = ""] = line.split("\0");
+      if (!holdRef.startsWith(prefix)) return null;
+      const rest = holdRef.slice(prefix.length);
+      const slash = rest.indexOf("/");
+      if (slash <= 0 || slash === rest.length - 1) return null;
+      const threadId = Base64Url.decodeString(rest.slice(0, slash));
       if (Result.isFailure(threadId)) return null;
-      if (kind === "ref") {
-        const suffix = parts.slice(2).join("/");
-        if (suffix === "") return null;
-        return { holdRef, threadId: threadId.success, ref: `refs/t3/${suffix}`, oid, symref: "" };
-      }
-      if (kind !== "sym") return null;
-      const countText = parts[2] ?? "";
-      if (!/^[1-9]\d*$/.test(countText)) return null;
-      const count = Number(countText);
-      const encodedSymref = parts.slice(3, 3 + count).join("");
-      const suffix = parts.slice(3 + count).join("/");
-      if (parts.length <= 3 + count || encodedSymref === "" || suffix === "") return null;
-      const symref = Base64Url.decodeString(encodedSymref);
-      if (Result.isFailure(symref)) return null;
+      const target = isSymref ? symref.replace(/\r$/, "") : "";
+      if (isSymref && target === "") return null;
       return {
         holdRef,
         threadId: threadId.success,
-        ref: `refs/t3/${suffix}`,
+        ref: `refs/t3/${rest.slice(slash + 1)}`,
         oid,
-        symref: symref.success,
+        symref: target,
       };
     };
     const listHeldCheckpointRefs = Effect.fnUntraced(function* (
@@ -3203,27 +3213,32 @@ const make = Effect.gen(function* () {
     ) {
       if (!(yield* fs.exists(path.join(store, "HEAD")))) return [] as HeldCheckpointRef[];
       const gitDirArgs = CheckpointShadowRepo.gitDirArgs(store);
-      const patterns =
-        threadIds === undefined
-          ? [holdPrefix.slice(0, -1)]
-          : [...threadIds].map((threadId) => `${holdPrefix}${Base64Url.encode(threadId)}`);
       const holds: HeldCheckpointRef[] = [];
-      for (let start = 0; start < patterns.length; start += CHECKPOINT_PREFIXES_PER_QUERY) {
-        const result = yield* git.execute({
-          operation: "StorageCleanup.listHeldCheckpointRefs",
-          cwd: store,
-          args: [
-            ...gitDirArgs,
-            "for-each-ref",
-            CHECKPOINT_REF_FORMAT,
-            ...patterns.slice(start, start + CHECKPOINT_PREFIXES_PER_QUERY),
-          ],
-          maxOutputBytes: 64 * 1024 * 1024,
-        });
-        for (const line of result.stdout.split("\n")) {
-          if (line === "") continue;
-          const parsed = parseHoldRef(line);
-          if (parsed !== null) holds.push(parsed);
+      for (const [prefix, format, isSymref] of [
+        [holdPrefix, "--format=%(refname)%00%(objectname)", false],
+        [symrefHoldPrefix, "--format=%(refname)%00%(objectname)%00%(contents:lines=1)", true],
+      ] as const) {
+        const patterns =
+          threadIds === undefined
+            ? [prefix.slice(0, -1)]
+            : [...threadIds].map((threadId) => `${prefix}${Base64Url.encode(threadId)}`);
+        for (let start = 0; start < patterns.length; start += CHECKPOINT_PREFIXES_PER_QUERY) {
+          const result = yield* git.execute({
+            operation: "StorageCleanup.listHeldCheckpointRefs",
+            cwd: store,
+            args: [
+              ...gitDirArgs,
+              "for-each-ref",
+              format,
+              ...patterns.slice(start, start + CHECKPOINT_PREFIXES_PER_QUERY),
+            ],
+            maxOutputBytes: 64 * 1024 * 1024,
+          });
+          for (const line of result.stdout.split("\n")) {
+            if (line === "") continue;
+            const parsed = parseHoldRef(prefix, line, isSymref);
+            if (parsed !== null) holds.push(parsed);
+          }
         }
       }
       return holds;

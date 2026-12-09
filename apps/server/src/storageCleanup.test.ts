@@ -2170,9 +2170,65 @@ describe("checkpoint ref cleanup", () => {
               return found;
             });
           expect(yield* collectFiles(`${repo}/.git/refs/t3-hold`)).toEqual([]);
+          expect(yield* collectFiles(`${repo}/.git/refs/t3-hold-sym`)).toEqual([]);
           expect(yield* collectFiles(`${shadow.repoDir}/refs/t3-hold`)).toEqual([]);
+          expect(yield* collectFiles(`${shadow.repoDir}/refs/t3-hold-sym`)).toEqual([]);
         }).pipe(Effect.provide(Sqlite.layerMemory)),
       ),
+  );
+
+  it.live("stages, restores, and expires symbolic checkpoints with long targets", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+        const { service, sql, repo, command, shadow, addThread, addShadowRefs } = fixture;
+        const expired = yield* addThread("expired", {
+          updatedDaysAgo: 30,
+          archived: true,
+          legacyOnly: true,
+        });
+        const reopened = yield* addThread("reopened", {
+          updatedDaysAgo: 30,
+          archived: true,
+          legacyOnly: true,
+        });
+        for (const ref of [...expired, ...reopened]) {
+          yield* command(repo, ["update-ref", "-d", ref]);
+        }
+        yield* addShadowRefs([...expired, ...reopened]);
+        const shadowGit = (args: string[]) =>
+          command(shadow.repoDir, [`--git-dir=${shadow.repoDir}`, ...args]).pipe(
+            Effect.map((result) => result.stdout.trim()),
+          );
+        const head = yield* shadowGit(["rev-parse", expired[0]!]);
+        const longTarget = `refs/heads/${Array.from({ length: 20 }, () => "a".repeat(150)).join("/")}`;
+        yield* shadowGit(["update-ref", longTarget, head]);
+        const expiredSym = legacyCheckpointRef("expired", 1);
+        const reopenedSym = legacyCheckpointRef("reopened", 1);
+        yield* shadowGit(["symbolic-ref", expiredSym, longTarget]);
+        yield* shadowGit(["symbolic-ref", reopenedSym, longTarget]);
+        fixture.afterGit(
+          (input) =>
+            input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+            input.cwd === shadow.repoDir,
+          sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`.pipe(
+            Effect.asVoid,
+            Effect.orDie,
+          ),
+        );
+        yield* service.runNow;
+        expect(yield* fixture.listShadowRefs()).toEqual([reopened[0]!, reopenedSym].toSorted());
+        expect(yield* shadowGit(["symbolic-ref", reopenedSym])).toBe(longTarget);
+        expect(
+          yield* shadowGit([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/t3-hold/",
+            "refs/t3-hold-sym/",
+          ]),
+        ).toBe("");
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
   );
 
   it.live(
