@@ -2036,6 +2036,146 @@ describe("checkpoint ref cleanup", () => {
   );
 
   it.live(
+    "recovers a locked legacy checkpoint in a separate worktree repo after a service restart",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+          const { service, restartService, sql, fs, command, addThread } = fixture;
+          const separateRepo = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "separate-worktree-repo-" }),
+          );
+          yield* command(separateRepo, ["init", "-b", "main"]);
+          yield* command(separateRepo, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(separateRepo, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${separateRepo}/file.txt`, "separate\n");
+          yield* command(separateRepo, ["add", "."]);
+          yield* command(separateRepo, ["commit", "-m", "initial"]);
+          const reopened = yield* addThread("reopened", {
+            updatedDaysAgo: 30,
+            archived: true,
+            legacyOnly: true,
+          });
+          yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${JSON.stringify({ worktreePath: separateRepo, forkedFrom: null, settledAt: null, pinnedAt: null, snoozedUntil: null })} WHERE thread_id = 'reopened'`;
+          const blocked = reopened[0]!;
+          const head = (yield* command(separateRepo, ["rev-parse", "HEAD"])).stdout.trim();
+          const only = (yield* command(separateRepo, [
+            "commit-tree",
+            `${head}^{tree}`,
+            "-p",
+            head,
+            "-m",
+            "only",
+          ])).stdout.trim();
+          yield* command(separateRepo, ["update-ref", blocked, only]);
+          const lock = `${separateRepo}/.git/${blocked}.lock`;
+          fixture.afterGit(
+            (input) =>
+              input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+              input.cwd === `${separateRepo}/.git`,
+            Effect.all([
+              sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`,
+              fs.makeDirectory(lock.slice(0, lock.lastIndexOf("/")), { recursive: true }),
+              fs.writeFileString(lock, ""),
+            ]).pipe(Effect.asVoid, Effect.orDie),
+          );
+          yield* service.runNow;
+          expect(
+            (yield* command(separateRepo, [
+              "for-each-ref",
+              "--format=%(refname)",
+              "refs/t3/",
+            ])).stdout.trim(),
+          ).toBe("");
+
+          yield* fs.remove(lock);
+          const restarted = yield* restartService();
+          yield* restarted.runNow;
+          expect(
+            (yield* command(separateRepo, [
+              "for-each-ref",
+              "--format=%(refname)",
+              "refs/t3/",
+            ])).stdout.trim(),
+          ).toBe(blocked);
+          expect((yield* command(separateRepo, ["rev-parse", blocked])).stdout.trim()).toBe(only);
+          expect(
+            (yield* command(separateRepo, [
+              "for-each-ref",
+              "--format=%(refname)",
+              "refs/t3-hold/",
+            ])).stdout.trim(),
+          ).toBe("");
+        }).pipe(Effect.provide(Sqlite.layerMemory)),
+      ),
+  );
+
+  it.live(
+    "restores and drops symbolic checkpoint holds whose target checkpoints are staged too",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+          const { service, sql, fs, repo, command, shadow, addThread, addShadowRefs } = fixture;
+          const reopened = yield* addThread("reopened", {
+            updatedDaysAgo: 30,
+            archived: true,
+            legacyOnly: true,
+          });
+          const expired = yield* addThread("expired", {
+            updatedDaysAgo: 30,
+            archived: true,
+            legacyOnly: true,
+          });
+          yield* command(repo, ["update-ref", "-d", expired[0]!]);
+          const reopenedSym = legacyCheckpointRef("reopened", 1);
+          const expiredSym = legacyCheckpointRef("expired", 1);
+          yield* command(repo, ["symbolic-ref", reopenedSym, reopened[0]!]);
+          yield* addShadowRefs(expired);
+          const shadowGit = (args: string[]) =>
+            command(shadow.repoDir, [`--git-dir=${shadow.repoDir}`, ...args]).pipe(
+              Effect.map((result) => result.stdout.trim()),
+            );
+          yield* shadowGit(["symbolic-ref", expiredSym, expired[0]!]);
+          fixture.afterGit(
+            (input) =>
+              input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+              input.cwd === shadow.repoDir,
+            sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`.pipe(
+              Effect.asVoid,
+              Effect.orDie,
+            ),
+          );
+          yield* service.runNow;
+          expect(yield* fixture.listRefs()).toEqual([reopened[0]!, reopenedSym].toSorted());
+          expect((yield* command(repo, ["symbolic-ref", reopenedSym])).stdout.trim()).toBe(
+            reopened[0]!,
+          );
+          expect(yield* fixture.listShadowRefs()).toEqual([]);
+          const collectFiles = (dir: string): Effect.Effect<string[]> =>
+            Effect.gen(function* () {
+              const entries = yield* fs
+                .readDirectory(dir)
+                .pipe(Effect.orElseSucceed((): string[] => []));
+              const found: string[] = [];
+              for (const entry of entries) {
+                const child = `${dir}/${entry}`;
+                const info = yield* fs.stat(child).pipe(Effect.orElseSucceed(() => null));
+                if (info?.type === "Directory") {
+                  found.push(...(yield* collectFiles(child)));
+                } else if (info !== null) {
+                  found.push(child);
+                }
+              }
+              return found;
+            });
+          expect(yield* collectFiles(`${repo}/.git/refs/t3-hold`)).toEqual([]);
+          expect(yield* collectFiles(`${shadow.repoDir}/refs/t3-hold`)).toEqual([]);
+        }).pipe(Effect.provide(Sqlite.layerMemory)),
+      ),
+  );
+
+  it.live(
     "restores a deleted fork ancestor's checkpoints in every store when its fork reopens",
     () =>
       runCleanupTest(

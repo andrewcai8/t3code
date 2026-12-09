@@ -2760,11 +2760,8 @@ const make = Effect.gen(function* () {
   const restoreHoldCommand = (ref: HeldCheckpointRef) =>
     ref.symref === ""
       ? `create ${ref.ref}\0${ref.oid}\0delete ${ref.holdRef}\0${ref.oid}\0`
-      : `symref-create ${ref.ref}\0${ref.symref}\0symref-delete ${ref.holdRef}\0${ref.symref}\0`;
-  const dropHoldCommand = (ref: HeldCheckpointRef) =>
-    ref.symref === ""
-      ? `delete ${ref.holdRef}\0${ref.oid}\0`
-      : `symref-delete ${ref.holdRef}\0${ref.symref}\0`;
+      : `symref-create ${ref.ref}\0${ref.symref}\0delete ${ref.holdRef}\0${ref.oid}\0`;
+  const dropHoldCommand = (ref: HeldCheckpointRef) => `delete ${ref.holdRef}\0${ref.oid}\0`;
   const restoreHeldCheckpointRefs = Effect.fn("StorageCleanup.restoreCheckpointRefs")(function* (
     store: string,
     holds: ReadonlyArray<HeldCheckpointRef>,
@@ -2843,10 +2840,21 @@ const make = Effect.gen(function* () {
       stillExpired: (
         threadIds: ReadonlyArray<string>,
       ) => Effect.Effect<ReadonlySet<string>, SqlError.SqlError>,
-      holdRefFor: (threadId: string, ref: string) => string | null,
+      holdFor: (
+        threadId: string,
+        ref: string,
+        symref: string,
+      ) => {
+        readonly holdRef: string;
+        readonly replace?: HeldCheckpointRef;
+      } | null,
       afterDelete: (
         deletedCount: number,
-        staged: ReadonlyArray<{ readonly threadId: string; readonly holdRef: string }>,
+        staged: ReadonlyArray<{
+          readonly threadId: string;
+          readonly ref: string;
+          readonly holdRef: string;
+        }>,
       ) => Effect.Effect<ReadonlySet<string>, SqlError.SqlError | GitCommandError | PlatformError>,
     ) {
       const gitDirArgs = CheckpointShadowRepo.gitDirArgs(store);
@@ -2871,17 +2879,24 @@ const make = Effect.gen(function* () {
         const expired = yield* stillExpired(threadsOf(refs));
         const deletable = refs.filter((ref) => expired.has(ownerOf(ref.name)!));
         if (deletable.length === 0) return 0;
-        const staged: Array<{ readonly threadId: string; readonly holdRef: string }> = [];
+        const staged: Array<{
+          readonly threadId: string;
+          readonly ref: string;
+          readonly holdRef: string;
+        }> = [];
         const commands: string[] = [];
         for (const ref of deletable) {
           const threadId = ownerOf(ref.name)!;
-          const holdRef = holdRefFor(threadId, ref.name);
-          if (holdRef !== null) {
-            staged.push({ threadId, holdRef });
+          const hold = holdFor(threadId, ref.name, ref.symref);
+          if (hold !== null) {
+            staged.push({ threadId, ref: ref.name, holdRef: hold.holdRef });
+            if (hold.replace !== undefined) {
+              commands.push(dropHoldCommand(hold.replace));
+            }
             commands.push(
               ref.symref === ""
-                ? `update ${holdRef}\0${ref.oid}\0\0delete ${ref.name}\0${ref.oid}\0`
-                : `symref-update ${holdRef}\0${ref.symref}\0\0\0symref-delete ${ref.name}\0${ref.symref}\0`,
+                ? `update ${hold.holdRef}\0${ref.oid}\0\0delete ${ref.name}\0${ref.oid}\0`
+                : `update ${hold.holdRef}\0${ref.oid}\0\0symref-delete ${ref.name}\0${ref.symref}\0`,
             );
           } else {
             commands.push(
@@ -3108,21 +3123,13 @@ const make = Effect.gen(function* () {
       SELECT DISTINCT cwd FROM (
         SELECT workspace_root AS cwd FROM projection_projects WHERE workspace_root IS NOT NULL
         UNION
-        SELECT json_extract(t.payload_json, '$.worktreePath') AS cwd
-        FROM orchestration_v2_projection_threads t
-        LEFT JOIN projection_projects p ON p.project_id = t.project_id
-        WHERE p.workspace_root IS NULL
-          AND json_valid(t.payload_json)
-          AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
+        SELECT json_extract(payload_json, '$.worktreePath') AS cwd
+        FROM orchestration_v2_projection_threads
+        WHERE json_valid(payload_json) AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
         UNION
-        SELECT json_extract(s.payload_json, '$.cwd') AS cwd
-        FROM orchestration_v2_projection_checkpoint_scopes s
-        JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id
-        LEFT JOIN projection_projects p ON p.project_id = t.project_id
-        WHERE json_valid(s.payload_json)
-          AND json_extract(s.payload_json, '$.cwd') IS NOT NULL
-          AND json_extract(s.payload_json, '$.cwd') IS NOT p.workspace_root
-          AND json_extract(s.payload_json, '$.cwd') IS NOT json_extract(t.payload_json, '$.worktreePath')
+        SELECT json_extract(payload_json, '$.cwd') AS cwd
+        FROM orchestration_v2_projection_checkpoint_scopes
+        WHERE json_valid(payload_json) AND json_extract(payload_json, '$.cwd') IS NOT NULL
       )
     `.pipe(NodeSqliteClient.readOnly);
   const cleanCheckpointRefs = Effect.fn("StorageCleanup.cleanCheckpointRefs")(function* (
@@ -3150,20 +3157,44 @@ const make = Effect.gen(function* () {
       yield* digest.digest(Digest.sha256, new TextEncoder().encode(checkpointReposRealDir)),
     ).slice(0, 16);
     const holdPrefix = `${CHECKPOINT_HOLD_PREFIX}/${homeKey}/`;
+    const encodeHoldRef = (threadId: string, ref: string, symref: string) => {
+      const suffix = ref.slice("refs/t3/".length);
+      const prefix = `${holdPrefix}${Base64Url.encode(threadId)}`;
+      if (symref === "") return `${prefix}/ref/${suffix}`;
+      const encoded = Base64Url.encode(symref);
+      const chunks: string[] = [];
+      for (let i = 0; i < encoded.length; i += 120) chunks.push(encoded.slice(i, i + 120));
+      return `${prefix}/sym/${chunks.length}/${chunks.join("/")}/${suffix}`;
+    };
     const parseHoldRef = (line: string): HeldCheckpointRef | null => {
-      const [holdRef = "", oid = "", symref = ""] = line.split("\0");
+      const [holdRef = "", oid = ""] = line.split("\0");
       if (!holdRef.startsWith(holdPrefix)) return null;
-      const rest = holdRef.slice(holdPrefix.length);
-      const slash = rest.indexOf("/");
-      if (slash <= 0 || slash === rest.length - 1) return null;
-      const decoded = Base64Url.decodeString(rest.slice(0, slash));
-      if (Result.isFailure(decoded)) return null;
+      const parts = holdRef.slice(holdPrefix.length).split("/");
+      const encodedThreadId = parts[0];
+      const kind = parts[1];
+      if (!encodedThreadId || !kind) return null;
+      const threadId = Base64Url.decodeString(encodedThreadId);
+      if (Result.isFailure(threadId)) return null;
+      if (kind === "ref") {
+        const suffix = parts.slice(2).join("/");
+        if (suffix === "") return null;
+        return { holdRef, threadId: threadId.success, ref: `refs/t3/${suffix}`, oid, symref: "" };
+      }
+      if (kind !== "sym") return null;
+      const countText = parts[2] ?? "";
+      if (!/^[1-9]\d*$/.test(countText)) return null;
+      const count = Number(countText);
+      const encodedSymref = parts.slice(3, 3 + count).join("");
+      const suffix = parts.slice(3 + count).join("/");
+      if (parts.length <= 3 + count || encodedSymref === "" || suffix === "") return null;
+      const symref = Base64Url.decodeString(encodedSymref);
+      if (Result.isFailure(symref)) return null;
       return {
         holdRef,
-        threadId: decoded.success,
-        ref: `refs/t3/${rest.slice(slash + 1)}`,
+        threadId: threadId.success,
+        ref: `refs/t3/${suffix}`,
         oid,
-        symref,
+        symref: symref.success,
       };
     };
     const listHeldCheckpointRefs = Effect.fnUntraced(function* (
@@ -3332,6 +3363,7 @@ const make = Effect.gen(function* () {
         }),
       );
     }
+    const priorHoldByStoreRef = new Map<string, HeldCheckpointRef>();
     if (priorHoldsByStore.size > 0) {
       const priorThreadIds = [
         ...new Set([...priorHoldsByStore.values()].flat().map((hold) => hold.threadId)),
@@ -3339,6 +3371,9 @@ const make = Effect.gen(function* () {
       const expired = yield* stillExpired(priorThreadIds);
       for (const [store, holds] of priorHoldsByStore) {
         const retry = holds.filter((hold) => !expired.has(hold.threadId));
+        for (const hold of holds) {
+          if (expired.has(hold.threadId)) priorHoldByStoreRef.set(`${store}\0${hold.ref}`, hold);
+        }
         yield* restoreHoldsInStore(store, retry);
       }
     }
@@ -3359,16 +3394,21 @@ const make = Effect.gen(function* () {
         store,
         owners,
         stillExpired,
-        (threadId, ref) =>
-          reopenable.has(threadId) && ref.startsWith("refs/t3/")
-            ? `${holdPrefix}${Base64Url.encode(threadId)}/${ref.slice("refs/t3/".length)}`
-            : null,
+        (threadId, ref, symref) => {
+          if (!reopenable.has(threadId) || !ref.startsWith("refs/t3/")) return null;
+          const holdRef = encodeHoldRef(threadId, ref, symref);
+          const existing = priorHoldByStoreRef.get(`${store}\0${ref}`);
+          return existing !== undefined && existing.holdRef !== holdRef
+            ? { holdRef, replace: existing }
+            : { holdRef };
+        },
         Effect.fnUntraced(function* (deletedCount, staged) {
           refCount += deletedCount;
           if (staged.length === 0) return new Set<string>();
           heldStores.add(store);
           const threadIds = new Set<string>();
           for (const item of staged) {
+            priorHoldByStoreRef.delete(`${store}\0${item.ref}`);
             stagedInSweep.add(`${store}\0${item.holdRef}`);
             threadIds.add(item.threadId);
           }
