@@ -35,6 +35,7 @@ import { SCAN_CACHE_FILE_NAME } from "./usage/usageScanCache.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as CheckpointShadowRepo from "./vcs/checkpointShadowRepo.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { approveLayoutCommands, layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import * as GitManager from "./git/GitManager.ts";
@@ -56,6 +57,7 @@ import { ServerActivation } from "./serverActivation.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  CheckpointRef,
   CheckpointScopeId,
   EventId,
   ProjectId,
@@ -908,11 +910,8 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
     const addRefs = Effect.fn("test.addShadowRefs")(function* (refs: ReadonlyArray<string>) {
       if (!(yield* fixture.fs.exists(`${shadow.repoDir}/HEAD`))) {
         yield* command(config.checkpointReposDir, ["init", "--bare", "--quiet", shadow.repoDir]);
-        yield* fixture.fs.writeFileString(
-          `${shadow.objectsDir}/info/alternates`,
-          `${shadow.commonObjectsDir}\n`,
-        );
       }
+      yield* command(shadow.repoDir, [...gitDirArgs, "fetch", "--quiet", commonDir, "HEAD"]);
       const head = (yield* command(commonDir, [
         `--git-dir=${commonDir}`,
         "rev-parse",
@@ -1582,6 +1581,28 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
+  it.live("keeps the checkpoints of a thread reopened after its refs were listed", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, sql, afterGit, addThread, addShadowRefs, listRefs, listShadowRefs } =
+          yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+        const reopened = yield* addThread("reopened", { updatedDaysAgo: 30, archived: true });
+        const expired = yield* addThread("expired", { updatedDaysAgo: 30, archived: true });
+        yield* addShadowRefs([...reopened, ...expired]);
+        afterGit(
+          (input) => input.operation === "StorageCleanup.listCheckpointRefs",
+          sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`.pipe(
+            Effect.asVoid,
+            Effect.orDie,
+          ),
+        );
+        yield* service.runNow;
+        expect(yield* listRefs()).toEqual(reopened.toSorted());
+        expect(yield* listShadowRefs()).toEqual(reopened.toSorted());
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
   it.live(
     "prunes a deleted thread's checkpoints from its submodule and the submodule's shadow",
     () =>
@@ -1625,6 +1646,62 @@ describe("checkpoint ref cleanup", () => {
       ),
   );
 
+  it.live(
+    "prunes a deleted thread's checkpoints from a submodule a linked worktree initialized",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, command, addThread, ...stores } =
+            yield* checkpointCleanupFixture();
+          const sandbox = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+          const source = `${sandbox}/lib`;
+          const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.test"];
+          yield* command(sandbox, ["init", "-b", "main", source]);
+          yield* fs.writeFileString(`${source}/lib.txt`, "lib\n");
+          yield* command(source, ["add", "."]);
+          yield* command(source, [...identity, "commit", "-m", "lib"]);
+          yield* command(repo, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source,
+            "sub",
+          ]);
+          yield* command(repo, [...identity, "commit", "-m", "add submodule"]);
+          const linked = `${sandbox}/linked-host`;
+          yield* command(repo, ["worktree", "add", "--detach", linked]);
+          yield* command(linked, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+          ]);
+          const submodule = `${linked}/sub`;
+          const gitDir = yield* fs.realPath(
+            (yield* command(submodule, [
+              "rev-parse",
+              "--path-format=absolute",
+              "--git-common-dir",
+            ])).stdout.trim(),
+          );
+          expect(gitDir).toBe(yield* fs.realPath(`${repo}/.git/worktrees/linked-host/modules/sub`));
+          const deleted = yield* addThread("deleted", { deleted: true });
+          const active = yield* addThread("active");
+          for (const ref of [...deleted, ...active]) {
+            yield* command(submodule, ["update-ref", ref, "HEAD"]);
+          }
+          const submoduleShadow = yield* stores.shadowStoreFor(gitDir);
+          yield* submoduleShadow.addRefs([...deleted, ...active]);
+          yield* service.runNow;
+          const kept = active.toSorted();
+          expect(yield* stores.listRefsIn(submodule)).toEqual(kept);
+          expect(yield* submoduleShadow.listRefs()).toEqual(kept);
+        }).pipe(Effect.provide(Sqlite.layerMemory)),
+      ),
+  );
+
   it.live("packs the shadow repository of a shallow clone", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -1640,9 +1717,9 @@ describe("checkpoint ref cleanup", () => {
           yield* command(source, [...identity, "commit", "-m", turn]);
         }
         yield* command(sandbox, ["clone", "--quiet", "--depth", "1", `file://${source}`, "clone"]);
-        const head = (yield* command(`${sandbox}/clone`, ["rev-parse", "HEAD"])).stdout.trim();
-        const store = yield* shadowStoreFor(`${sandbox}/clone/.git`);
-        yield* store.addRefs([]);
+        const clone = `${sandbox}/clone`;
+        const head = (yield* command(clone, ["rev-parse", "HEAD"])).stdout.trim();
+        const store = yield* shadowStoreFor(`${clone}/.git`);
         const shadowGit = (args: ReadonlyArray<string>, stdin?: string) =>
           git
             .execute({
@@ -1652,28 +1729,26 @@ describe("checkpoint ref cleanup", () => {
               ...(stdin === undefined ? {} : { stdin }),
             })
             .pipe(Effect.map((result) => result.stdout.trim()));
+        const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+          Effect.provide(VcsProcess.layer),
+        );
         const refs = ["refs/t3/checkpoints/shallow/0", "refs/t3/checkpoints/shallow/1"];
         for (const ref of refs) {
-          const checkpoint = yield* shadowGit([
-            ...identity,
-            "commit-tree",
-            `${head}^{tree}`,
-            "-p",
+          yield* driver.checkpoints.captureHeadCheckpoint({
+            cwd: clone,
+            checkpointRef: CheckpointRef.make(ref),
             head,
-            "-m",
-            ref,
-          ]);
-          yield* shadowGit(["update-ref", ref, checkpoint]);
+          });
           yield* shadowGit(
             ["pack-objects", "-q", `${store.shadow.objectsDir}/pack/pack`],
-            `${checkpoint}\n`,
+            `${yield* shadowGit(["rev-parse", ref])}\n`,
           );
         }
         yield* shadowGit(["config", "gc.autoPackLimit", "1"]);
         const packs = fs
           .readDirectory(`${store.shadow.objectsDir}/pack`)
           .pipe(Effect.map((entries) => entries.filter((entry) => entry.endsWith(".pack")).length));
-        expect(yield* packs).toBe(2);
+        expect(yield* packs).toBe(3);
         yield* service.runNow;
         expect(yield* packs).toBe(1);
         expect(yield* store.listRefs()).toEqual(refs);

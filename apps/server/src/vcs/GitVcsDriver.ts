@@ -1162,7 +1162,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       realCommonDir,
     );
   });
-  const shadowRepos = CheckpointShadowRepo.make(execute, fileSystem, path, random);
   const checkpointShadow = Effect.fn("GitVcsDriver.checkpointShadow")(function* (
     cwd: string,
     gitCommonDir?: string,
@@ -1278,6 +1277,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       ? ["-c", "core.fsyncMethod=batch"]
       : []),
   ] as const;
+
+  const shadowRepos = CheckpointShadowRepo.make({
+    execute,
+    fileSystem,
+    path,
+    platform: hostPlatform,
+    durableWrite,
+  });
 
   // Checkpoints must handle existing paths beyond Windows MAX_PATH, even when
   // core.longpaths is disabled in the user's Git configuration.
@@ -2251,6 +2258,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           ),
         );
 
+        yield* shadowRepos.materialize(shadow, commitOid, operation);
         yield* execute({
           operation,
           ...inCheckpointRepo(shadow, [
@@ -2382,11 +2390,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               headMark === undefined ? "" : `\n\n${HEAD_MARK_TRAILER}: ${headMark}`
             }`,
           ]),
-          env:
-            input.seenAt === undefined
-              ? checkpointIdentity
-              : { ...checkpointIdentity, GIT_COMMITTER_DATE: `@${input.seenAt} +0000` },
+          env: {
+            ...checkpointIdentity,
+            ...CheckpointShadowRepo.sourceObjectsEnv(shadow, hostPlatform),
+            ...(input.seenAt === undefined ? {} : { GIT_COMMITTER_DATE: `@${input.seenAt} +0000` }),
+          },
         });
+        yield* shadowRepos.materialize(shadow, commit.stdout.trim(), operation);
         yield* execute({
           operation,
           ...inCheckpointRepo(shadow, [
@@ -2406,8 +2416,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     copyCheckpointRef: Effect.fn("GitVcsDriver.checkpoints.copyCheckpointRef")(function* (input) {
       const shadow = yield* checkpointShadow(input.cwd);
-      const commit = yield* resolveShadowOrLegacyCommit(input.cwd, input.fromCheckpointRef, shadow);
+      const shadowCommit = yield* resolveShadowCommit(input.fromCheckpointRef, shadow);
+      const commit =
+        shadowCommit ?? (yield* resolveCommitIn(input.cwd, [], input.fromCheckpointRef));
       if (commit === null || (yield* listSubmodules(input.cwd)).length > 0) return false;
+      if (shadowCommit === null)
+        yield* shadowRepos.materialize(shadow, commit, VcsProcess.CHECKPOINT_CAPTURE_OPERATION);
       return yield* execute({
         operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
         // An empty old value creates the ref only if it is absent.
@@ -2501,6 +2515,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           if (!copied) return false;
         }
       }
+      if (fromRevision === from) yield* shadowRepos.materialize(shadow, commit, operation);
       yield* execute({
         operation,
         ...inCheckpointRepo(shadow, [...durableWrite, "update-ref", input.toCheckpointRef, commit]),
@@ -2513,13 +2528,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
       const shadow = yield* checkpointShadow(input.cwd);
       // A sparse index makes restore write trees, which belong beside the checkpoint.
-      const env: NodeJS.ProcessEnv = {
-        GIT_OBJECT_DIRECTORY: shadow.objectsDir,
-        GIT_ALTERNATE_OBJECT_DIRECTORIES: CheckpointShadowRepo.alternateObjectDirectories(
-          [shadow.commonObjectsDir],
-          hostPlatform,
-        ),
-      };
+      const env = CheckpointShadowRepo.sourceObjectsEnv(shadow, hostPlatform);
       let commitOid = yield* resolveShadowOrLegacyCommit(input.cwd, input.checkpointRef, shadow);
 
       if (!commitOid && input.fallbackToHead === true) {

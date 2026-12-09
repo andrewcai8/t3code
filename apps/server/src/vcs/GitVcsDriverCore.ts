@@ -9790,33 +9790,91 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           allowNonZeroExit: true,
           maxOutputBytes: STALE_BRANCH_CONFIG_MAX_OUTPUT_BYTES,
         });
+      const configFailed = (cause: PlatformError.PlatformError) =>
+        new GitCommandError({
+          operation: "GitVcsDriver.removeStaleBranchConfig",
+          command: "edit config",
+          cwd: input.cwd,
+          detail: "Could not rewrite the repository's Git config.",
+          cause,
+        });
       return yield* withSharedConfigLock(
         input.cwd,
         Effect.gen(function* () {
-          if (yield* branchExists(input.cwd, input.branch)) return false;
-          // An orphan branch checked out in a worktree has no ref until its first commit.
-          const worktrees = yield* run(["worktree", "list", "--porcelain"]);
-          if (
-            worktrees.exitCode !== 0 ||
-            worktrees.stdoutTruncated ||
-            worktrees.stdout.split("\n").includes(`branch refs/heads/${input.branch}`)
-          )
-            return false;
-          const current = yield* run([
-            "config",
-            "--local",
-            "-z",
-            "--get-regexp",
-            `^branch\\.${input.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[^.]+$`,
-          ]);
-          if (current.stdout !== input.entries.map((entry) => `${entry}\0`).join("")) return false;
-          const removed = yield* run([
-            "config",
-            "--local",
-            "--remove-section",
-            `branch.${input.branch}`,
-          ]);
-          return removed.exitCode === 0;
+          const config = yield* fileSystem
+            .realPath(path.join(yield* resolveGitCommonDir(input.cwd), "config"))
+            .pipe(Effect.mapError(configFailed));
+          const { mode } = yield* fileSystem.stat(config).pipe(Effect.mapError(configFailed));
+          // Git's own config lock, so an external `git config` cannot edit the section meanwhile.
+          const lock = `${config}.lock`;
+          const scratch = path.join(
+            path.dirname(config),
+            `t3-config-edit-${yield* random.uuidV4()}`,
+          );
+          let locked = false;
+          let renamed = false;
+          return yield* Effect.gen(function* () {
+            const staged = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const file = yield* fileSystem.open(lock, { flag: "wx" }).pipe(
+                  Effect.catchIf(
+                    (cause) => cause.reason._tag === "AlreadyExists",
+                    () => Effect.succeed(null),
+                  ),
+                  Effect.mapError(configFailed),
+                );
+                if (file === null) return false;
+                locked = true;
+                if (yield* branchExists(input.cwd, input.branch)) return false;
+                // An orphan branch checked out in a worktree has no ref until its first commit.
+                const worktrees = yield* run(["worktree", "list", "--porcelain"]);
+                if (
+                  worktrees.exitCode !== 0 ||
+                  worktrees.stdoutTruncated ||
+                  worktrees.stdout.split("\n").includes(`branch refs/heads/${input.branch}`)
+                )
+                  return false;
+                const current = yield* run([
+                  "config",
+                  "--file",
+                  config,
+                  "-z",
+                  "--get-regexp",
+                  `^branch\\.${input.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[^.]+$`,
+                ]);
+                if (current.stdout !== input.entries.map((entry) => `${entry}\0`).join(""))
+                  return false;
+                yield* fileSystem.copyFile(config, scratch).pipe(Effect.mapError(configFailed));
+                const removed = yield* run([
+                  "config",
+                  "--file",
+                  scratch,
+                  "--remove-section",
+                  `branch.${input.branch}`,
+                ]);
+                if (removed.exitCode !== 0) return false;
+                yield* Effect.gen(function* () {
+                  yield* file.writeAll(yield* fileSystem.readFile(scratch));
+                  yield* file.sync;
+                }).pipe(Effect.mapError(configFailed));
+                return true;
+              }),
+            );
+            if (!staged) return false;
+            yield* fileSystem.chmod(lock, mode & 0o7777).pipe(Effect.mapError(configFailed));
+            yield* fileSystem.rename(lock, config).pipe(Effect.mapError(configFailed));
+            renamed = true;
+            return true;
+          }).pipe(
+            Effect.ensuring(
+              Effect.suspend(() =>
+                Effect.all([
+                  fileSystem.remove(scratch, { force: true }),
+                  locked && !renamed ? fileSystem.remove(lock, { force: true }) : Effect.void,
+                ]).pipe(Effect.ignore),
+              ),
+            ),
+          );
         }),
       );
     });

@@ -1701,10 +1701,10 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
               commands: (yield* thread.takeGitCommands).map(gitSubcommand),
             };
           });
-        // Turn 1 kept the scope's index, so no read-tree or ls-files rebuilds it. diff-tree
-        // lists where it differs from HEAD, cat-file checks its blobs survived gc, and the
-        // second diff-tree checks no .gitattributes changed under it. The previous checkpoint's
-        // ref lives in the shadow repository, so a rev-parse resolves it before log reads it.
+        // Turn 1 kept the scope's index, so nothing rebuilds it; diff-tree, cat-file and diff-tree
+        // check it still holds, and rev-parse finds the previous checkpoint in the shadow. Then
+        // rev-list, for-each-ref, rev-list and cat-file find what the shadow lacks; turn 1 already
+        // copied HEAD in, so nothing is packed until a commit moves it.
         const snapshot = [
           "rev-parse",
           "log",
@@ -1717,6 +1717,10 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
           "rev-parse",
           "log",
           "commit-tree",
+          "rev-list",
+          "for-each-ref",
+          "rev-list",
+          "cat-file",
           "update-ref",
         ];
 
@@ -1739,6 +1743,7 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
           committed.commands.toSorted(),
           [
             ...snapshot,
+            "pack-objects",
             "rev-parse",
             "diff",
             "rev-parse",

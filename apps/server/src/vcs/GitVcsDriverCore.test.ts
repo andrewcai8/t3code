@@ -9923,3 +9923,115 @@ it.layer(layerTest)("branch change totals after a failed read", (it) => {
     }),
   );
 });
+
+it.layer(layerTest)("stale branch config removal", (it) => {
+  const staleEntries = ["branch.stale.remote\norigin", "branch.stale.merge\nrefs/heads/stale"];
+  const staleSection = '[branch "stale"]\n\tremote = origin\n\tmerge = refs/heads/stale\n';
+  const repoWithStaleSection = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* makeTmpDir();
+    yield* initRepoWithCommit(cwd);
+    const config = NodePath.join(cwd, ".git", "config");
+    const before = yield* fs.readFileString(config);
+    const comment = "# kept comment\n";
+    const kept = "[custom]\n\t# inner comment\n\tkey = value\n";
+    yield* fs.writeFileString(config, `${before}${comment}${staleSection}${kept}`);
+    return { cwd, config, expected: `${before}${comment}${kept}` };
+  });
+
+  it.effect("removes only the stale section and keeps the rest of the config byte for byte", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const { cwd, config, expected } = yield* repoWithStaleSection;
+      const posix = (yield* HostProcess.Platform) !== "win32";
+      if (posix) yield* fs.chmod(config, 0o640);
+
+      assert.isTrue(
+        yield* driver.removeStaleBranchConfig({ cwd, branch: "stale", entries: staleEntries }),
+      );
+      assert.strictEqual(yield* fs.readFileString(config), expected);
+      if (posix) assert.strictEqual((yield* fs.stat(config)).mode & 0o777, 0o640);
+      assert.deepStrictEqual(
+        (yield* fs.readDirectory(NodePath.join(cwd, ".git"))).filter(
+          (entry) => entry === "config.lock" || entry.startsWith("t3-config-edit-"),
+        ),
+        [],
+      );
+    }),
+  );
+
+  it.effect("leaves the section and another process's config lock alone", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const { cwd, config } = yield* repoWithStaleSection;
+      const before = yield* fs.readFileString(config);
+      yield* fs.writeFileString(`${config}.lock`, "another writer\n");
+
+      assert.isFalse(
+        yield* driver.removeStaleBranchConfig({ cwd, branch: "stale", entries: staleEntries }),
+      );
+      assert.strictEqual(yield* fs.readFileString(config), before);
+      assert.strictEqual(yield* fs.readFileString(`${config}.lock`), "another writer\n");
+    }),
+  );
+
+  it.effect("keeps a key another Git process adds while the section is being checked", () =>
+    Effect.gen(function* () {
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const platform = yield* HostProcess.Platform;
+      const { cwd } = yield* repoWithStaleSection;
+      let external: number | null | undefined;
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          const handle = yield* delegate.spawn(command);
+          const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+          if (
+            external !== undefined ||
+            !args.includes("--get-regexp") ||
+            !args.some((arg) => arg.startsWith("^branch\\.stale\\."))
+          )
+            return handle;
+          return ChildProcessSpawner.makeHandle({
+            ...handle,
+            exitCode: handle.exitCode.pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  external = NodeChildProcess.spawnSync(
+                    "git",
+                    ["-C", cwd, "config", "branch.stale.pushRemote", "fork"],
+                    {
+                      env: {
+                        ...process.env,
+                        ...unsetInheritedRepositoryEnv(process.env, platform),
+                      },
+                    },
+                  ).status;
+                }),
+              ),
+            ),
+          });
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+
+      const removed = yield* driver.removeStaleBranchConfig({
+        cwd,
+        branch: "stale",
+        entries: staleEntries,
+      });
+      const pushRemote = yield* git(cwd, ["config", "--get", "branch.stale.pushRemote"]).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      // Git refuses the external write while the sweep holds its config lock, so nothing is lost.
+      assert.isDefined(external);
+      assert.notStrictEqual(external, 0);
+      assert.isTrue(removed);
+      assert.isNull(pushRemote);
+    }),
+  );
+});
