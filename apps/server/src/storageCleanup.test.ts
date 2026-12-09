@@ -1779,6 +1779,62 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
+  it.live("keeps a pending restore for an expired thread through the final reopen check", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* checkpointCleanupFixture({ checkpointRefsSettledAfterDays: 7 });
+        const { service, sql, fs, repo, command, shadow, addThread, addShadowRefs } = fixture;
+        const pendingRestores = `${(yield* ServerConfig.ServerConfig).checkpointReposDir}/pending-restores.json`;
+        const reopened = yield* addThread("reopened", { updatedDaysAgo: 30, archived: true });
+        for (const ref of reopened) yield* command(repo, ["update-ref", "-d", ref]);
+        yield* addShadowRefs(reopened);
+        const shadowGit = (args: string[]) =>
+          command(shadow.repoDir, [`--git-dir=${shadow.repoDir}`, ...args]).pipe(
+            Effect.map((result) => result.stdout.trim()),
+          );
+        const blocked = reopened[1]!;
+        const head = yield* shadowGit(["rev-parse", blocked]);
+        const only = yield* shadowGit(["commit-tree", `${head}^{tree}`, "-p", head, "-m", "only"]);
+        yield* shadowGit(["update-ref", blocked, only]);
+        const lock = `${shadow.repoDir}/${blocked}.lock`;
+        fixture.afterGit(
+          (input) =>
+            input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+            input.cwd === shadow.repoDir,
+          Effect.all([
+            sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`,
+            fs.makeDirectory(lock.slice(0, lock.lastIndexOf("/")), { recursive: true }),
+            fs.writeFileString(lock, ""),
+          ]).pipe(Effect.asVoid, Effect.orDie),
+        );
+        yield* service.runNow;
+        expect(yield* fixture.listShadowRefs()).toEqual(
+          reopened.filter((ref) => ref !== blocked).toSorted(),
+        );
+        expect(yield* fs.exists(pendingRestores)).toBe(true);
+
+        yield* fs.remove(lock);
+        const archivedAt = DateTime.formatIso(
+          DateTime.makeUnsafe((yield* Clock.currentTimeMillis) - 30 * 86_400_000),
+        );
+        yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = ${archivedAt} WHERE thread_id = 'reopened'`;
+        fixture.afterGit(
+          (input) =>
+            input.operation === "StorageCleanup.deleteCheckpointRefs" &&
+            input.cwd === shadow.repoDir,
+          sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = 'reopened'`.pipe(
+            Effect.asVoid,
+            Effect.orDie,
+          ),
+        );
+        yield* service.runNow;
+        expect(yield* fixture.listShadowRefs()).toEqual(reopened.toSorted());
+        expect(yield* shadowGit(["rev-parse", blocked])).toBe(only);
+        expect(yield* fs.exists(pendingRestores)).toBe(false);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
   it.live(
     "restores a deleted fork ancestor's checkpoints in every store when its fork reopens",
     () =>

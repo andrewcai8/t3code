@@ -3069,24 +3069,30 @@ const make = Effect.gen(function* () {
     // A ref a held lock kept from coming back is tried again every sweep, and its store skips
     // `gc`, until it is back or its thread expires again.
     const incompleteRestores = new Set<string>();
-    let pendingRestores = yield* readPendingRestores;
-    const holdPending = (missing: ReadonlyArray<DeletedCheckpointRef>) => {
-      for (const ref of missing) incompleteRestores.add(ref.store);
-      pendingRestores = [...pendingRestores, ...missing];
-      return pendingRestores.length === 0
+    const initialPending = yield* readPendingRestores;
+    let failedPending: DeletedCheckpointRef[] = [];
+    let heldExpiredPending: DeletedCheckpointRef[] = [];
+    const writePending = () => {
+      const combined = [...heldExpiredPending, ...failedPending];
+      return combined.length === 0
         ? fs.remove(pendingRestoresPath, { force: true })
         : writeFileStringAtomically({
             filePath: pendingRestoresPath,
-            contents: `${JSON.stringify(pendingRestores)}\n`,
+            contents: `${JSON.stringify(combined)}\n`,
           }).pipe(
             Effect.provideService(FileSystem.FileSystem, fs),
             Effect.provideService(Path.Path, path),
           );
     };
-    if (pendingRestores.length > 0) {
-      const expired = yield* stillExpired([...new Set(pendingRestores.map((ref) => ref.threadId))]);
-      const retry = pendingRestores.filter((ref) => !expired.has(ref.threadId));
-      pendingRestores = [];
+    const holdPending = (missing: ReadonlyArray<DeletedCheckpointRef>) => {
+      for (const ref of missing) incompleteRestores.add(ref.store);
+      failedPending = [...failedPending, ...missing];
+      return writePending();
+    };
+    if (initialPending.length > 0) {
+      const expired = yield* stillExpired([...new Set(initialPending.map((ref) => ref.threadId))]);
+      const retry = initialPending.filter((ref) => !expired.has(ref.threadId));
+      heldExpiredPending = initialPending.filter((ref) => expired.has(ref.threadId));
       const missing = yield* Effect.forEach(
         Object.entries(Arr.groupBy(retry, (ref) => ref.store)),
         ([store, refs]) =>
@@ -3156,6 +3162,12 @@ const make = Effect.gen(function* () {
       return owners;
     });
     const deletedByReopenable = new Map<string, DeletedCheckpointRef[]>();
+    const priorPendingRefs = new Set<DeletedCheckpointRef>(heldExpiredPending);
+    for (const ref of heldExpiredPending) {
+      const tracked = deletedByReopenable.get(ref.threadId) ?? [];
+      tracked.push(ref);
+      deletedByReopenable.set(ref.threadId, tracked);
+    }
     let refCount = 0;
     // After every batch and once more before any `gc`, a thread no longer expired gets back the refs
     // the sweep deleted: from every store if it is reopenable, else those of the batch.
@@ -3164,7 +3176,7 @@ const make = Effect.gen(function* () {
     ) {
       for (const [threadId, refs] of deleted) {
         refCount += refs.length;
-        if (!reopenable.has(threadId)) continue;
+        if (!reopenable.has(threadId) && !deletedByReopenable.has(threadId)) continue;
         const tracked = deletedByReopenable.get(threadId) ?? [];
         for (const ref of refs) tracked.push(ref);
         deletedByReopenable.set(threadId, tracked);
@@ -3173,20 +3185,41 @@ const make = Effect.gen(function* () {
       if (threadIds.length === 0) return new Set<string>();
       const expired = yield* stillExpired(threadIds);
       const reopened = new Set(threadIds.filter((threadId) => !expired.has(threadId)));
+      if (reopened.size === 0) return reopened;
       const byStore = new Map<string, DeletedCheckpointRef[]>();
       for (const threadId of reopened) {
-        for (const ref of deletedByReopenable.get(threadId) ?? deleted.get(threadId) ?? []) {
+        const seen = new Set<string>();
+        const allRefs = deletedByReopenable.get(threadId) ?? deleted.get(threadId) ?? [];
+        for (const ref of [...allRefs].reverse()) {
+          const key = `${ref.store}\0${ref.ref}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
           const refs = byStore.get(ref.store) ?? [];
           refs.push(ref);
           byStore.set(ref.store, refs);
         }
       }
+      const newlyMissing: DeletedCheckpointRef[] = [];
       for (const [store, refs] of byStore) {
-        const missing = yield* restoreCheckpointRefs(store, refs);
-        refCount -= refs.length - missing.length;
-        if (missing.length > 0) yield* holdPending(missing);
+        const missing = yield* restoreCheckpointRefs(store, refs).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("checkpoint ref restore failed", { cause }).pipe(Effect.as(refs)),
+          ),
+        );
+        const missingSet = new Set(missing);
+        for (const ref of refs) {
+          if (!missingSet.has(ref) && !priorPendingRefs.has(ref)) refCount -= 1;
+        }
+        newlyMissing.push(...missing);
       }
+      const priorHeldCount = heldExpiredPending.length;
+      heldExpiredPending = heldExpiredPending.filter((ref) => !reopened.has(ref.threadId));
       for (const threadId of reopened) deletedByReopenable.delete(threadId);
+      if (newlyMissing.length > 0) {
+        yield* holdPending(newlyMissing);
+      } else if (heldExpiredPending.length !== priorHeldCount) {
+        yield* writePending();
+      }
       return reopened;
     });
     const pruneStore = Effect.fnUntraced(function* (
@@ -3245,6 +3278,13 @@ const make = Effect.gen(function* () {
       );
     }
     const settled = yield* restoreReopened(new Map()).pipe(
+      Effect.andThen(
+        Effect.suspend(() => {
+          if (heldExpiredPending.length === 0) return Effect.void;
+          heldExpiredPending = [];
+          return writePending();
+        }),
+      ),
       Effect.as(true),
       Effect.catch((cause) =>
         Effect.logWarning("checkpoint ref restore failed", { cause }).pipe(Effect.as(false)),
