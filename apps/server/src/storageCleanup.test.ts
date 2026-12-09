@@ -5,7 +5,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import type * as Digest from "effect/crypto/Digest";
+import * as Digest from "effect/crypto/Digest";
+import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
@@ -769,6 +770,7 @@ const runCleanupTest = <A, E>(
     E,
     | FileSystem.FileSystem
     | Digest.Digest
+    | SecureRandom.SecureRandom
     | ServerConfig.ServerConfig
     | GitVcsDriver.GitVcsDriver
     | Path.Path
@@ -894,8 +896,14 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
         maxOutputBytes: 64 * 1024 * 1024,
       })
       .pipe(Effect.map(({ stdout }) => stdout.trim().split("\n").filter(Boolean).sort()));
-  const shadowStoreFor = (commonDir: string) => {
-    const shadow = CheckpointShadowRepo.shadowRepoFor(path, config.checkpointReposDir, commonDir);
+  const digest = yield* Digest.Digest;
+  const shadowStoreFor = Effect.fn("test.shadowStoreFor")(function* (commonDir: string) {
+    const shadow = yield* CheckpointShadowRepo.shadowRepoFor(
+      digest,
+      path,
+      config.checkpointReposDir,
+      commonDir,
+    );
     const gitDirArgs = CheckpointShadowRepo.gitDirArgs(shadow.repoDir);
     const addRefs = Effect.fn("test.addShadowRefs")(function* (refs: ReadonlyArray<string>) {
       if (!(yield* fixture.fs.exists(`${shadow.repoDir}/HEAD`))) {
@@ -914,8 +922,8 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
         yield* command(shadow.repoDir, [...gitDirArgs, "update-ref", ref, head]);
     });
     return { shadow, addRefs, listRefs: () => listRefsIn(shadow.repoDir, gitDirArgs) };
-  };
-  const root = shadowStoreFor(`${repo}/.git`);
+  });
+  const root = yield* shadowStoreFor(`${repo}/.git`);
   return {
     ...fixture,
     sql,
@@ -1599,7 +1607,7 @@ describe("checkpoint ref cleanup", () => {
           const deleted = yield* addThread("deleted", { deleted: true });
           const active = yield* addThread("active");
           const submodule = `${repo}/sub`;
-          const submoduleShadow = stores.shadowStoreFor(
+          const submoduleShadow = yield* stores.shadowStoreFor(
             yield* fs.realPath(`${repo}/.git/modules/sub`),
           );
           for (const ref of [...deleted, ...active]) {
@@ -1633,7 +1641,7 @@ describe("checkpoint ref cleanup", () => {
         }
         yield* command(sandbox, ["clone", "--quiet", "--depth", "1", `file://${source}`, "clone"]);
         const head = (yield* command(`${sandbox}/clone`, ["rev-parse", "HEAD"])).stdout.trim();
-        const store = shadowStoreFor(`${sandbox}/clone/.git`);
+        const store = yield* shadowStoreFor(`${sandbox}/clone/.git`);
         yield* store.addRefs([]);
         const shadowGit = (args: ReadonlyArray<string>, stdin?: string) =>
           git

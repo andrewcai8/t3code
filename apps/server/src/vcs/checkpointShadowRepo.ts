@@ -1,8 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - a synchronous digest names the repository.
-import * as NodeCrypto from "node:crypto";
-
 import { VcsCheckpointStorageError } from "@t3tools/contracts";
 import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import * as Digest from "effect/crypto/Digest";
+import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
@@ -16,19 +15,20 @@ export interface CheckpointShadowRepo {
   readonly commonObjectsDir: string;
 }
 
-export const shadowRepoFor = (
+export const shadowRepoFor = Effect.fnUntraced(function* (
+  digest: Digest.Digest["Service"],
   path: Path.Path,
   reposDir: string,
   realCommonDir: string,
-): CheckpointShadowRepo => {
-  const name = NodeCrypto.createHash("sha256").update(realCommonDir).digest("hex").slice(0, 16);
-  const repoDir = path.join(reposDir, `${name}.git`);
+) {
+  const name = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(realCommonDir));
+  const repoDir = path.join(reposDir, `${name.slice(0, 16)}.git`);
   return {
     repoDir,
     objectsDir: path.join(repoDir, "objects"),
     commonObjectsDir: path.join(realCommonDir, "objects"),
   };
-};
+});
 
 /** `safe.bareRepository=explicit` opens a bare repository only when it is named. */
 export const gitDirArgs = (repoDir: string) => [`--git-dir=${repoDir}`];
@@ -55,6 +55,7 @@ const alternatesFile = (path: Path.Path, repoDir: string) =>
 export const syncShallow = Effect.fnUntraced(function* (
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
+  random: SecureRandom.SecureRandom["Service"],
   repoDir: string,
 ) {
   const [source = ""] = (yield* fileSystem.readFileString(alternatesFile(path, repoDir))).split(
@@ -66,7 +67,7 @@ export const syncShallow = Effect.fnUntraced(function* (
     yield* fileSystem.remove(shallow, { force: true });
     return;
   }
-  const staged = `${shallow}.${NodeCrypto.randomUUID()}.tmp`;
+  const staged = `${shallow}.${yield* random.uuidV4()}.tmp`;
   yield* fileSystem.copyFile(sourceShallow, staged);
   yield* fileSystem.rename(staged, shallow);
 });
@@ -75,6 +76,7 @@ export const make = (
   execute: VcsDriver.VcsDriver["Service"]["execute"],
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
+  random: SecureRandom.SecureRandom["Service"],
 ) => {
   const ready = new Set<string>();
   const locks = new Map<string, Semaphore.Semaphore>();
@@ -130,7 +132,7 @@ export const make = (
     if (yield* fileSystem.exists(path.join(repo.repoDir, "HEAD"))) {
       const current = yield* fileSystem.readFileString(target).pipe(Effect.orElseSucceed(() => ""));
       if (current === alternates) return;
-      const staged = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+      const staged = `${target}.${yield* random.uuidV4()}.tmp`;
       yield* fileSystem.writeFileString(staged, alternates);
       yield* fileSystem.rename(staged, target);
       return;

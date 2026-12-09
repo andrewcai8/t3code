@@ -11,6 +11,8 @@ import {
   trimAsciiWhitespace,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -383,6 +385,8 @@ const make = Effect.gen(function* () {
   const pendingSettleScripts = yield* PendingSettleScripts.PendingSettleScripts;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const digest = yield* Digest.Digest;
+  const random = yield* SecureRandom.SecureRandom;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const processUse = yield* makeProcessUseProbe.pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
@@ -2877,6 +2881,7 @@ const make = Effect.gen(function* () {
         SELECT thread_id FROM orchestration_v2_effect_outbox
         WHERE status IN ('pending', 'running')
       ),
+      -- A fork reads its ancestors' checkpoints, so a retained thread keeps them too.
       retained_checkpoint_ancestry(thread_id) AS (
         SELECT thread_id FROM checkpoint_threads_in_use
         UNION
@@ -2936,8 +2941,8 @@ const make = Effect.gen(function* () {
     const prefixesByThread = new Map<string, Set<string>>();
     const targets = new Map<string, Set<string>>();
     for (const row of yield* expiredCheckpointThreads(settledCutoff, nowIso)) {
-      // Derive ownership from tombstones, never from absence in this database:
-      // another T3 home can own refs in the same Git repository.
+      // Refs belong to threads this database deleted, archived or settled, never to ones it has no
+      // row for: another T3 home can own refs in the same Git repository.
       const prefixes =
         prefixesByThread.get(row.threadId) ??
         new Set([`refs/t3/checkpoints/${Base64Url.encode(row.threadId)}/turn/`]);
@@ -2988,7 +2993,8 @@ const make = Effect.gen(function* () {
         let refCount = 0;
         const submodules = yield* gitDirsUnder(path.join(commonDir, "modules"));
         for (const gitDir of [commonDir, ...submodules]) {
-          const shadow = CheckpointShadowRepo.shadowRepoFor(
+          const shadow = yield* CheckpointShadowRepo.shadowRepoFor(
+            digest,
             path,
             config.checkpointReposDir,
             gitDir,
@@ -3017,7 +3023,7 @@ const make = Effect.gen(function* () {
       if (!entry.endsWith(".git")) continue;
       const repoDir = path.join(config.checkpointReposDir, entry);
       yield* Effect.gen(function* () {
-        yield* CheckpointShadowRepo.syncShallow(fs, path, repoDir);
+        yield* CheckpointShadowRepo.syncShallow(fs, path, random, repoDir);
         yield* git.execute({
           operation: "StorageCleanup.maintainCheckpointRepository",
           cwd: repoDir,
@@ -3059,7 +3065,6 @@ const make = Effect.gen(function* () {
             allowNonZeroExit: true,
             maxOutputBytes: BRANCH_LIST_MAX_OUTPUT_BYTES,
           });
-        // Exit 1 lists no section; 128 is no repository.
         const listed = yield* run(["config", "--local", "-z", "--get-regexp", "^branch\\."]);
         if (listed.exitCode !== 0) return;
         const configured = new Map<string, string[]>();

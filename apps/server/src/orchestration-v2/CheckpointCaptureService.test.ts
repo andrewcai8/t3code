@@ -43,9 +43,10 @@ import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 
 // `git -C <cwd> -c <config> log ...` reads as `log`.
 const gitSubcommand = (args: ReadonlyArray<string>) => {
+  const withoutGitDir = args.filter((arg) => !arg.startsWith("--git-dir="));
   let index = 0;
-  while (args[index] === "-C" || args[index] === "-c") index += 2;
-  return args[index] ?? "";
+  while (withoutGitDir[index] === "-C" || withoutGitDir[index] === "-c") index += 2;
+  return withoutGitDir[index] ?? "";
 };
 
 const layerProjectionStoreTest = Layer.mergeAll(
@@ -1702,7 +1703,8 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
           });
         // Turn 1 kept the scope's index, so no read-tree or ls-files rebuilds it. diff-tree
         // lists where it differs from HEAD, cat-file checks its blobs survived gc, and the
-        // second diff-tree checks no .gitattributes changed under it.
+        // second diff-tree checks no .gitattributes changed under it. The previous checkpoint's
+        // ref lives in the shadow repository, so a rev-parse resolves it before log reads it.
         const snapshot = [
           "rev-parse",
           "log",
@@ -1712,6 +1714,7 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
           "add",
           "write-tree",
           "diff-tree",
+          "rev-parse",
           "log",
           "commit-tree",
           "update-ref",
@@ -1719,7 +1722,7 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
 
         assert.deepEqual(yield* capture(2, thread.write(`${root}/README.md`, "# two\n")), {
           files: ["README.md"],
-          commands: [...snapshot, "diff"],
+          commands: [...snapshot, "rev-parse", "diff", "rev-parse"],
         });
         // Nothing changed, so there is nothing to diff.
         assert.deepEqual(yield* capture(3, Effect.void), { files: [], commands: snapshot });
@@ -1736,7 +1739,9 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
           committed.commands.toSorted(),
           [
             ...snapshot,
+            "rev-parse",
             "diff",
+            "rev-parse",
             "version",
             "rev-list",
             "diff",
