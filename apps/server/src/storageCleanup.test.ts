@@ -1500,6 +1500,44 @@ describe("checkpoint ref cleanup", () => {
   );
 });
 
+it.live("removes config sections of deleted branches and keeps live and unborn ones", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { service, fs, repo, command } = yield* cleanupFixture(
+        DEFAULT_SERVER_SETTINGS.storageCleanup,
+      );
+      const unbornWorktree = `${yield* fs.realPath(yield* fs.makeTempDirectoryScoped())}/unborn`;
+      yield* command(repo, ["worktree", "add", "--detach", unbornWorktree]);
+      yield* command(unbornWorktree, ["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+      for (const [key, value] of [
+        ["branch.gone.t3-merge-base", "main"],
+        ["branch.gone.pushRemote", "origin"],
+        ["branch.feat.x.gh-merge-base", "main"],
+        ["branch.feature.t3-merge-base", "main"],
+        ["branch.main.remote", "origin"],
+        ["branch.unborn.t3-merge-base", "main"],
+        ["branch.autoSetupMerge", "always"],
+      ] as const) {
+        yield* command(repo, ["config", key, value]);
+      }
+      yield* service.runNow;
+      const keys = yield* command(repo, [
+        "config",
+        "--local",
+        "--name-only",
+        "--get-regexp",
+        "^branch\\.",
+      ]);
+      expect(keys.stdout.trim().split("\n").toSorted()).toEqual([
+        "branch.autosetupmerge",
+        "branch.feature.t3-merge-base",
+        "branch.main.remote",
+        "branch.unborn.t3-merge-base",
+      ]);
+    }),
+  ),
+);
+
 it.live.each(["repository", "uppercase", "bare"] as const)(
   "keeps a worktree holding an ignored nested %s",
   (kind) =>
