@@ -3157,7 +3157,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed((): string[] => []));
       for (const entry of entries.filter((name) => pattern.test(name))) {
         const target = path.join(directory, entry);
-        const info = yield* fs.stat(target).pipe(Effect.orElseSucceed(() => null));
+        const info = yield* fs.lstat(target).pipe(Effect.orElseSucceed(() => null));
         if (info === null || !Option.exists(info.mtime, (time) => time.getTime() < now - HOUR_MS))
           continue;
         yield* fs

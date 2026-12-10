@@ -1,10 +1,10 @@
 import { VcsCheckpointStorageError, type VcsError } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
-import type * as Cause from "effect/Cause";
+import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
@@ -22,7 +22,7 @@ export interface CheckpointShadowRepo {
 }
 
 const OBJECT_LIST_MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
-const COLD_SEED_TIMEOUT = "120 seconds";
+const PACK_OBJECTS_TIMEOUT_MS = 120_000;
 // Git reports the empty tree present even when nothing stores it, so write it explicitly.
 const EMPTY_TREES = new Set([
   "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -75,7 +75,7 @@ export const make = (options: {
   readonly path: Path.Path;
   readonly platform: NodeJS.Platform;
   readonly durableWrite: ReadonlyArray<string>;
-  readonly scope?: Scope.Scope;
+  readonly scope: Scope.Scope;
 }) => {
   const { execute, fileSystem, path, platform, durableWrite, scope } = options;
   const ready = new Set<string>();
@@ -83,7 +83,7 @@ export const make = (options: {
   const partialSources = new Map<string, boolean>();
   const locks = new Map<string, Semaphore.Semaphore>();
   const seededTrees = new Map<string, string>();
-  const coldSeeds = new Map<string, Deferred.Deferred<string, CopyError | Cause.TimeoutError>>();
+  const coldSeeds = new Map<string, Fiber.Fiber<string, CopyError>>();
 
   const renameUnlessPresent = (from: string, to: string) =>
     fileSystem
@@ -256,40 +256,29 @@ export const make = (options: {
   const seedOnce = Effect.fnUntraced(function* (
     repoDir: string,
     tree: string,
-    seed: Effect.Effect<boolean, CopyError>,
+    seed: Effect.Effect<void, CopyError>,
   ) {
-    while (true) {
-      const active = coldSeeds.get(repoDir);
-      if (active !== undefined) {
-        const seeded = yield* Effect.exit(Deferred.await(active));
-        if (Exit.isSuccess(seeded)) return seeded.value;
-        continue;
-      }
-      const done = Deferred.makeUnsafe<string, CopyError | Cause.TimeoutError>();
-      const settle = seed.pipe(
-        Effect.timeout(COLD_SEED_TIMEOUT),
-        Effect.onExit((exit) =>
-          Effect.suspend(() => {
-            if (coldSeeds.get(repoDir) === done) coldSeeds.delete(repoDir);
-            if (Exit.isSuccess(exit)) seededTrees.set(repoDir, tree);
-            return Deferred.done(
-              done,
-              Exit.map(exit, () => tree),
-            );
-          }),
-        ),
-      );
-      yield* Effect.uninterruptible(
-        Effect.suspend(() => {
-          coldSeeds.set(repoDir, done);
-          return scope === undefined
-            ? Effect.forkChild(settle, { startImmediately: true })
-            : Effect.forkIn(settle, scope, { startImmediately: true });
-        }),
-      );
-      yield* Deferred.await(done);
-      return undefined;
+    let active = coldSeeds.get(repoDir);
+    while (active !== undefined) {
+      const exit = yield* Fiber.await(active);
+      if (Exit.isSuccess(exit)) return { _tag: "waited", base: exit.value } as const;
+      if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.failCause(exit.cause);
+      active = coldSeeds.get(repoDir);
     }
+    const fiber = yield* Effect.forkIn(Effect.as(seed, tree), scope).pipe(
+      Effect.tap((forked) =>
+        Effect.sync(() => {
+          coldSeeds.set(repoDir, forked);
+          forked.addObserver((exit) => {
+            if (coldSeeds.get(repoDir) === forked) coldSeeds.delete(repoDir);
+            if (Exit.isSuccess(exit) && tree !== "") seededTrees.set(repoDir, tree);
+          });
+        }),
+      ),
+      Effect.uninterruptible,
+    );
+    yield* Fiber.join(fiber);
+    return { _tag: "seeded" } as const;
   });
 
   // Only a partial clone may lack objects its own trees name; anywhere else that is corruption.
@@ -354,9 +343,13 @@ export const make = (options: {
                 "-q",
                 path.join(staging, "pack"),
               ],
-              { env: borrowing, stdin: `${[...objects].join("\n")}\n` },
+              {
+                env: borrowing,
+                stdin: `${[...objects].join("\n")}\n`,
+                timeoutMs: PACK_OBJECTS_TIMEOUT_MS,
+              },
             )).stdout.trim();
-            if (hash === "") return hash;
+            if (hash === "") return;
             const name = `pack-${hash}`;
             if (promisor) {
               yield* Effect.scoped(
@@ -376,7 +369,6 @@ export const make = (options: {
               (file) => publish(path.join(staging, file), path.join(packDir, file)),
               { discard: true },
             ).pipe(Effect.uninterruptible);
-            return hash;
           }),
           (staging) =>
             fileSystem.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore),
@@ -503,6 +495,7 @@ export const make = (options: {
         if (boundary.length > 0) yield* addShallow(repo, boundary);
         return true;
       });
+      const copyFull = Effect.asVoid(copy(undefined));
       const copyOnto = (base: string) =>
         copy(base).pipe(
           Effect.tap((copied) =>
@@ -520,12 +513,16 @@ export const make = (options: {
           newest.exitCode === 0 && newest.stdout.trim() !== "" ? newest.stdout.trim() : undefined,
         ),
       );
-      const known = seededTrees.get(repo.repoDir) ?? (yield* newestRefTree);
-      if (known !== undefined && (yield* copyOnto(known))) return;
-      const seeded = yield* seedOnce(repo.repoDir, tree, copy(undefined));
-      if (seeded === undefined || (yield* copyOnto(seeded))) return;
-      yield* copy(undefined);
-      seededTrees.set(repo.repoDir, tree);
+      const cached = seededTrees.get(repo.repoDir);
+      if (cached !== undefined && (yield* copyOnto(cached))) return;
+      const refTree = yield* newestRefTree;
+      if (refTree !== undefined && refTree !== cached && (yield* copyOnto(refTree))) return;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const seeded = yield* seedOnce(repo.repoDir, tree, copyFull);
+        if (seeded._tag === "seeded" || (yield* copyOnto(seeded.base))) return;
+      }
+      yield* copyFull;
+      if (tree !== "") seededTrees.set(repo.repoDir, tree);
     },
     (effect, repo, _commit, operation) =>
       effect.pipe(

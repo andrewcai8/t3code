@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { VcsCheckpointStorageError, VcsProcessExitError } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -43,6 +44,7 @@ const makeFixture = Effect.fn("makeFixture")(function* (
   const path = yield* Path.Path;
   const driver = yield* VcsDriver.VcsDriver;
   const platform = yield* HostProcess.Platform;
+  const scope = yield* Effect.scope;
   const sandbox = yield* fs.realPath(
     yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-shadow-repo-" }),
   );
@@ -127,7 +129,7 @@ const makeFixture = Effect.fn("makeFixture")(function* (
       path,
       platform,
       durableWrite: [],
-      ...(overrides.scope === undefined ? {} : { scope: overrides.scope }),
+      scope: overrides.scope ?? scope,
     });
   return {
     fs,
@@ -156,7 +158,9 @@ it.effect("strands no temporary pack when a copy is interrupted while packing", 
     const published = yield* f.packFiles;
 
     const packing = yield* Deferred.make<string>();
+    const seeding = yield* Scope.make();
     const blocked = f.shadowRepos({
+      scope: seeding,
       execute: (input) => {
         if (subcommandOf(input.args) !== "pack-objects") return f.driver.execute(input);
         const staging = f.path.dirname(input.args.at(-1)!);
@@ -178,7 +182,7 @@ it.effect("strands no temporary pack when a copy is interrupted while packing", 
     const staging = yield* Deferred.await(packing);
     assert.strictEqual(f.path.dirname(staging), f.shadow.objectsDir);
     assert.match(f.path.basename(staging), /^\.t3-pack-/);
-    yield* Fiber.interrupt(copying);
+    yield* Scope.close(seeding, Exit.void);
     assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(copying)));
 
     assert.deepStrictEqual(yield* f.leftovers, []);
@@ -308,9 +312,110 @@ it.effect.each(["the shadow", "the shadow and its repository"] as const)(
       yield* repos.materialize(f.shadow, after, "test");
 
       assert.strictEqual(fullListings, 2);
-      assert.strictEqual(lookups, 1);
+      assert.strictEqual(lookups, 2);
       yield* f.verify([next, after]);
     }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("copies onto the newest checkpoint's tree when the tree it last copied was pruned", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture();
+    let fullListings = 0;
+    const packed: Array<number> = [];
+    const repos = f.shadowRepos({
+      execute: (input) =>
+        Effect.suspend(() => {
+          const command = subcommandOf(input.args);
+          if (
+            command === "rev-list" &&
+            input.args.includes("--objects") &&
+            !input.args.some((arg) => arg.startsWith("^"))
+          )
+            fullListings++;
+          if (command === "pack-objects") {
+            packed.push((input.stdin ?? "").split("\n").filter(Boolean).length);
+          }
+          return f.driver.execute(input);
+        }),
+    });
+    yield* repos.ensure(f.shadow, f.source, "test");
+    const kept = yield* f.commit("kept");
+    yield* repos.materialize(f.shadow, kept, "test");
+    yield* f.inShadow(["update-ref", "refs/t3/checkpoints/test/kept", kept]);
+    const pruned = yield* f.commit("pruned");
+    const prunedTree = yield* f.stdout(f.source, ["rev-parse", `${pruned}^{tree}`]);
+    yield* repos.materialize(f.shadow, pruned, "test");
+    yield* f.inShadow(["gc", "--quiet", "--prune=now"]);
+    assert.isFalse(yield* f.holds(prunedTree));
+
+    const next = yield* f.commit("next");
+    yield* repos.materialize(f.shadow, next, "test");
+
+    assert.strictEqual(fullListings, 1);
+    assert.deepStrictEqual(packed.slice(2), [6]);
+    yield* f.verify([kept, next]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("fails a cold copy whose object listing fails and keeps nothing from it", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture();
+    let breakListing = true;
+    const listings: Array<"full" | "onto"> = [];
+    const repos = f.shadowRepos({
+      execute: (input) => {
+        if (subcommandOf(input.args) !== "rev-list" || !input.args.includes("--objects")) {
+          return f.driver.execute(input);
+        }
+        const onto = input.args.some((arg) => arg.startsWith("^"));
+        listings.push(onto ? "onto" : "full");
+        return f.driver.execute(
+          breakListing && !onto ? { ...input, args: [...input.args, "0".repeat(40)] } : input,
+        );
+      },
+    });
+    yield* repos.ensure(f.shadow, f.source, "test");
+    const first = yield* f.commit("first");
+
+    const error = yield* Effect.flip(repos.materialize(f.shadow, first, "test"));
+    assert.instanceOf(error, VcsCheckpointStorageError);
+    assert.strictEqual(error.stage, "publish");
+    assert.instanceOf(error.cause, VcsProcessExitError);
+    assert.isFalse(yield* f.holds(first));
+
+    breakListing = false;
+    listings.length = 0;
+    yield* repos.materialize(f.shadow, first, "test");
+    assert.deepStrictEqual(listings, ["full"]);
+    assert.deepStrictEqual(yield* f.leftovers, []);
+    yield* f.verify([first]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("interrupts cold copies once the scope that runs them is closed", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture();
+    const commands: Array<string | undefined> = [];
+    const scope = yield* Scope.make();
+    yield* Scope.close(scope, Exit.void);
+    const repos = f.shadowRepos({
+      scope,
+      execute: (input) => {
+        commands.push(subcommandOf(input.args));
+        return f.driver.execute(input);
+      },
+    });
+    yield* repos.ensure(f.shadow, f.source, "test");
+    const first = yield* f.commit("first");
+
+    const exits = yield* Effect.forEach([first, first], (commit) =>
+      Effect.exit(repos.materialize(f.shadow, commit, "test")),
+    );
+    assert.isTrue(exits.every(Exit.hasInterrupts));
+    assert.notInclude(commands, "pack-objects");
+    assert.isFalse(yield* f.holds(first));
+    assert.deepStrictEqual(yield* f.leftovers, []);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
 it.effect.each(["alone", "beside an ordinary pack of the same objects"] as const)(
