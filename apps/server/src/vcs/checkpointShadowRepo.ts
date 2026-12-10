@@ -2,9 +2,9 @@ import { VcsCheckpointStorageError, type VcsError } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
@@ -83,7 +83,7 @@ export const make = (options: {
   const partialSources = new Map<string, boolean>();
   const locks = new Map<string, Semaphore.Semaphore>();
   const seededTrees = new Map<string, string>();
-  const coldSeeds = new Map<string, Fiber.Fiber<string, CopyError>>();
+  const coldSeeds = new Map<string, Deferred.Deferred<string, CopyError>>();
 
   const renameUnlessPresent = (from: string, to: string) =>
     fileSystem
@@ -257,28 +257,42 @@ export const make = (options: {
     repoDir: string,
     tree: string,
     seed: Effect.Effect<void, CopyError>,
+    cacheTree: boolean,
   ) {
-    let active = coldSeeds.get(repoDir);
-    while (active !== undefined) {
-      const exit = yield* Fiber.await(active);
+    while (true) {
+      const claim = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const active = coldSeeds.get(repoDir);
+          if (active !== undefined) return { _tag: "wait", done: active } as const;
+          const base = cacheTree ? seededTrees.get(repoDir) : undefined;
+          if (base !== undefined) return { _tag: "cached", base } as const;
+          const done = Deferred.makeUnsafe<string, CopyError>();
+          coldSeeds.set(repoDir, done);
+          const fiber = yield* Effect.forkIn(Effect.as(seed, tree), scope).pipe(
+            Effect.onError((cause) =>
+              Effect.sync(() => {
+                if (coldSeeds.get(repoDir) === done) coldSeeds.delete(repoDir);
+                Deferred.doneUnsafe(done, Effect.failCause(cause));
+              }),
+            ),
+          );
+          fiber.addObserver((exit) => {
+            if (cacheTree && Exit.isSuccess(exit)) seededTrees.set(repoDir, tree);
+            if (coldSeeds.get(repoDir) === done) coldSeeds.delete(repoDir);
+            Deferred.doneUnsafe(done, exit);
+          });
+          return { _tag: "lead", done } as const;
+        }),
+      );
+      if (claim._tag === "cached") return { _tag: "waited", base: claim.base } as const;
+      if (claim._tag === "lead") {
+        yield* Deferred.await(claim.done);
+        return { _tag: "seeded" } as const;
+      }
+      const exit = yield* Effect.exit(Deferred.await(claim.done));
       if (Exit.isSuccess(exit)) return { _tag: "waited", base: exit.value } as const;
       if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.failCause(exit.cause);
-      active = coldSeeds.get(repoDir);
     }
-    const fiber = yield* Effect.forkIn(Effect.as(seed, tree), scope).pipe(
-      Effect.tap((forked) =>
-        Effect.sync(() => {
-          coldSeeds.set(repoDir, forked);
-          forked.addObserver((exit) => {
-            if (coldSeeds.get(repoDir) === forked) coldSeeds.delete(repoDir);
-            if (Exit.isSuccess(exit) && tree !== "") seededTrees.set(repoDir, tree);
-          });
-        }),
-      ),
-      Effect.uninterruptible,
-    );
-    yield* Fiber.join(fiber);
-    return { _tag: "seeded" } as const;
   });
 
   // Only a partial clone may lack objects its own trees name; anywhere else that is corruption.
@@ -500,7 +514,7 @@ export const make = (options: {
         copy(base).pipe(
           Effect.tap((copied) =>
             Effect.sync(() => {
-              if (copied) seededTrees.set(repo.repoDir, tree);
+              if (copied && !partialClone) seededTrees.set(repo.repoDir, tree);
               else if (seededTrees.get(repo.repoDir) === base) seededTrees.delete(repo.repoDir);
             }),
           ),
@@ -513,16 +527,14 @@ export const make = (options: {
           newest.exitCode === 0 && newest.stdout.trim() !== "" ? newest.stdout.trim() : undefined,
         ),
       );
-      const cached = seededTrees.get(repo.repoDir);
+      const cached = partialClone ? undefined : seededTrees.get(repo.repoDir);
       if (cached !== undefined && (yield* copyOnto(cached))) return;
-      const refTree = yield* newestRefTree;
+      const refTree = coldSeeds.has(repo.repoDir) ? undefined : yield* newestRefTree;
       if (refTree !== undefined && refTree !== cached && (yield* copyOnto(refTree))) return;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const seeded = yield* seedOnce(repo.repoDir, tree, copyFull);
+      while (true) {
+        const seeded = yield* seedOnce(repo.repoDir, tree, copyFull, !partialClone);
         if (seeded._tag === "seeded" || (yield* copyOnto(seeded.base))) return;
       }
-      yield* copyFull;
-      if (tree !== "") seededTrees.set(repo.repoDir, tree);
     },
     (effect, repo, _commit, operation) =>
       effect.pipe(

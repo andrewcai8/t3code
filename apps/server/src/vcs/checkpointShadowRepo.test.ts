@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -36,6 +37,11 @@ const subcommandOf = (args: ReadonlyArray<string>) => {
   while (rest[index] === "-c") index += 2;
   return rest[index];
 };
+
+const isFullListing = (args: ReadonlyArray<string>) =>
+  subcommandOf(args) === "rev-list" &&
+  args.includes("--objects") &&
+  !args.some((arg) => arg.startsWith("^"));
 
 const makeFixture = Effect.fn("makeFixture")(function* (
   options: { readonly files?: number; readonly cloneArgs?: ReadonlyArray<string> } = {},
@@ -219,16 +225,15 @@ it.effect.each(["files", "reftable"] as const)(
 
       const seedPacking = yield* Deferred.make<void>();
       const releaseSeed = yield* Deferred.make<void>();
-      const secondLookedUp = yield* Deferred.make<void>();
+      const secondReadLineage = yield* Deferred.make<void>();
       const packed: Array<number> = [];
       let fullListings = 0;
       let lookups = 0;
+      let lineages = 0;
       const execute: Execute = (input) =>
         Effect.gen(function* () {
           const command = subcommandOf(input.args);
-          if (command === "rev-list" && input.args.includes("--objects")) {
-            if (!input.args.some((arg) => arg.startsWith("^"))) fullListings++;
-          }
+          if (isFullListing(input.args)) fullListings++;
           if (command === "pack-objects") {
             packed.push((input.stdin ?? "").split("\n").filter(Boolean).length);
             if (packed.length === 1) {
@@ -236,9 +241,10 @@ it.effect.each(["files", "reftable"] as const)(
               yield* Deferred.await(releaseSeed);
             }
           }
+          if (command === "for-each-ref") lookups++;
           const result = yield* f.driver.execute(input);
-          if (command === "for-each-ref" && ++lookups === 2) {
-            yield* Deferred.succeed(secondLookedUp, undefined);
+          if (command === "rev-list" && input.args.includes("--no-walk=unsorted")) {
+            if (++lineages === 2) yield* Deferred.succeed(secondReadLineage, undefined);
           }
           return result;
         });
@@ -253,7 +259,7 @@ it.effect.each(["files", "reftable"] as const)(
       const second = yield* repos
         .materialize(f.shadow, two, "test")
         .pipe(Effect.forkChild({ startImmediately: true }));
-      yield* Deferred.await(secondLookedUp);
+      yield* Deferred.await(secondReadLineage);
       yield* Fiber.interrupt(first);
       assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(first)));
       assert.deepStrictEqual(packed.length, 1);
@@ -264,13 +270,86 @@ it.effect.each(["files", "reftable"] as const)(
 
       assert.isTrue(yield* f.holds(one));
       assert.strictEqual(fullListings, 1);
-      assert.strictEqual(lookups, 2);
+      assert.strictEqual(lookups, 1);
       assert.isAtLeast(packed[0]!, 40);
       assert.deepStrictEqual(packed.slice(1), [3, 3]);
       assert.deepStrictEqual(yield* f.leftovers, []);
       yield* f.verify(checkpoints);
       yield* Scope.close(scope, Exit.void);
     }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("copies onto a cold seed that finished while another caller looked up checkpoints", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture();
+    const lookedUp = yield* Deferred.make<void>();
+    const releaseLookup = yield* Deferred.make<void>();
+    let fullListings = 0;
+    let lookups = 0;
+    const repos = f.shadowRepos({
+      execute: (input) =>
+        Effect.gen(function* () {
+          if (isFullListing(input.args)) fullListings++;
+          const result = yield* f.driver.execute(input);
+          if (subcommandOf(input.args) === "for-each-ref" && ++lookups === 1) {
+            yield* Deferred.succeed(lookedUp, undefined);
+            yield* Deferred.await(releaseLookup);
+          }
+          return result;
+        }),
+    });
+    yield* repos.ensure(f.shadow, f.source, "test");
+    const one = yield* f.commit("one");
+    const two = yield* f.commit("two");
+
+    const late = yield* repos
+      .materialize(f.shadow, two, "test")
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(lookedUp);
+    yield* repos.materialize(f.shadow, one, "test");
+    yield* Deferred.succeed(releaseLookup, undefined);
+    yield* Fiber.join(late);
+
+    assert.strictEqual(lookups, 2);
+    assert.strictEqual(fullListings, 1);
+    yield* f.verify([one, two]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("seeds a cold shadow once when the scheduler yields between every operation", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture();
+    const processBudget = yield* Scheduler.MaxOpsBeforeYield;
+    const bothLookedUp = yield* Deferred.make<void>();
+    let fullListings = 0;
+    let lookups = 0;
+    const repos = f.shadowRepos({
+      execute: (input) =>
+        Effect.gen(function* () {
+          if (isFullListing(input.args)) fullListings++;
+          const result = yield* f.driver
+            .execute(input)
+            .pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, processBudget));
+          if (subcommandOf(input.args) === "for-each-ref") {
+            if (++lookups === 2) yield* Deferred.succeed(bothLookedUp, undefined);
+            yield* Deferred.await(bothLookedUp);
+          }
+          return result;
+        }),
+    });
+    yield* repos.ensure(f.shadow, f.source, "test");
+    const one = yield* f.commit("one");
+    const two = yield* f.commit("two");
+
+    yield* Effect.forEach([one, two], (commit) => repos.materialize(f.shadow, commit, "test"), {
+      concurrency: "unbounded",
+      discard: true,
+    }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 1));
+
+    assert.strictEqual(lookups, 2);
+    assert.strictEqual(fullListings, 1);
+    yield* f.verify([one, two]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
 it.effect.each(["the shadow", "the shadow and its repository"] as const)(
@@ -285,12 +364,7 @@ it.effect.each(["the shadow", "the shadow and its repository"] as const)(
           Effect.suspend(() => {
             const command = subcommandOf(input.args);
             if (command === "for-each-ref") lookups++;
-            if (
-              command === "rev-list" &&
-              input.args.includes("--objects") &&
-              !input.args.some((arg) => arg.startsWith("^"))
-            )
-              fullListings++;
+            if (isFullListing(input.args)) fullListings++;
             return f.driver.execute(input);
           }),
       });
@@ -326,12 +400,7 @@ it.effect("copies onto the newest checkpoint's tree when the tree it last copied
       execute: (input) =>
         Effect.suspend(() => {
           const command = subcommandOf(input.args);
-          if (
-            command === "rev-list" &&
-            input.args.includes("--objects") &&
-            !input.args.some((arg) => arg.startsWith("^"))
-          )
-            fullListings++;
+          if (isFullListing(input.args)) fullListings++;
           if (command === "pack-objects") {
             packed.push((input.stdin ?? "").split("\n").filter(Boolean).length);
           }
@@ -479,4 +548,26 @@ it.effect.each(["alone", "beside an ordinary pack of the same objects"] as const
       assert.deepStrictEqual(yield* f.leftovers, []);
       yield* f.verify([head]);
     }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("copies a partial clone's tree again once the shadow released its promisor packs", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture({ cloneArgs: ["--filter=blob:none", "--no-checkout"] });
+    const repos = f.shadowRepos();
+    yield* repos.ensure(f.shadow, f.source, "test");
+    const head = yield* f.stdout(f.source, ["rev-parse", "HEAD"]);
+    yield* repos.materialize(f.shadow, head, "test");
+    yield* f.verify([head]);
+
+    yield* f.inShadow(["update-ref", "-d", "refs/t3/checkpoints/test/0"]);
+    for (const file of yield* f.packFiles) {
+      if (file.endsWith(".promisor")) {
+        yield* f.fs.remove(f.path.join(f.shadow.objectsDir, "pack", file));
+      }
+    }
+    yield* f.inShadow(["gc", "--auto", "--quiet"]);
+
+    yield* repos.materialize(f.shadow, head, "test");
+    yield* f.verify([head]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
 );
