@@ -807,3 +807,92 @@ it.effect("a dispatch that never returns does not stop other due tasks", () =>
     }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect("a task bound to an archived thread pauses on its next fire", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+    const runDueWork = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+    const archivedAt = yield* Ref.make<DateTime.Utc | null>(null);
+    const sends = yield* Ref.make(0);
+    const layerDependencies = Layer.mergeAll(
+      NodeCrypto.layer,
+      ManagedPolicy.layerTest(),
+      Layer.mock(Scheduler.Scheduler)({
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(runDueWork, work.pipe(Effect.provideContext(context), Effect.ignore)),
+                ),
+              ),
+      }),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: "/projects",
+        isScratchProject: () => Effect.succeed(false),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: () =>
+          Ref.get(archivedAt).pipe(
+            Effect.map(
+              (at) =>
+                ({
+                  projectId: "project-archived-thread",
+                  deletedAt: null,
+                  archivedAt: at,
+                }) as never,
+            ),
+          ),
+        getThreadRecords: () => Effect.succeed({ runs: [] } as never),
+        sendToThread: (input) =>
+          Ref.update(sends, (count) => count + 1).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new ThreadManagementService.ThreadManagementThreadArchivedError({
+                  threadId: input.threadId,
+                }),
+              ),
+            ),
+          ),
+      }),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* decodeUpsertInput({
+          title: "Check deploys",
+          prompt: "Check the deploys.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60 * 60 * 1000 },
+          projectId: "project-archived-thread",
+          threadId: "thread:archived-later",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }),
+      );
+      yield* Ref.set(archivedAt, DateTime.makeUnsafe("2026-07-01T09:30:00.000Z"));
+      for (let hour = 0; hour < 3; hour++) {
+        yield* TestClock.adjust("1 hour");
+        yield* Effect.flatten(Ref.get(runDueWork));
+      }
+
+      expect(yield* Ref.get(sends)).toBe(1);
+      const [paused] = (yield* service.list()).tasks;
+      expect(paused).toMatchObject({
+        enabled: false,
+        nextRunAt: null,
+        lastRunStatus: "failed",
+        lastRunError:
+          "Paused because its thread is archived. Unarchive it or pick another destination, then turn the task back on.",
+        runCount: 1,
+      });
+      const resumed = yield* service.setEnabled({ id: task.id, enabled: true });
+      expect(resumed.task.enabled).toBe(true);
+      expect(resumed.task.nextRunAt).not.toBeNull();
+    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
