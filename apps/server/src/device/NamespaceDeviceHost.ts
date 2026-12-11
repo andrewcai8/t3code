@@ -241,6 +241,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   // Each opened Mac's simulators from its last good listing, by hub id. A Mac listed here
   // without a connection lost its forward; it keeps its devices while it reconnects.
   const listed = new Map<string, ReadonlyArray<DeviceHost.HostDevice>>();
+  const listedSeq = new Map<string, number>();
   const locks = new Map<string, Semaphore.Semaphore>();
   const reconnecting = new Set<string>();
   // Macs whose remote hub was started, even before their forward is published, so stop() reaches them.
@@ -249,6 +250,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   let epoch = 0;
   let listStarts = 0;
   let publishedListStart = 0;
+  let macListSeq = 0;
   let ready: DeviceHost.DeviceHostReady | null = null;
   let platforms: ReadonlyArray<DevicePlatformAvailability> = [];
 
@@ -629,9 +631,31 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       const connection = connections.get(instanceId);
       connections.delete(instanceId);
       listed.delete(instanceId);
+      listedSeq.delete(instanceId);
       startedHubs.delete(instanceId);
       return connection ? Scope.close(connection.scope, Exit.void) : Effect.void;
     });
+
+  const placeholderDevice = (instance: NamespaceInstance): DeviceHost.HostDevice => ({
+    id: formatNamespaceDeviceId({ kind: "instance", instanceId: instance.instanceId }),
+    platform: "ios",
+    name: "iOS Simulator",
+    version: instance.name,
+    booted: false,
+    physical: false,
+  });
+
+  const recordListed = (
+    instanceId: string,
+    seq: number,
+    simulators: ReadonlyArray<DeviceHost.HostDevice>,
+  ) => {
+    if (!instances.has(instanceId)) return listed.get(instanceId) ?? [];
+    if (seq < (listedSeq.get(instanceId) ?? 0)) return listed.get(instanceId) ?? simulators;
+    listedSeq.set(instanceId, seq);
+    listed.set(instanceId, simulators);
+    return simulators;
+  };
 
   const asHostDevice = (instanceId: string, simulator: DeviceHost.HostDevice) => ({
     ...simulator,
@@ -648,17 +672,9 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     const connection = connections.get(instance.instanceId);
     if (!connection && !remembered) {
       return {
-        devices: [
-          {
-            id: formatNamespaceDeviceId({ kind: "instance", instanceId: instance.instanceId }),
-            platform: "ios",
-            name: "iOS Simulator",
-            version: instance.name,
-            booted: false,
-            physical: false,
-          } satisfies DeviceHost.HostDevice,
-        ],
+        devices: [placeholderDevice(instance)],
         detail: undefined,
+        fallback: false,
       };
     }
     if (!connection && !reconnecting.has(instance.instanceId)) {
@@ -669,6 +685,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
         Effect.forkIn(hostScope),
       );
     }
+    const seq = ++macListSeq;
     const fresh = connection
       ? yield* connection.hub.list.pipe(
           Effect.map((result) =>
@@ -678,8 +695,11 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
         )
       : Option.none();
     if (Option.isSome(fresh)) {
-      const simulators = fresh.value.devices.filter((device) => device.platform === "ios");
-      listed.set(instance.instanceId, simulators);
+      const simulators = recordListed(
+        instance.instanceId,
+        seq,
+        fresh.value.devices.filter((device) => device.platform === "ios"),
+      );
       const emptyDetail =
         simulators.length === 0
           ? `${instance.name} has no iOS Simulators. Create one there with Xcode or xcrun simctl create.`
@@ -687,13 +707,16 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       return {
         devices: simulators.map((simulator) => asHostDevice(instance.instanceId, simulator)),
         detail: fresh.value.detail ?? emptyDetail,
+        fallback: false,
       };
     }
+    const latest = listed.get(instance.instanceId) ?? remembered ?? [];
     return {
-      devices: (remembered ?? []).map((simulator) => asHostDevice(instance.instanceId, simulator)),
+      devices: latest.map((simulator) => asHostDevice(instance.instanceId, simulator)),
       detail: connection
         ? `Could not list the simulators on ${instance.name}; showing the last ones listed.`
         : `Reconnecting to ${instance.name}.`,
+      fallback: true,
     };
   });
 
@@ -711,12 +734,14 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       ),
     );
     if (listStart < publishedListStart) {
-      const currentRunning = [...instances.values()];
-      const macs = yield* Effect.forEach(currentRunning, listMac, { concurrency: 4 });
-      const details = macs.flatMap((mac) => (mac.detail ? [mac.detail] : []));
       return {
-        devices: macs.flatMap((mac) => mac.devices),
-        detail: details.length > 0 ? details.join("\n") : undefined,
+        devices: [...instances.values()].flatMap((instance) => {
+          const cached = listed.get(instance.instanceId);
+          return cached
+            ? cached.map((simulator) => asHostDevice(instance.instanceId, simulator))
+            : [placeholderDevice(instance)];
+        }),
+        detail: undefined,
       };
     }
     publishedListStart = listStart;
@@ -734,9 +759,11 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     );
     const macs = yield* Effect.forEach(running, listMac, { concurrency: 4 });
     const details = macs.flatMap((mac) => (mac.detail ? [mac.detail] : []));
+    const allFallback = macs.length > 0 && macs.every((mac) => mac.fallback) && ended.length === 0;
     return {
       devices: macs.flatMap((mac) => mac.devices),
       detail: details.length > 0 ? details.join("\n") : undefined,
+      ...(allFallback ? { incompletePlatforms: ["ios" as const] } : {}),
     };
   }).pipe(Effect.withSpan("NamespaceDeviceHost.list"));
 

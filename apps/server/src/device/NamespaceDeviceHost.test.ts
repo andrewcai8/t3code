@@ -170,6 +170,7 @@ const startHub = Effect.acquireRelease(
           simulators: ReadonlyArray<HubSimulator>;
           onReadyz?: () => Promise<void>;
           onBoot?: () => Promise<void>;
+          onDevices?: () => Promise<{ readonly status?: number } | void>;
         };
       }>((resolve) => {
         const calls: Array<{ call: string; authorization?: string }> = [];
@@ -177,6 +178,7 @@ const startHub = Effect.acquireRelease(
           simulators: ReadonlyArray<HubSimulator>;
           onReadyz?: () => Promise<void>;
           onBoot?: () => Promise<void>;
+          onDevices?: () => Promise<{ readonly status?: number } | void>;
         } = { simulators: [] };
         const server = NodeHttp.createServer(async (request, response) => {
           const url = new URL(request.url ?? "/", "http://hub");
@@ -200,15 +202,22 @@ const startHub = Effect.acquireRelease(
             response.setHeader("content-type", "application/json");
             response.end(JSON.stringify(value));
           };
-          if (url.pathname === "/api/devices")
+          if (url.pathname === "/api/devices") {
+            const snapshot = state.simulators;
+            const override = state.onDevices ? await state.onDevices() : undefined;
+            if (override?.status && override.status !== 200) {
+              response.statusCode = override.status;
+              return response.end("unavailable");
+            }
             return json({
-              simulators: state.simulators.map((simulator) => ({
+              simulators: snapshot.map((simulator) => ({
                 ...simulator,
                 platform: "ios",
                 physical: false,
               })),
               emulators: [],
             });
+          }
           if (url.pathname === "/api/devices/boot") {
             if (state.onBoot) await state.onBoot();
             const { id } = JSON.parse(body) as { id: string };
@@ -1054,6 +1063,81 @@ describe("Namespace device host", () => {
           entry.call.startsWith("POST /api/devices/boot"),
         );
         expect(bootPosts).toHaveLength(0);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "preserves active sessions when a stale simulator listing arrives before a transient HTTP 503",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        const simA: HubSimulator = {
+          id: RUNNING,
+          name: "iPhone 17",
+          version: "iOS 27.2",
+          booted: true,
+        };
+        const simB: HubSimulator = {
+          id: NEWEST_IPHONE,
+          name: "iPhone 17 Pro",
+          version: "iOS 27.2",
+          booted: true,
+        };
+        hub.state.simulators = [simA];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        // Open simulator A first so the Mac is connected.
+        const sessionA = yield* service.open({
+          threadId: ThreadId.make("thread-a"),
+          hostId: host.id,
+          deviceId: "ns:tkbgdh6fp4seo",
+          platform: "ios",
+        });
+        expect(sessionA.deviceId).toBe(`ns:tkbgdh6fp4seo:${RUNNING}`);
+
+        // Hold an older GET /api/devices response that only captured [simA].
+        const staleDevicesEntered = Promise.withResolvers<void>();
+        const releaseStaleDevices = Promise.withResolvers<void>();
+        let holdOnce = true;
+        hub.state.onDevices = async () => {
+          if (!holdOnce) return undefined;
+          holdOnce = false;
+          staleDevicesEntered.resolve();
+          await releaseStaleDevices.promise;
+          return undefined;
+        };
+
+        const staleListFiber = yield* Effect.forkChild(service.list);
+        yield* Effect.promise(() => staleDevicesEntered.promise);
+
+        // Newer refresh sees [simA, simB], and a second thread opens simB.
+        hub.state.simulators = [simA, simB];
+        const sessionB = yield* service.open({
+          threadId: ThreadId.make("thread-b"),
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`,
+          platform: "ios",
+        });
+        expect(sessionB.deviceId).toBe(`ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`);
+
+        // Release the stale [simA]-only response, then fail the next simulator listing with 503.
+        releaseStaleDevices.resolve();
+        yield* Fiber.join(staleListFiber);
+
+        hub.state.onDevices = async () => ({ status: 503 });
+        const after503 = yield* service.list;
+        expect(after503.sessions.map((session) => session.deviceId).sort()).toEqual(
+          [`ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`, `ns:tkbgdh6fp4seo:${RUNNING}`].sort(),
+        );
+        expect(after503.devices.map((device) => device.id).sort()).toEqual(
+          [`ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`, `ns:tkbgdh6fp4seo:${RUNNING}`].sort(),
+        );
       }).pipe(
         Effect.scoped,
         Effect.provide(

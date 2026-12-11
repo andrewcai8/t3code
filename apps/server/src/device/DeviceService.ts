@@ -719,6 +719,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                 (session) =>
                   session.hostId !== ready.hostId ||
                   !before.has(sessionKey(session)) ||
+                  incompletePlatforms.includes(session.platform) ||
                   devices.some((device) => device.id === session.deviceId),
               )
             : state.sessions,
