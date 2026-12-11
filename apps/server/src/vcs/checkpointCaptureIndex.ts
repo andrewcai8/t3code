@@ -6,8 +6,10 @@ import type * as FileSystem from "effect/FileSystem";
 import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -66,7 +68,31 @@ export const scratchFreeBytes = (dir: string) =>
 const scratchRootOf = (path: Path.Path, scratch: string, gitDir: string) =>
   path.join(scratch, hex(gitDir));
 
-/** Removes the capture indexes of scopes whose refs were deleted, on disk and in the scratch. */
+/** Every user can write to /dev/shm, so only a folder no one else can write to is trusted. */
+const isPrivateFolder = (fileSystem: FileSystem.FileSystem, dir: string, uid: number | undefined) =>
+  fileSystem.lstat(dir).pipe(
+    Effect.map(
+      (info) =>
+        uid !== undefined &&
+        info.type === "Directory" &&
+        (info.mode & 0o777) === 0o700 &&
+        Option.getOrUndefined(info.uid) === uid,
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+
+const ignoreAlreadyExists = (effect: Effect.Effect<void, PlatformError.PlatformError>) =>
+  effect.pipe(
+    Effect.catchIf(
+      (cause) => cause.reason._tag === "AlreadyExists",
+      () => Effect.void,
+    ),
+  );
+
+/**
+ * Removes the capture indexes of scopes whose refs were deleted, on disk and in the scratch when
+ * the scratch is this user's private folder.
+ */
 export const removeForScopes = Effect.fn("GitVcsDriver.checkpoints.removeCaptureIndexes")(
   function* (
     fileSystem: FileSystem.FileSystem,
@@ -76,8 +102,10 @@ export const removeForScopes = Effect.fn("GitVcsDriver.checkpoints.removeCapture
     scopeRefPrefixes: Iterable<string>,
   ) {
     const prefixes = [...scopeRefPrefixes].map(scopeDirectoryPrefix);
+    const trusted =
+      scratch !== null && (yield* isPrivateFolder(fileSystem, scratch, yield* HostProcess.UserId));
     yield* Effect.forEach(
-      scratch === null ? [gitDir] : [gitDir, scratchRootOf(path, scratch, gitDir)],
+      trusted ? [gitDir, scratchRootOf(path, scratch, gitDir)] : [gitDir],
       (indexRoot) =>
         Effect.gen(function* () {
           const root = storeRoot(path, indexRoot);
@@ -146,26 +174,13 @@ export const make = (
     const { dir } = scratch;
     if (dir === null) return Effect.succeed(gitDir);
     return Effect.gen(function* () {
-      // Every user can write to /dev/shm, so only a folder no one else can write to is trusted.
-      yield* fileSystem.makeDirectory(dir, { mode: 0o700 }).pipe(
-        Effect.catchIf(
-          (cause) => cause.reason._tag === "AlreadyExists",
-          () => Effect.void,
-        ),
-      );
-      const info = yield* fileSystem.lstat(dir);
-      if (
-        info.type !== "Directory" ||
-        (info.mode & 0o777) !== 0o700 ||
-        (scratch.uid !== undefined && Option.isSome(info.uid) && info.uid.value !== scratch.uid)
-      ) {
-        return gitDir;
-      }
+      yield* fileSystem.makeDirectory(dir, { mode: 0o700 }).pipe(ignoreAlreadyExists);
+      if (!(yield* isPrivateFolder(fileSystem, dir, scratch.uid))) return gitDir;
       yield* fileSystem.access(dir, { writable: true });
       if ((yield* scratch.freeBytes(dir)) < MIN_SCRATCH_FREE_BYTES) return gitDir;
       const scratchRoot = scratchRootOf(path, dir, gitDir);
-      yield* fileSystem.makeDirectory(scratchRoot, { recursive: true });
-      return scratchRoot;
+      yield* fileSystem.makeDirectory(scratchRoot).pipe(ignoreAlreadyExists);
+      return (yield* fileSystem.lstat(scratchRoot)).type === "Directory" ? scratchRoot : gitDir;
     }).pipe(Effect.orElseSucceed(() => gitDir));
   };
 

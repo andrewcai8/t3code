@@ -160,9 +160,10 @@ export const deriveServerPaths = Effect.fn(function* (
   options: DeriveServerPathsOptions = {},
 ): Effect.fn.Return<ServerDerivedPaths, never, Path.Path> {
   const { join } = yield* Path.Path;
+  const uid = yield* HostProcess.UserId;
   const checkpointScratchDir =
-    (yield* HostProcess.Platform) === "linux"
-      ? `/dev/shm/t3-checkpoint-${(yield* HostProcess.UserId) ?? "user"}`
+    (yield* HostProcess.Platform) === "linux" && uid !== undefined
+      ? `/dev/shm/t3-checkpoint-${uid}`
       : null;
   const stateDir = join(
     baseDir,
