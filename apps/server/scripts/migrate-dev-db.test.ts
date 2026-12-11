@@ -554,6 +554,171 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       }),
   );
 
+  it.effect(
+    "retries again when a previously missing blob is restored and then replaced before staging",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sourceDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "migrate-dev-db-restore-src-",
+        });
+        const destDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "migrate-dev-db-restore-dest-",
+        });
+        const source = yield* createFixtureSource(sourceDir);
+        yield* withDatabase(
+          source,
+          Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA journal_mode = WAL`),
+        );
+        const sourceBlobs = path.join(path.dirname(source), "turn-blobs");
+        const live = Context.get(
+          yield* Layer.build(TurnBlobStore.layerAt(sourceBlobs)),
+          TurnBlobStore.TurnBlobStore,
+        );
+        const threadId = ThreadId.make("stopped-thread");
+        const itemA = TurnItemId.make("turn-item:restore-a");
+        const itemB = TurnItemId.make("turn-item:restore-b");
+        const initialA = "initial-a\n".padEnd(15_000, "a");
+        const replacementA = "replacement-a\n".padEnd(15_000, "r");
+        const initialB = "initial-b\n".padEnd(15_000, "b");
+        const replacementB = "replacement-b\n".padEnd(15_000, "z");
+        yield* writeLargeOutput(source, threadId, itemA, initialA, live);
+        const [fileA] = (yield* fs.readDirectory(sourceBlobs, { recursive: true })).filter(
+          (entry) => entry.endsWith(".blob"),
+        );
+        const pathA = path.join(sourceBlobs, fileA!);
+        const savedBytesA = yield* fs.readFile(pathA);
+        // Remove A before the seed starts, and add healthy B.
+        yield* fs.remove(pathA);
+        yield* writeLargeOutput(source, threadId, itemB, initialB, live);
+
+        const cleanUpLive = Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* live.sweep(sql);
+          yield* live.collectOrphans(sql);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: source })));
+        const services = yield* Effect.context<Digest.Digest | FileSystem.FileSystem | Path.Path>();
+        let attempt = 0;
+        const raceRestoreThenReplace: Statement.Transformer = (statement) => {
+          if (!statement.compile()[0].includes("src.orchestration_v2_turn_item_blobs")) {
+            return Effect.succeed(statement);
+          }
+          attempt++;
+          if (attempt === 1) {
+            // Attempt 1 sees missing A and loses B to a concurrent write, forcing a retry.
+            return Effect.gen(function* () {
+              yield* writeLargeOutput(source, threadId, itemB, replacementB, live);
+              yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
+              yield* cleanUpLive;
+              // Restore A on disk before Attempt 2 opens.
+              yield* fs.writeFile(pathA, savedBytesA);
+            }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
+          }
+          if (attempt === 2) {
+            // Attempt 2 starts with restored A, then loses A to a concurrent replacement + sweep.
+            return Effect.gen(function* () {
+              yield* writeLargeOutput(source, threadId, itemA, replacementA, live);
+              yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
+              yield* cleanUpLive;
+            }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
+          }
+          return Effect.succeed(statement);
+        };
+
+        const result = yield* runMigrateDevDb(
+          { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+          { sharedHome: sourceDir },
+        ).pipe(Effect.provideService(Statement.CurrentTransformer, raceRestoreThenReplace));
+
+        assert.equal(attempt, 3);
+        assert.equal(yield* readOutput(result.databasePath, threadId, itemA), replacementA);
+        assert.equal(yield* readOutput(result.databasePath, threadId, itemB), replacementB);
+      }),
+  );
+
+  it.effect(
+    "clears staged hard links on retry so a source blob repaired by rename is copied intact",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sourceDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "migrate-dev-db-repair-src-",
+        });
+        const destDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "migrate-dev-db-repair-dest-",
+        });
+        const source = yield* createFixtureSource(sourceDir);
+        yield* withDatabase(
+          source,
+          Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA journal_mode = WAL`),
+        );
+        const sourceBlobs = path.join(path.dirname(source), "turn-blobs");
+        const live = Context.get(
+          yield* Layer.build(TurnBlobStore.layerAt(sourceBlobs)),
+          TurnBlobStore.TurnBlobStore,
+        );
+        const threadId = ThreadId.make("stopped-thread");
+        const itemA = TurnItemId.make("turn-item:repaired-a");
+        const itemB = TurnItemId.make("turn-item:racing-b");
+        const intactA = "intact-a\n".padEnd(15_000, "a");
+        const initialB = "initial-b\n".padEnd(15_000, "b");
+        const replacementB = "replacement-b\n".padEnd(15_000, "z");
+        yield* writeLargeOutput(source, threadId, itemA, intactA, live);
+        const [fileA] = (yield* fs.readDirectory(sourceBlobs, { recursive: true })).filter(
+          (entry) => entry.endsWith(".blob"),
+        );
+        const pathA = path.join(sourceBlobs, fileA!);
+        const goodBytesA = yield* fs.readFile(pathA);
+        // Corrupt A in place so Attempt 1 stages a hard link to the damaged inode.
+        const damagedBytesA = new Uint8Array(goodBytesA);
+        damagedBytesA[0] = damagedBytesA[0] === 0x61 ? 0x62 : 0x61;
+        yield* fs.writeFile(pathA, damagedBytesA);
+        yield* writeLargeOutput(source, threadId, itemB, initialB, live);
+
+        const cleanUpLive = Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* live.sweep(sql);
+          yield* live.collectOrphans(sql);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: source })));
+        const services = yield* Effect.context<Digest.Digest | FileSystem.FileSystem | Path.Path>();
+        let attempt = 0;
+        const repairBeforeRetry: Statement.Transformer = (statement) => {
+          if (!statement.compile()[0].includes("src.orchestration_v2_turn_item_blobs")) {
+            return Effect.succeed(statement);
+          }
+          attempt++;
+          if (attempt === 1) {
+            return Effect.gen(function* () {
+              // Force a retry via B, and repair A atomically by rename onto a fresh inode.
+              yield* writeLargeOutput(source, threadId, itemB, replacementB, live);
+              yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
+              yield* cleanUpLive;
+            }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
+          }
+          if (attempt === 2) {
+            // Repair A by rename before Attempt 2 stages blobs (new inode).
+            return Effect.gen(function* () {
+              const tmp = `${pathA}.repair`;
+              yield* fs.writeFile(tmp, goodBytesA);
+              yield* fs.rename(tmp, pathA);
+            }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
+          }
+          return Effect.succeed(statement);
+        };
+
+        const result = yield* runMigrateDevDb(
+          { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+          { sharedHome: sourceDir },
+        ).pipe(Effect.provideService(Statement.CurrentTransformer, repairBeforeRetry));
+
+        assert.equal(attempt, 2);
+        assert.equal(yield* readOutput(result.databasePath, threadId, itemA), intactA);
+        assert.equal(yield* readOutput(result.databasePath, threadId, itemB), replacementB);
+      }),
+  );
+
   it.effect("refuses to drop from the shared database through a symlink or a hard link", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
