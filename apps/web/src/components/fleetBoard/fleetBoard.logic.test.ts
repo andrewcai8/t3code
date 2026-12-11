@@ -538,4 +538,56 @@ describe("filterFleetCards and fleetTelemetry", () => {
       red: 1,
     });
   });
+
+  it("normalizes box-local syncedAt clocks so a fast box's stale snapshot never overrides a newer merge or CI failure", () => {
+    // Box S1 runs 40m fast (clock = 12:40 at 12:00 UTC), so a 11:45 UTC sync stamps syncedAt = 12:25.
+    const fastBoxStaleFail = pullRequest(40, {
+      state: "open",
+      checksState: "failing",
+      mergeability: "conflicting",
+      updatedAt: "2026-12-02T11:45:00.000Z",
+      syncedAt: "2026-12-02T12:25:00.000Z",
+    });
+    const alignedBoxMerged = pullRequest(40, {
+      state: "merged",
+      updatedAt: "2026-12-02T11:58:00.000Z",
+      syncedAt: "2026-12-02T11:58:00.000Z",
+    });
+    // Same forge updatedAt (CI check flipped without editing the PR): normalized syncedAt decides.
+    const fastBoxStalePassing = pullRequest(41, {
+      state: "open",
+      checksState: "passing",
+      updatedAt: "2026-12-02T11:40:00.000Z",
+      syncedAt: "2026-12-02T12:25:00.000Z",
+    });
+    const alignedBoxFreshFailing = pullRequest(41, {
+      state: "open",
+      checksState: "failing",
+      updatedAt: "2026-12-02T11:40:00.000Z",
+      syncedAt: "2026-12-02T11:58:00.000Z",
+    });
+    const cardsWithSkew = buildFleetCards({
+      threads: [
+        thread("Fast box stale", { pullRequests: [fastBoxStaleFail, fastBoxStalePassing] }),
+        thread(
+          "Aligned box fresh",
+          { pullRequests: [alignedBoxMerged, alignedBoxFreshFailing] },
+          { environmentId: A2 },
+        ),
+      ],
+      boxes: BOXES,
+      projects: PROJECTS,
+      nowMs: NOW,
+      clockMs: (envId) => (envId === S1 ? NOW + 40 * 60_000 : NOW),
+      includeSnoozed: false,
+    });
+    expect(fleetTelemetry(cardsWithSkew, BOXES).pullRequests).toEqual({
+      open: 1,
+      passing: 0,
+      failing: 1,
+      pending: 0,
+      conflicting: 0,
+      red: 1,
+    });
+  });
 });

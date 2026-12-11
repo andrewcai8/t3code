@@ -361,7 +361,7 @@ export function buildFleetCards(input: {
           };
         })
         .toSorted((left, right) => childOrder(left) - childOrder(right));
-      const pullRequests = threadStatusPullRequests(thread.source);
+      const pullRequests = threadStatusPullRequests(thread.source, threadNowMs - input.nowMs);
       const openPullRequests = pullRequests.filter((pullRequest) => pullRequest.state === "open");
       const project = projectByKey.get(scopedKey(thread.environmentId, thread.projectId));
       const stage = fleetDeliveryStage(digest, pullRequests);

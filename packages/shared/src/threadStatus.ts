@@ -76,9 +76,11 @@ export interface ThreadStatusPullRequest {
   readonly checks: "passing" | "failing" | "pending" | null;
   readonly review: "approved" | "changes-requested" | "review-required" | null;
   readonly conflicting: boolean;
-  /** Epoch ms when the snapshot was last synced from the host; null when unsynced. */
+  /** Epoch ms when the snapshot was last synced, normalized to a common clock; null when unsynced. */
   readonly syncedAtMs: number | null;
-  /** Epoch ms of the snapshot's updatedAt (or linkedAt when unsynced). */
+  /** Forge-supplied snapshot `updatedAt` epoch ms; null when absent or unsynced. */
+  readonly forgeUpdatedAtMs: number | null;
+  /** Sort timestamp (`snapshot.updatedAt ?? linkedAt`) for display ordering. */
   readonly updatedAtMs: number;
 }
 
@@ -237,8 +239,12 @@ export function threadStatusState(shell: ThreadStatusShell): ThreadStatusState {
   }
 }
 
-function pullRequestSummary(link: ThreadPullRequestWireLink): ThreadStatusPullRequest {
+function pullRequestSummary(
+  link: ThreadPullRequestWireLink,
+  clockOffsetMs = 0,
+): ThreadStatusPullRequest {
   const snapshot = link.snapshot;
+  const rawSyncedAtMs = epochMs(snapshot?.syncedAt);
   return {
     key: `${link.host.toLowerCase()}/${link.repository.toLowerCase()}#${link.number}`,
     label: `#${link.number}`,
@@ -248,7 +254,8 @@ function pullRequestSummary(link: ThreadPullRequestWireLink): ThreadStatusPullRe
     checks: snapshot?.checksState ?? null,
     review: snapshot?.reviewDecision ?? null,
     conflicting: snapshot?.mergeability === "conflicting",
-    syncedAtMs: epochMs(snapshot?.syncedAt),
+    syncedAtMs: rawSyncedAtMs === null ? null : rawSyncedAtMs - clockOffsetMs,
+    forgeUpdatedAtMs: epochMs(snapshot?.updatedAt),
     updatedAtMs: threadPullRequestUpdatedAtMs(link),
   };
 }
@@ -259,7 +266,11 @@ function pullRequestStateRank(state: ThreadStatusPullRequest["state"]): number {
   return 0;
 }
 
-/** True when `candidate` is a fresher (or more authoritative) observation of the same PR. */
+/**
+ * True when `candidate` is a fresher (or more authoritative) observation of the same PR.
+ * Compares forge timestamps in the forge's own time domain first, then box sync timestamps
+ * normalized to a common clock, never mixing the two domains.
+ */
 export function isFresherPullRequest(
   candidate: ThreadStatusPullRequest,
   existing: ThreadStatusPullRequest,
@@ -267,14 +278,22 @@ export function isFresherPullRequest(
   const candidateSynced = candidate.syncedAtMs !== null;
   const existingSynced = existing.syncedAtMs !== null;
   if (candidateSynced !== existingSynced) return candidateSynced;
-  const candidateObserved = Math.max(candidate.syncedAtMs ?? 0, candidate.updatedAtMs);
-  const existingObserved = Math.max(existing.syncedAtMs ?? 0, existing.updatedAtMs);
-  if (candidateObserved !== existingObserved) return candidateObserved > existingObserved;
-  const candidateSyncedAt = candidate.syncedAtMs ?? 0;
-  const existingSyncedAt = existing.syncedAtMs ?? 0;
-  if (candidateSyncedAt !== existingSyncedAt) return candidateSyncedAt > existingSyncedAt;
-  if (candidate.updatedAtMs !== existing.updatedAtMs) {
-    return candidate.updatedAtMs > existing.updatedAtMs;
+  if (
+    candidate.forgeUpdatedAtMs !== null &&
+    existing.forgeUpdatedAtMs !== null &&
+    candidate.forgeUpdatedAtMs !== existing.forgeUpdatedAtMs
+  ) {
+    return candidate.forgeUpdatedAtMs > existing.forgeUpdatedAtMs;
+  }
+  if (
+    candidate.syncedAtMs !== null &&
+    existing.syncedAtMs !== null &&
+    candidate.syncedAtMs !== existing.syncedAtMs
+  ) {
+    return candidate.syncedAtMs > existing.syncedAtMs;
+  }
+  if ((candidate.forgeUpdatedAtMs !== null) !== (existing.forgeUpdatedAtMs !== null)) {
+    return candidate.forgeUpdatedAtMs !== null;
   }
   const stateDiff = pullRequestStateRank(candidate.state) - pullRequestStateRank(existing.state);
   if (stateDiff !== 0) return stateDiff > 0;
@@ -323,13 +342,18 @@ function threadSilentTooLong(shell: ThreadStatusShell, silentMs: number | null):
   );
 }
 
-/** Visible pull requests for a thread, deduplicated by PR identity, open and newest first. */
+/**
+ * Visible pull requests for a thread, deduplicated by PR identity, open and newest first.
+ * `clockOffsetMs` (`serverNowMs - commonNowMs`) converts box-local `syncedAt` into the common
+ * clock so multi-box freshness comparisons are unaffected by box clock skew.
+ */
 export function threadStatusPullRequests(
   shell: Pick<ThreadStatusShell, "pullRequests">,
+  clockOffsetMs = 0,
 ): ReadonlyArray<ThreadStatusPullRequest> {
   const byKey = new Map<string, ThreadStatusPullRequest>();
   for (const link of visibleThreadPullRequests(shell.pullRequests ?? [])) {
-    const summary = pullRequestSummary(link);
+    const summary = pullRequestSummary(link, clockOffsetMs);
     const previous = byKey.get(summary.key);
     if (previous === undefined || isFresherPullRequest(summary, previous)) {
       byKey.set(summary.key, summary);
