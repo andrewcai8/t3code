@@ -520,6 +520,12 @@ export const make = Effect.gen(function* () {
   // Pause per project and host because credentials are project-specific; leave paused PRs due until reset.
   const pausedUntil = new Map<string, number>();
 
+  const isFinal = ({ link: { snapshot } }: LinkEntry, nowMs: number): boolean =>
+    snapshot?.state === "merged"
+      ? snapshot.mergedAt != null
+      : snapshot?.state === "closed" &&
+        nowMs - Date.parse(snapshot.closedAt ?? "") >= CLOSED_FINAL_AFTER_MS;
+
   const isDue = (key: string, entries: ReadonlyArray<LinkEntry>, nowMs: number): boolean => {
     if ((failedReads.get(key)?.retryAtMs ?? 0) > nowMs) return false;
     if (requested.has(key)) return true;
@@ -536,12 +542,7 @@ export const make = Effect.gen(function* () {
     if (missing.has(key)) return sinceLastMs >= SLOW_SYNC_INTERVAL_MS;
     if (retryStacks.has(key) || active.some((entry) => entry.link.snapshot === null)) return true;
     // Merged snapshots without mergedAt cannot settle threads; reread slowly until supplied.
-    const isFinal = ({ link: { snapshot } }: LinkEntry) =>
-      snapshot?.state === "merged"
-        ? snapshot.mergedAt != null
-        : snapshot?.state === "closed" &&
-          nowMs - Date.parse(snapshot.closedAt ?? "") >= CLOSED_FINAL_AFTER_MS;
-    if (active.every(isFinal)) return settledOpenDue();
+    if (active.every((entry) => isFinal(entry, nowMs))) return settledOpenDue();
     const open = active.filter((entry) => entry.link.snapshot?.state === "open");
     if (open.length > 0) {
       const quiet = open.every((entry) => {
@@ -734,10 +735,7 @@ export const make = Effect.gen(function* () {
         if (fetchedStack === null) {
           // Wait for stack siblings before saving only when an unsettled thread could settle early.
           const blocksActiveSettlement = entries.some(
-            (entry) =>
-              isUnsettled(entry.thread) &&
-              entry.link.snapshot?.state !== "merged" &&
-              entry.link.snapshot?.state !== "closed",
+            (entry) => isUnsettled(entry.thread) && !isFinal(entry, nowMs),
           );
           if (blocksActiveSettlement) {
             retryStacks.add(key);

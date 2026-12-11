@@ -915,6 +915,67 @@ describe("PullRequestSyncReactor", () => {
       }),
   );
 
+  it.effect(
+    "defers saving a newly supplied mergedAt on an active thread until stack lookup recovers",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const stackFails = yield* Ref.make(true);
+        const stack: PullRequestStack = {
+          id: "stack-recover",
+          number: 11,
+          url: "https://github.com/owner/repository/stack/11",
+          base: "main",
+          layers: [
+            { number: 11, headBranch: "layer-1", state: "merged" },
+            { number: 12, headBranch: "layer-2", state: "open" },
+          ],
+        };
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([
+            makeThread("active", {
+              pullRequests: [makeLink(11, { state: "merged", mergedAt: null })],
+            }),
+          ]),
+          summary: (input) =>
+            Effect.succeed(makeSummary(input, { state: "merged", mergedAt: NOW })),
+          stack: () =>
+            Ref.get(stackFails).pipe(
+              Effect.flatMap((fail) =>
+                fail
+                  ? Effect.fail(
+                      new PullRequestOperationError({
+                        operation: "stack",
+                        detail: "temporary stack outage",
+                      }),
+                    )
+                  : Effect.succeed(stack),
+              ),
+            ),
+        });
+
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          assert.deepStrictEqual(yield* Ref.get(fixture.syncCommands), []);
+          assert.deepStrictEqual(yield* Ref.get(fixture.linkCommands), []);
+
+          yield* Ref.set(stackFails, false);
+          yield* sweepAgain(fixture, reactor);
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.linkCommands)).map((command) => command.number),
+            [12],
+          );
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.syncCommands)).map((command) => [
+              command.number,
+              command.snapshot.mergedAt,
+            ]),
+            [[11, NOW]],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+  );
+
   it.effect("auto-links missing native stack layers on active threads only", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
