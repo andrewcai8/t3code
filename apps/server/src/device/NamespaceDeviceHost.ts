@@ -248,19 +248,19 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       string,
       {
         readonly booted: boolean;
-        readonly seq: number;
+        readonly opStart: number;
+        readonly opEnd: number;
         readonly fallback?: DeviceHost.HostDevice;
       }
     >
   >();
-  // Per-Mac, per-UDID power op history and post-override complete-GET high-water marks.
+  // Per-Mac, per-UDID power op start seq and complete-GET observation high-water marks.
   const powerHistory = new Map<
     string,
     Map<
       string,
       {
         lastOpStart: number;
-        overrideFloor: number;
         booted: number;
         stopped: number;
         absent: number;
@@ -680,10 +680,49 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     }
     let entry = mac.get(udid);
     if (!entry) {
-      entry = { lastOpStart: 0, overrideFloor: 0, booted: 0, stopped: 0, absent: 0 };
+      entry = { lastOpStart: 0, booted: 0, stopped: 0, absent: 0 };
       mac.set(udid, entry);
     }
     return entry;
+  };
+
+  const isPowerOpSuperseded = (
+    entry: {
+      readonly lastOpStart: number;
+      readonly booted: number;
+      readonly stopped: number;
+      readonly absent: number;
+    },
+    opStart: number,
+    booted: boolean,
+  ) => {
+    if (opStart < entry.lastOpStart) return true;
+    if (booted && entry.absent > opStart) return true;
+    const seenTarget = booted ? entry.booted : entry.stopped;
+    const seenOpposite = booted ? entry.stopped : entry.booted;
+    return seenTarget > opStart && seenOpposite > seenTarget;
+  };
+
+  const reconcileRevokedOverride = (
+    instanceId: string,
+    udid: string,
+    entry: { readonly booted: number; readonly stopped: number; readonly absent: number },
+  ) => {
+    const current = listed.get(instanceId);
+    if (!current) return;
+    const maxPresent = Math.max(entry.booted, entry.stopped);
+    if (entry.absent > maxPresent) {
+      listed.set(
+        instanceId,
+        current.filter((candidate) => candidate.id !== udid),
+      );
+    } else if (maxPresent > 0) {
+      const booted = entry.booted >= entry.stopped;
+      listed.set(
+        instanceId,
+        current.map((candidate) => (candidate.id === udid ? { ...candidate, booted } : candidate)),
+      );
+    }
   };
 
   const recordListed = (
@@ -696,43 +735,54 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     for (const simulator of simulators) {
       seen.add(simulator.id);
       const entry = historyOf(instanceId, simulator.id);
-      if (seq >= entry.overrideFloor) {
-        if (simulator.booted) {
-          if (seq > entry.booted) entry.booted = seq;
-        } else if (seq > entry.stopped) {
-          entry.stopped = seq;
-        }
+      if (simulator.booted) {
+        if (seq > entry.booted) entry.booted = seq;
+      } else if (seq > entry.stopped) {
+        entry.stopped = seq;
       }
     }
     const macHistory = powerHistory.get(instanceId);
     if (macHistory) {
       for (const [udid, entry] of macHistory) {
-        if (!seen.has(udid) && seq >= entry.overrideFloor && seq > entry.absent) {
+        if (!seen.has(udid) && seq > entry.absent) {
           entry.absent = seq;
         }
       }
     }
-    if (seq < (listedSeq.get(instanceId) ?? 0)) return listed.get(instanceId) ?? simulators;
+    // Re-check active overrides against the newly observed GET so concurrent GETs and power
+    // acknowledgements converge to the same state regardless of delivery order.
     const overrides = powerOverrides.get(instanceId);
+    if (overrides) {
+      for (const [udid, override] of overrides) {
+        const entry = macHistory?.get(udid);
+        if (entry && isPowerOpSuperseded(entry, override.opStart, override.booted)) {
+          overrides.delete(udid);
+          reconcileRevokedOverride(instanceId, udid, entry);
+        }
+      }
+      if (overrides.size === 0) powerOverrides.delete(instanceId);
+    }
+    if (seq < (listedSeq.get(instanceId) ?? 0)) return listed.get(instanceId) ?? simulators;
+    const activeOverrides = powerOverrides.get(instanceId);
     const next: Array<DeviceHost.HostDevice> = [];
     for (const simulator of simulators) {
-      const override = overrides?.get(simulator.id);
-      if (override && seq < override.seq) {
+      const override = activeOverrides?.get(simulator.id);
+      if (override && seq < override.opEnd) {
         next.push({ ...simulator, booted: override.booted });
         continue;
       }
-      if (override) overrides?.delete(simulator.id);
+      if (override) activeOverrides?.delete(simulator.id);
       next.push(simulator);
     }
-    if (overrides) {
-      for (const [udid, override] of overrides) {
-        if (seq >= override.seq) {
-          overrides.delete(udid);
+    if (activeOverrides) {
+      for (const [udid, override] of activeOverrides) {
+        if (seq >= override.opEnd) {
+          activeOverrides.delete(udid);
         } else if (!seen.has(udid) && override.booted && override.fallback) {
           next.push(override.fallback);
         }
       }
-      if (overrides.size === 0) powerOverrides.delete(instanceId);
+      if (activeOverrides.size === 0) powerOverrides.delete(instanceId);
     }
     listedSeq.set(instanceId, seq);
     listed.set(instanceId, next);
@@ -753,15 +803,10 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   ) => {
     if (epoch !== startedIn || !instances.has(instanceId)) return;
     const entry = historyOf(instanceId, udid);
-    if (opStart < entry.lastOpStart) return;
-    if (booted && entry.absent > opStart) return;
-    const seenTarget = booted ? entry.booted : entry.stopped;
-    const seenOpposite = booted ? entry.stopped : entry.booted;
-    if (seenTarget > opStart && seenOpposite > seenTarget) return;
+    if (isPowerOpSuperseded(entry, opStart, booted)) return;
 
     entry.lastOpStart = opStart;
-    const seq = ++macListSeq;
-    entry.overrideFloor = seq;
+    const opEnd = ++macListSeq;
     const bootedEntry = fallback === undefined ? undefined : { ...fallback, id: udid, booted };
     let overrides = powerOverrides.get(instanceId);
     if (!overrides) {
@@ -770,7 +815,8 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     }
     overrides.set(udid, {
       booted,
-      seq,
+      opStart,
+      opEnd,
       ...(bootedEntry ? { fallback: bootedEntry } : {}),
     });
     const current = listed.get(instanceId);
