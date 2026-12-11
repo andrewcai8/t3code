@@ -674,7 +674,6 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       return {
         devices: [placeholderDevice(instance)],
         detail: undefined,
-        fallback: false,
       };
     }
     if (!connection && !reconnecting.has(instance.instanceId)) {
@@ -707,7 +706,6 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       return {
         devices: simulators.map((simulator) => asHostDevice(instance.instanceId, simulator)),
         detail: fresh.value.detail ?? emptyDetail,
-        fallback: false,
       };
     }
     const latest = listed.get(instance.instanceId) ?? remembered ?? [];
@@ -716,7 +714,6 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       detail: connection
         ? `Could not list the simulators on ${instance.name}; showing the last ones listed.`
         : `Reconnecting to ${instance.name}.`,
-      fallback: true,
     };
   });
 
@@ -759,11 +756,9 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     );
     const macs = yield* Effect.forEach(running, listMac, { concurrency: 4 });
     const details = macs.flatMap((mac) => (mac.detail ? [mac.detail] : []));
-    const allFallback = macs.length > 0 && macs.every((mac) => mac.fallback) && ended.length === 0;
     return {
       devices: macs.flatMap((mac) => mac.devices),
       detail: details.length > 0 ? details.join("\n") : undefined,
-      ...(allFallback ? { incompletePlatforms: ["ios" as const] } : {}),
     };
   }).pipe(Effect.withSpan("NamespaceDeviceHost.list"));
 
@@ -794,11 +789,12 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       const connection = yield* connect(parsed.instanceId);
       return yield* connection.bootLock.withPermit(
         Effect.gen(function* () {
+          const seq = ++macListSeq;
+          const { devices: allDevices } = yield* connection.hub.list;
+          const simulators = allDevices.filter((candidate) => candidate.platform === "ios");
+          recordListed(parsed.instanceId, seq, simulators);
           if (parsed.kind === "simulator") {
-            const { devices: simulators } = yield* connection.hub.list;
-            const existing = simulators.find(
-              (candidate) => candidate.platform === "ios" && candidate.id === parsed.udid,
-            );
+            const existing = simulators.find((candidate) => candidate.id === parsed.udid);
             if (existing?.booted) {
               yield* connection.hub.attach(existing);
               return formatNamespaceDeviceId({ ...parsed, udid: existing.id });
@@ -807,9 +803,15 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
               existing ?? hubDevice(parsed.instanceId, parsed.udid, device),
               context,
             );
+            recordListed(
+              parsed.instanceId,
+              ++macListSeq,
+              simulators.map((candidate) =>
+                candidate.id === booted ? { ...candidate, booted: true } : candidate,
+              ),
+            );
             return formatNamespaceDeviceId({ ...parsed, udid: booted });
           }
-          const { devices: simulators } = yield* connection.hub.list;
           const simulator = pickSimulator(simulators);
           if (!simulator) {
             return yield* new DeviceBootError({
@@ -830,6 +832,13 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
             });
           }
           const udid = yield* connection.hub.boot(simulator, context);
+          recordListed(
+            parsed.instanceId,
+            ++macListSeq,
+            simulators.map((candidate) =>
+              candidate.id === udid ? { ...candidate, booted: true } : candidate,
+            ),
+          );
           return formatNamespaceDeviceId({
             kind: "simulator",
             instanceId: parsed.instanceId,

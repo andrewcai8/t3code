@@ -168,17 +168,17 @@ const startHub = Effect.acquireRelease(
         readonly calls: Array<{ readonly call: string; readonly authorization?: string }>;
         readonly state: {
           simulators: ReadonlyArray<HubSimulator>;
-          onReadyz?: () => Promise<void>;
-          onBoot?: () => Promise<void>;
-          onDevices?: () => Promise<{ readonly status?: number } | void>;
+          onReadyz?: (() => Promise<void>) | undefined;
+          onBoot?: (() => Promise<void>) | undefined;
+          onDevices?: (() => Promise<{ readonly status?: number } | void>) | undefined;
         };
       }>((resolve) => {
         const calls: Array<{ call: string; authorization?: string }> = [];
         const state: {
           simulators: ReadonlyArray<HubSimulator>;
-          onReadyz?: () => Promise<void>;
-          onBoot?: () => Promise<void>;
-          onDevices?: () => Promise<{ readonly status?: number } | void>;
+          onReadyz?: (() => Promise<void>) | undefined;
+          onBoot?: (() => Promise<void>) | undefined;
+          onDevices?: (() => Promise<{ readonly status?: number } | void>) | undefined;
         } = { simulators: [] };
         const server = NodeHttp.createServer(async (request, response) => {
           const url = new URL(request.url ?? "/", "http://hub");
@@ -1138,6 +1138,84 @@ describe("Namespace device host", () => {
         expect(after503.devices.map((device) => device.id).sort()).toEqual(
           [`ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`, `ns:tkbgdh6fp4seo:${RUNNING}`].sort(),
         );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "retires an ended Mac (opened or unopened) even when another running Mac returns HTTP 503",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        const macTwo = { cluster_id: "secondmac99", labels: { "verify-ios": "other-run" } };
+        world.macs = [{ ...verifyMac }, macTwo];
+        hub.state.simulators = [
+          { id: RUNNING, name: "iPhone 17", version: "iOS 27.2", booted: true },
+        ];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        // Case 1: Mac 1 opened, Mac 2 never opened. Remove Mac 2 while Mac 1 returns 503.
+        const initial = yield* service.list;
+        expect(initial.devices.map((device) => device.id).sort()).toEqual([
+          "ns:secondmac99",
+          "ns:tkbgdh6fp4seo",
+        ]);
+        yield* service.open({
+          threadId: ThreadId.make("thread-mac1"),
+          hostId: host.id,
+          deviceId: "ns:tkbgdh6fp4seo",
+          platform: "ios",
+        });
+
+        world.macs = [{ ...verifyMac }];
+        hub.state.onDevices = async () => ({ status: 503 });
+        const afterUnopenedEnded = yield* service.list;
+        expect(afterUnopenedEnded.devices.map((device) => device.id)).toEqual([
+          `ns:tkbgdh6fp4seo:${RUNNING}`,
+        ]);
+        expect(afterUnopenedEnded.sessions.map((session) => session.deviceId)).toEqual([
+          `ns:tkbgdh6fp4seo:${RUNNING}`,
+        ]);
+
+        // Case 2: Both Macs opened, remove Mac 2, overlap two refreshes while Mac 1 returns 503.
+        hub.state.onDevices = undefined;
+        world.macs = [{ ...verifyMac }, macTwo];
+        yield* service.open({
+          threadId: ThreadId.make("thread-mac2"),
+          hostId: host.id,
+          deviceId: "ns:secondmac99",
+          platform: "ios",
+        });
+
+        world.macs = [{ ...verifyMac }];
+        const firstEntered = Promise.withResolvers<void>();
+        const releaseFirst = Promise.withResolvers<void>();
+        let holdFirst = true;
+        hub.state.onDevices = async () => {
+          if (holdFirst) {
+            holdFirst = false;
+            firstEntered.resolve();
+            await releaseFirst.promise;
+          }
+          return { status: 503 };
+        };
+
+        const overlapOne = yield* Effect.forkChild(service.list);
+        yield* Effect.promise(() => firstEntered.promise);
+        const overlapTwo = yield* service.list;
+        releaseFirst.resolve();
+        yield* Fiber.join(overlapOne);
+
+        expect(overlapTwo.devices.map((device) => device.id)).toEqual([
+          `ns:tkbgdh6fp4seo:${RUNNING}`,
+        ]);
+        expect(overlapTwo.sessions.map((session) => session.deviceId)).toEqual([
+          `ns:tkbgdh6fp4seo:${RUNNING}`,
+        ]);
       }).pipe(
         Effect.scoped,
         Effect.provide(
