@@ -1097,7 +1097,10 @@ export const layer = Layer.effect(
         shell.latestRunCompletedAt,
       ].flatMap((moment) => (moment == null ? [] : [DateTime.toEpochMillis(moment)]));
       return Option.some<RunActivity>({
-        closed: shell.archivedAt !== null || shell.settledOverride === "settled",
+        closed:
+          shell.archivedAt !== null ||
+          shell.settledOverride === "settled" ||
+          shell.settledAt !== null,
         running:
           shell.activeRunId !== null ||
           backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? []),

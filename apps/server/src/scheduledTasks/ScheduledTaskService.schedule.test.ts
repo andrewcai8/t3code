@@ -594,6 +594,8 @@ it.effect(
 
 interface ChatState {
   readonly settled: boolean;
+  /** A settle time without the "settled" override. */
+  readonly settledAtOnly?: boolean;
   readonly running: boolean;
   readonly lastActivityMs: number;
   readonly delegating?: boolean;
@@ -651,6 +653,7 @@ it.effect("a recurring new-chat task waits for its previous chat instead of stac
                 deletedAt: null,
                 archivedAt: null,
                 settledOverride: chat.settled ? "settled" : null,
+                settledAt: chat.settled || chat.settledAtOnly === true ? lastActivity : null,
                 activeRunId: chat.running ? RunId.make(`run:${threadId}`) : null,
                 latestUserMessageAt: lastActivity,
                 latestRunRequestedAt: lastActivity,
@@ -754,6 +757,17 @@ it.effect("a recurring new-chat task waits for its previous chat instead of stac
       // Run now is an explicit request, so it starts even while the last chat works.
       yield* service.runNow({ id: task.id });
       expect((yield* Ref.get(launched)).length).toBe(4);
+
+      // A settle time alone marks a chat settled, as elsewhere on the server, so it holds nothing.
+      yield* setChat("thread:run-4", {
+        settled: false,
+        settledAtOnly: true,
+        running: false,
+        lastActivityMs: Date.parse("2026-07-01T15:30:00.000Z"),
+      });
+      yield* pollAt("2026-07-01T15:49:00.000Z");
+      expect((yield* Ref.get(launched)).length).toBe(5);
+      expect((yield* stored)?.lastRunError).toBeNull();
     }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
