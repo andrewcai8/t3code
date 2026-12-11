@@ -256,15 +256,8 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   // Highest start sequence of a completed boot/shutdown per Mac and simulator, kept across
   // healthy GETs so a late response from an earlier op cannot overwrite a newer op's result.
   const powerOpStartSeq = new Map<string, Map<string, number>>();
-  // Last power state observed per Mac and simulator, with the seq where it changed and the seq of
-  // the prior state change, so a late op response cannot revert an external state flip.
-  const observedPower = new Map<
-    string,
-    Map<
-      string,
-      { readonly booted: boolean; readonly changedAt: number; readonly fromChangedAt: number }
-    >
-  >();
+  // Highest complete-GET seq that directly observed each power state (without override) per Mac/UDID.
+  const observedPowerSeq = new Map<string, Map<string, { booted: number; stopped: number }>>();
   const locks = new Map<string, Semaphore.Semaphore>();
   const reconnecting = new Set<string>();
   // Macs whose remote hub was started, even before their forward is published, so stop() reaches them.
@@ -657,7 +650,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       listedSeq.delete(instanceId);
       powerOverrides.delete(instanceId);
       powerOpStartSeq.delete(instanceId);
-      observedPower.delete(instanceId);
+      observedPowerSeq.delete(instanceId);
       startedHubs.delete(instanceId);
       return connection ? Scope.close(connection.scope, Exit.void) : Effect.void;
     });
@@ -678,42 +671,32 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   ) => {
     if (!instances.has(instanceId)) return [];
     if (seq < (listedSeq.get(instanceId) ?? 0)) return listed.get(instanceId) ?? simulators;
-    let observed = observedPower.get(instanceId);
+    let observed = observedPowerSeq.get(instanceId);
     if (!observed) {
       observed = new Map();
-      observedPower.set(instanceId, observed);
-    }
-    for (const simulator of simulators) {
-      const prev = observed.get(simulator.id);
-      if (!prev) {
-        observed.set(simulator.id, { booted: simulator.booted, changedAt: 0, fromChangedAt: 0 });
-      } else if (prev.booted !== simulator.booted) {
-        observed.set(simulator.id, {
-          booted: simulator.booted,
-          changedAt: seq,
-          fromChangedAt: prev.changedAt,
-        });
-      }
+      observedPowerSeq.set(instanceId, observed);
     }
     const overrides = powerOverrides.get(instanceId);
-    let merged: ReadonlyArray<DeviceHost.HostDevice> = simulators;
-    if (overrides && overrides.size > 0) {
-      const next: Array<DeviceHost.HostDevice> = [];
-      const seen = new Set<string>();
-      for (const simulator of simulators) {
-        seen.add(simulator.id);
-        const override = overrides.get(simulator.id);
-        if (!override) {
-          next.push(simulator);
-          continue;
-        }
-        if (seq >= override.seq) {
-          overrides.delete(simulator.id);
-          next.push(simulator);
-        } else {
-          next.push({ ...simulator, booted: override.booted });
-        }
+    const next: Array<DeviceHost.HostDevice> = [];
+    const seen = new Set<string>();
+    for (const simulator of simulators) {
+      seen.add(simulator.id);
+      const override = overrides?.get(simulator.id);
+      if (override && seq < override.seq) {
+        next.push({ ...simulator, booted: override.booted });
+        continue;
       }
+      if (override) overrides?.delete(simulator.id);
+      const entry = observed.get(simulator.id) ?? { booted: 0, stopped: 0 };
+      if (simulator.booted) {
+        if (seq > entry.booted) entry.booted = seq;
+      } else {
+        if (seq > entry.stopped) entry.stopped = seq;
+      }
+      observed.set(simulator.id, entry);
+      next.push(simulator);
+    }
+    if (overrides) {
       for (const [udid, override] of overrides) {
         if (seq >= override.seq) {
           overrides.delete(udid);
@@ -722,11 +705,10 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
         }
       }
       if (overrides.size === 0) powerOverrides.delete(instanceId);
-      merged = next;
     }
     listedSeq.set(instanceId, seq);
-    listed.set(instanceId, merged);
-    return merged;
+    listed.set(instanceId, next);
+    return next;
   };
 
   /**
@@ -744,8 +726,12 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     if (epoch !== startedIn || !instances.has(instanceId)) return;
     const prevStart = powerOpStartSeq.get(instanceId)?.get(udid) ?? 0;
     if (opStart < prevStart) return;
-    const observed = observedPower.get(instanceId)?.get(udid);
-    if (observed && observed.booted !== booted && observed.fromChangedAt > opStart) return;
+    const observed = observedPowerSeq.get(instanceId)?.get(udid);
+    if (observed) {
+      const seenTarget = booted ? observed.booted : observed.stopped;
+      const seenOpposite = booted ? observed.stopped : observed.booted;
+      if (seenTarget > opStart && seenOpposite > seenTarget) return;
+    }
 
     let starts = powerOpStartSeq.get(instanceId);
     if (!starts) {
@@ -753,19 +739,6 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       powerOpStartSeq.set(instanceId, starts);
     }
     starts.set(udid, opStart);
-
-    let obsMap = observedPower.get(instanceId);
-    if (!obsMap) {
-      obsMap = new Map();
-      observedPower.set(instanceId, obsMap);
-    }
-    if (!observed || observed.booted !== booted) {
-      obsMap.set(udid, {
-        booted,
-        changedAt: opStart,
-        fromChangedAt: observed?.changedAt ?? 0,
-      });
-    }
 
     const seq = ++macListSeq;
     const bootedEntry = fallback === undefined ? undefined : { ...fallback, id: udid, booted };
@@ -896,7 +869,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
         ...listed.keys(),
         ...powerOverrides.keys(),
         ...powerOpStartSeq.keys(),
-        ...observedPower.keys(),
+        ...observedPowerSeq.keys(),
       ]),
     ].filter((instanceId) => !instances.has(instanceId));
     yield* Effect.forEach(
@@ -1123,7 +1096,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     startedHubs.clear();
     powerOverrides.clear();
     powerOpStartSeq.clear();
-    observedPower.clear();
+    observedPowerSeq.clear();
     yield* Effect.forEach([...new Set([...opened, ...listed.keys()])], disconnect, {
       discard: true,
     });

@@ -1714,4 +1714,222 @@ describe("Namespace device host", () => {
         ),
       ),
   );
+
+  it.live(
+    "ignores a late shutdown after external reopen even if a delayed pre-boot GET arrived earlier",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        const simX: HubSimulator = {
+          id: SHUT_DOWN,
+          name: "iPhone 17",
+          version: "iOS 27.2",
+          booted: false,
+        };
+        hub.state.simulators = [simX];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        // Hold X's boot and a pre-boot stopped GET; deliver that stopped GET right after boot
+        // finishes while the post-boot refresh returns 503.
+        const bootEntered = Promise.withResolvers<void>();
+        const releaseBoot = Promise.withResolvers<void>();
+        hub.state.onBoot = async () => {
+          bootEntered.resolve();
+          await releaseBoot.promise;
+        };
+
+        const preBootGetEntered = Promise.withResolvers<void>();
+        const releasePreBootGet = Promise.withResolvers<void>();
+        const postBootGetEntered = Promise.withResolvers<void>();
+        const releasePostBootGet = Promise.withResolvers<void>();
+        let bootPhaseGets = 0;
+        hub.state.onDevices = async () => {
+          bootPhaseGets += 1;
+          if (bootPhaseGets === 1) return { simulators: [simX] }; // boot() initial GET
+          if (bootPhaseGets === 2) {
+            preBootGetEntered.resolve();
+            await releasePreBootGet.promise;
+            return { simulators: [simX] };
+          }
+          if (bootPhaseGets === 3) {
+            postBootGetEntered.resolve();
+            await releasePostBootGet.promise;
+          }
+          return { status: 503 };
+        };
+
+        const openX = yield* Effect.forkChild(
+          service.open({
+            threadId: ThreadId.make("thread-x-boot"),
+            hostId: host.id,
+            deviceId: "ns:tkbgdh6fp4seo",
+            platform: "ios",
+          }),
+        );
+        yield* Effect.promise(() => bootEntered.promise);
+
+        const preBootList = yield* Effect.forkChild(service.list);
+        yield* Effect.promise(() => preBootGetEntered.promise);
+
+        hub.state.onBoot = undefined;
+        releaseBoot.resolve();
+        yield* Effect.promise(() => postBootGetEntered.promise);
+
+        releasePreBootGet.resolve();
+        yield* Fiber.join(preBootList);
+        releasePostBootGet.resolve();
+        yield* Fiber.join(openX);
+
+        // Now shut down X (holding its response), observe stopped, reopen externally, attach,
+        // observe running, then return 503 and release the stale shutdown response.
+        hub.state.onDevices = undefined;
+        const shutdownApplied = Promise.withResolvers<void>();
+        const releaseShutdown = Promise.withResolvers<void>();
+        hub.state.onShutdown = async () => {
+          shutdownApplied.resolve();
+          await releaseShutdown.promise;
+        };
+
+        const shutdownFiber = yield* Effect.forkChild(
+          service.shutdown({
+            hostId: host.id,
+            deviceId: `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+            platform: "ios",
+          }),
+        );
+        yield* Effect.promise(() => shutdownApplied.promise);
+        hub.state.onShutdown = undefined;
+
+        expect(
+          (yield* service.list).devices.find(
+            (device) => device.id === `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+          )?.booted,
+        ).toBe(false);
+
+        // External client boots X; second T3 thread attaches and healthy GET confirms running.
+        hub.state.simulators = [{ ...simX, booted: true }];
+        const attached = yield* service.open({
+          threadId: ThreadId.make("thread-x-ext-attach"),
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+          platform: "ios",
+        });
+        expect(attached.deviceId).toBe(`ns:tkbgdh6fp4seo:${SHUT_DOWN}`);
+        expect(
+          (yield* service.list).devices.find(
+            (device) => device.id === `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+          )?.booted,
+        ).toBe(true);
+
+        hub.state.onDevices = async () => ({ status: 503 });
+        releaseShutdown.resolve();
+        yield* Fiber.join(shutdownFiber);
+
+        const during503 = yield* service.list;
+        expect(
+          during503.devices.find((device) => device.id === `ns:tkbgdh6fp4seo:${SHUT_DOWN}`)?.booted,
+        ).toBe(true);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "ignores a late shutdown after external reopen when an earlier GET also sampled X stopped",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        const simX: HubSimulator = {
+          id: RUNNING,
+          name: "iPhone 17",
+          version: "iOS 27.2",
+          booted: true,
+        };
+        hub.state.simulators = [simX];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        yield* service.open({
+          threadId: ThreadId.make("thread-x-two-gets"),
+          hostId: host.id,
+          deviceId: "ns:tkbgdh6fp4seo",
+          platform: "ios",
+        });
+
+        // Start GET #1 before shutdown; hold it until after hub stops X so it samples stopped.
+        const earlyGetEntered = Promise.withResolvers<void>();
+        const releaseEarlyGet = Promise.withResolvers<void>();
+        let heldEarly = false;
+        hub.state.onDevices = async () => {
+          if (!heldEarly) {
+            heldEarly = true;
+            earlyGetEntered.resolve();
+            await releaseEarlyGet.promise;
+            return { simulators: hub.state.simulators };
+          }
+          return undefined;
+        };
+
+        const earlyList = yield* Effect.forkChild(service.list);
+        yield* Effect.promise(() => earlyGetEntered.promise);
+
+        const shutdownApplied = Promise.withResolvers<void>();
+        const releaseShutdown = Promise.withResolvers<void>();
+        hub.state.onShutdown = async () => {
+          shutdownApplied.resolve();
+          await releaseShutdown.promise;
+        };
+
+        const shutdownFiber = yield* Effect.forkChild(
+          service.shutdown({
+            hostId: host.id,
+            deviceId: `ns:tkbgdh6fp4seo:${RUNNING}`,
+            platform: "ios",
+          }),
+        );
+        yield* Effect.promise(() => shutdownApplied.promise);
+        hub.state.onShutdown = undefined;
+
+        // Release early GET #1 (observes stopped), then run GET #2 (also observes stopped).
+        releaseEarlyGet.resolve();
+        yield* Fiber.join(earlyList);
+        expect(
+          (yield* service.list).devices.find(
+            (device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`,
+          )?.booted,
+        ).toBe(false);
+
+        // External client boots X; second thread attaches and healthy GET confirms running.
+        hub.state.simulators = [{ ...simX, booted: true }];
+        yield* service.open({
+          threadId: ThreadId.make("thread-x-two-gets-attach"),
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${RUNNING}`,
+          platform: "ios",
+        });
+        expect(
+          (yield* service.list).devices.find(
+            (device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`,
+          )?.booted,
+        ).toBe(true);
+
+        hub.state.onDevices = async () => ({ status: 503 });
+        releaseShutdown.resolve();
+        yield* Fiber.join(shutdownFiber);
+
+        const during503 = yield* service.list;
+        expect(
+          during503.devices.find((device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`)?.booted,
+        ).toBe(true);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
 });
