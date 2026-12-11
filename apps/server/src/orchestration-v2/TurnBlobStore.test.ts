@@ -16,6 +16,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TurnBlobStore from "./TurnBlobStore.ts";
@@ -24,6 +26,7 @@ const policy: TurnBlobStore.TurnBlobPolicy = {
   ...TurnBlobStore.defaultTurnBlobPolicy,
   thresholdBytes: 1_024,
   previewChars: 64,
+  orphanGraceMs: 60_000,
 };
 const heavy = (label: string) => `${label}:${"é".repeat(2_000)}`;
 const roundTrip = Schema.decodeUnknownSync(Schema.fromJsonString(OrchestrationV2TurnItemJson));
@@ -268,6 +271,7 @@ it.effect("unlinks a released blob only after no committed row names it", () =>
         ) VALUES ('command', 'thread:blobs', 'output', ${blobKey}, 1, '2026-12-01')
       `;
       yield* store.release([blobKey]);
+      yield* TestClock.adjust(policy.orphanGraceMs);
 
       // Inside a transaction the reference's uncommitted delete must not count.
       yield* sql
@@ -288,6 +292,7 @@ it.effect("unlinks a released blob only after no committed row names it", () =>
           yield* TurnBlobStore.releaseTurnBlobs(sql, store, [blobKey]);
         }),
       );
+      yield* TestClock.adjust(policy.orphanGraceMs);
       // A key from the database that is not a digest never reaches the file system.
       const fs = yield* FileSystem.FileSystem;
       const victim = (yield* Path.Path).join(directory, "victim.blob");
@@ -295,6 +300,49 @@ it.effect("unlinks a released blob only after no committed row names it", () =>
       yield* store.release(["aa/../../victim"]);
       yield* store.sweep(sql);
       assert.deepEqual(yield* blobFiles(directory), ["victim.blob"]);
+    }),
+  ),
+);
+
+it.effect("keeps a released blob for the grace window after its last reference goes", () =>
+  withStore((store, directory) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const offloaded = store.offload(heavyItems[0]!, false);
+      yield* store.write(offloaded.blobs);
+      yield* store.release(offloaded.blobs.map((blob) => blob.blobKey));
+
+      yield* TestClock.adjust(policy.orphanGraceMs - 1);
+      yield* store.sweep(sql);
+      assert.lengthOf(yield* blobFiles(directory), 1);
+
+      yield* TestClock.adjust(1);
+      yield* store.sweep(sql);
+      assert.deepEqual(yield* blobFiles(directory), []);
+    }),
+  ),
+);
+
+it.effect("a sweep that fails keeps its queue for the next sweep", () =>
+  withStore((store, directory) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const offloaded = store.offload(heavyItems[0]!, false);
+      yield* store.write(offloaded.blobs);
+      yield* store.release(offloaded.blobs.map((blob) => blob.blobKey));
+      yield* TestClock.adjust(policy.orphanGraceMs);
+
+      const failReferenceCheck: Statement.Transformer = (statement) =>
+        statement.compile()[0].includes("orchestration_v2_turn_item_blobs")
+          ? Effect.die("transient database failure")
+          : Effect.succeed(statement);
+      yield* store
+        .sweep(sql)
+        .pipe(Effect.provideService(Statement.CurrentTransformer, failReferenceCheck));
+      assert.lengthOf(yield* blobFiles(directory), 1);
+
+      yield* store.sweep(sql);
+      assert.deepEqual(yield* blobFiles(directory), []);
     }),
   ),
 );

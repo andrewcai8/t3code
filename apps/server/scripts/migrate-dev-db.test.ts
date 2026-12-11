@@ -1,7 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { EventId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -32,6 +36,57 @@ const withTurnItems = <A, E, R>(databasePath: string, effect: Effect.Effect<A, E
       ),
     ),
   );
+
+/** Stores a command output above the blob threshold, as the server's projection does. */
+const writeLargeOutput = (
+  databasePath: string,
+  threadId: ThreadId,
+  itemId: TurnItemId,
+  output: string,
+) =>
+  withTurnItems(
+    databasePath,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const at = DateTime.makeUnsafe("2026-08-01T00:00:00.000Z");
+      yield* sql.withTransaction(
+        store.apply({
+          id: EventId.make(`event:${itemId}`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: at,
+          payload: {
+            id: itemId,
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: "Large output",
+            startedAt: at,
+            completedAt: at,
+            updatedAt: at,
+            type: "command_execution",
+            input: "cat log",
+            output,
+          },
+        }),
+      );
+    }),
+  );
+
+const readOutput = (databasePath: string, threadId: ThreadId, itemId: TurnItemId) =>
+  withTurnItems(
+    databasePath,
+    Effect.flatMap(ProjectionStore.ProjectionStoreV2, (store) =>
+      store.getTurnItem({ threadId, itemId }),
+    ),
+  ).pipe(Effect.map((item) => (item?.type === "command_execution" ? item.output : null)));
 
 const insertPeerLink = (sql: SqlClient.SqlClient) => sql`INSERT INTO peer_environment_links
   (environment_id, secret_name, label, urls_json, access, linked_at, expires_at)
@@ -214,41 +269,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       const threadId = ThreadId.make("stopped-thread");
       const itemId = TurnItemId.make("turn-item:large-output");
       const largeOutput = "copied output line\n".repeat(1_000);
-      const at = DateTime.makeUnsafe("2026-08-01T00:00:00.000Z");
-      yield* withTurnItems(
-        source,
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const store = yield* ProjectionStore.ProjectionStoreV2;
-          yield* sql.withTransaction(
-            store.apply({
-              id: EventId.make("event:large-output"),
-              type: "turn-item.updated",
-              threadId,
-              occurredAt: at,
-              payload: {
-                id: itemId,
-                threadId,
-                runId: null,
-                nodeId: null,
-                providerThreadId: null,
-                providerTurnId: null,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: 1,
-                status: "completed",
-                title: "Large output",
-                startedAt: at,
-                completedAt: at,
-                updatedAt: at,
-                type: "command_execution",
-                input: "cat log",
-                output: largeOutput,
-              },
-            }),
-          );
-        }),
-      );
+      yield* writeLargeOutput(source, threadId, itemId, largeOutput);
 
       const result = yield* runMigrateDevDb(
         { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
@@ -256,13 +277,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       );
 
       assert.equal(result.databasePath, path.join(destDir, "userdata", "statev2.sqlite"));
-      const copied = yield* withTurnItems(
-        result.databasePath,
-        Effect.flatMap(ProjectionStore.ProjectionStoreV2, (store) =>
-          store.getTurnItem({ threadId, itemId }),
-        ),
-      );
-      assert.equal(copied?.type === "command_execution" ? copied.output : null, largeOutput);
+      assert.equal(yield* readOutput(result.databasePath, threadId, itemId), largeOutput);
       const kept = yield* withDatabase(
         result.databasePath,
         Effect.gen(function* () {
@@ -341,6 +356,41 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
         transfers: 0,
         links: 0,
       });
+    }),
+  );
+
+  it.effect("keeps the bodies its snapshot names after the source removes their files", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sourceDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-src-" });
+      const destDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-dest-" });
+      const source = yield* createFixtureSource(sourceDir);
+      const threadId = ThreadId.make("stopped-thread");
+      const itemId = TurnItemId.make("turn-item:large-output");
+      const largeOutput = "snapshot output line\n".repeat(1_000);
+      yield* writeLargeOutput(source, threadId, itemId, largeOutput);
+      // A live server unlinks a replaced body once its grace window passes, which seeding a
+      // large database outlasts.
+      const sourceBlobs = path.join(path.dirname(source), "turn-blobs");
+      const unlinkAfterSnapshot: Console.Console = Object.assign(
+        Object.create(globalThis.console),
+        {
+          log: (message: unknown) => {
+            if (String(message).startsWith("Running migrations")) {
+              NodeFS.rmSync(sourceBlobs, { recursive: true, force: true });
+            }
+          },
+        },
+      );
+
+      const result = yield* runMigrateDevDb(
+        { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+        { sharedHome: sourceDir },
+      ).pipe(Effect.provideService(Console.Console, unlinkAfterSnapshot));
+
+      assert.isFalse(NodeFS.existsSync(sourceBlobs));
+      assert.equal(yield* readOutput(result.databasePath, threadId, itemId), largeOutput);
     }),
   );
 
