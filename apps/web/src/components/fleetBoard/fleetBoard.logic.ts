@@ -8,6 +8,7 @@ import {
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { type EnvironmentId, isHomeThreadId, isListedThreadLineage } from "@t3tools/contracts";
 import {
+  isFresherPullRequest,
   threadNeedsYou,
   threadStatusDigest,
   threadStatusPullRequests,
@@ -482,7 +483,7 @@ export function fleetTelemetry(
   );
   const totals = { working: 0, waiting: 0, hanging: 0, needsYou: 0 };
   const pullRequests = { open: 0, passing: 0, failing: 0, pending: 0, conflicting: 0, red: 0 };
-  const seenPullRequests = new Set<string>();
+  const freshestPullRequests = new Map<string, ThreadStatusPullRequest>();
   for (const card of cards) {
     const summary = byBox.get(card.box.environmentId) ?? {
       box: card.box,
@@ -500,14 +501,19 @@ export function fleetTelemetry(
     if (card.digest.state === "working") totals.working += 1;
     if (card.digest.state === "waiting") totals.waiting += 1;
     if (card.attention.length > 0) totals.needsYou += 1;
-    for (const pullRequest of card.openPullRequests) {
-      if (seenPullRequests.has(pullRequest.url)) continue;
-      seenPullRequests.add(pullRequest.url);
-      pullRequests.open += 1;
-      if (pullRequest.checks !== null) pullRequests[pullRequest.checks] += 1;
-      if (pullRequest.conflicting) pullRequests.conflicting += 1;
-      if (pullRequest.checks === "failing" || pullRequest.conflicting) pullRequests.red += 1;
+    for (const pullRequest of card.pullRequests) {
+      const previous = freshestPullRequests.get(pullRequest.key);
+      if (previous === undefined || isFresherPullRequest(pullRequest, previous)) {
+        freshestPullRequests.set(pullRequest.key, pullRequest);
+      }
     }
+  }
+  for (const pullRequest of freshestPullRequests.values()) {
+    if (pullRequest.state !== "open") continue;
+    pullRequests.open += 1;
+    if (pullRequest.checks !== null) pullRequests[pullRequest.checks] += 1;
+    if (pullRequest.conflicting) pullRequests.conflicting += 1;
+    if (pullRequest.checks === "failing" || pullRequest.conflicting) pullRequests.red += 1;
   }
   return { boxes: [...byBox.values()], ...totals, pullRequests };
 }

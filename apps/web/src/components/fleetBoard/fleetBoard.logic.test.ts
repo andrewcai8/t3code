@@ -58,17 +58,20 @@ function thread(
 function pullRequest(
   number: number,
   snapshot: {
-    readonly state?: "open" | "merged";
+    readonly state?: "open" | "merged" | "closed";
     readonly checksState?: "passing" | "failing" | "pending";
     readonly reviewDecision?: "approved" | "changes-requested" | "review-required";
     readonly mergeability?: "conflicting";
+    readonly updatedAt?: string;
+    readonly syncedAt?: string;
   },
+  urlSuffix = "",
 ) {
   return {
     host: "github.com",
     repository: "acme/hono",
     number,
-    url: `https://github.com/acme/hono/pull/${number}`,
+    url: `https://github.com/acme/hono/pull/${number}${urlSuffix}`,
     source: "agent",
     linkedAt: "2026-12-02T10:00:00.000Z",
     stack: null,
@@ -78,8 +81,8 @@ function pullRequest(
       headBranch: `branch-${number}`,
       baseBranch: "main",
       isDraft: false,
-      updatedAt: "2026-12-02T11:00:00.000Z",
-      syncedAt: "2026-12-02T11:00:00.000Z",
+      updatedAt: snapshot.updatedAt ?? "2026-12-02T11:00:00.000Z",
+      syncedAt: snapshot.syncedAt ?? "2026-12-02T11:00:00.000Z",
       ...snapshot,
     },
   } as unknown as NonNullable<Thread["source"]["pullRequests"]>[number];
@@ -463,7 +466,11 @@ describe("filterFleetCards and fleetTelemetry", () => {
   });
 
   it("counts each box and deduplicates pull requests and red totals across the fleet", () => {
-    const sharedPr = pullRequest(9, { checksState: "failing", mergeability: "conflicting" });
+    const sharedPr = pullRequest(
+      9,
+      { checksState: "failing", mergeability: "conflicting" },
+      "/files",
+    );
     const withDuplicate = [
       ...cards,
       ...cardsOf([thread("Also linked #9", { pullRequests: [sharedPr] })]),
@@ -478,6 +485,57 @@ describe("filterFleetCards and fleetTelemetry", () => {
       hanging: 1,
       needsYou: 3,
       pullRequests: { open: 2, passing: 1, failing: 1, pending: 0, conflicting: 1, red: 1 },
+    });
+  });
+
+  it("picks the freshest PR snapshot across threads, including merged copies and /files URLs", () => {
+    const stalePassing = pullRequest(30, {
+      state: "open",
+      checksState: "passing",
+      updatedAt: "2026-12-02T11:45:00.000Z",
+      syncedAt: "2026-12-02T11:45:00.000Z",
+    });
+    const freshFailing = pullRequest(
+      30,
+      {
+        state: "open",
+        checksState: "failing",
+        mergeability: "conflicting",
+        updatedAt: "2026-12-02T11:58:00.000Z",
+        syncedAt: "2026-12-02T11:58:00.000Z",
+      },
+      "/files",
+    );
+    const staleOpen = pullRequest(31, {
+      state: "open",
+      checksState: "failing",
+      updatedAt: "2026-12-02T11:40:00.000Z",
+      syncedAt: "2026-12-02T11:40:00.000Z",
+    });
+    const freshMerged = pullRequest(31, {
+      state: "merged",
+      updatedAt: "2026-12-02T11:59:00.000Z",
+      syncedAt: "2026-12-02T11:59:00.000Z",
+    });
+    const skewedCards = cardsOf([
+      thread(
+        "More recently active thread with stale snapshots",
+        { pullRequests: [stalePassing, staleOpen] },
+        { updatedAt: "2026-12-02T11:59:30.000Z" },
+      ),
+      thread(
+        "Older thread with fresher snapshots",
+        { pullRequests: [freshFailing, freshMerged] },
+        { updatedAt: "2026-12-02T11:50:00.000Z" },
+      ),
+    ]);
+    expect(fleetTelemetry(skewedCards, BOXES).pullRequests).toEqual({
+      open: 1,
+      passing: 0,
+      failing: 1,
+      pending: 0,
+      conflicting: 1,
+      red: 1,
     });
   });
 });

@@ -342,7 +342,7 @@ export function FleetInspector({
                 const status = fleetPullRequestStatus(pullRequest);
                 return (
                   <Badge
-                    key={pullRequest.url}
+                    key={pullRequest.key}
                     size="sm"
                     variant={PULL_REQUEST_BADGE_VARIANTS[status]}
                     render={<a href={pullRequest.url} target="_blank" rel="noreferrer noopener" />}

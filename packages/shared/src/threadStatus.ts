@@ -67,6 +67,8 @@ export interface ThreadStatusChild extends ThreadStatusExtras {
 }
 
 export interface ThreadStatusPullRequest {
+  /** Canonical identity (`host/owner/repo#number`) independent of URL suffixes like `/files`. */
+  readonly key: string;
   readonly label: string;
   readonly url: string;
   readonly state: "open" | "closed" | "merged" | null;
@@ -74,6 +76,10 @@ export interface ThreadStatusPullRequest {
   readonly checks: "passing" | "failing" | "pending" | null;
   readonly review: "approved" | "changes-requested" | "review-required" | null;
   readonly conflicting: boolean;
+  /** Epoch ms when the snapshot was last synced from the host; null when unsynced. */
+  readonly syncedAtMs: number | null;
+  /** Epoch ms of the snapshot's updatedAt (or linkedAt when unsynced). */
+  readonly updatedAtMs: number;
 }
 
 export interface ThreadStatusChildSummary {
@@ -234,6 +240,7 @@ export function threadStatusState(shell: ThreadStatusShell): ThreadStatusState {
 function pullRequestSummary(link: ThreadPullRequestWireLink): ThreadStatusPullRequest {
   const snapshot = link.snapshot;
   return {
+    key: `${link.host.toLowerCase()}/${link.repository.toLowerCase()}#${link.number}`,
     label: `#${link.number}`,
     url: link.url,
     state: snapshot?.state ?? null,
@@ -241,7 +248,39 @@ function pullRequestSummary(link: ThreadPullRequestWireLink): ThreadStatusPullRe
     checks: snapshot?.checksState ?? null,
     review: snapshot?.reviewDecision ?? null,
     conflicting: snapshot?.mergeability === "conflicting",
+    syncedAtMs: epochMs(snapshot?.syncedAt),
+    updatedAtMs: threadPullRequestUpdatedAtMs(link),
   };
+}
+
+function pullRequestStateRank(state: ThreadStatusPullRequest["state"]): number {
+  if (state === "merged" || state === "closed") return 2;
+  if (state === "open") return 1;
+  return 0;
+}
+
+/** True when `candidate` is a fresher (or more authoritative) observation of the same PR. */
+export function isFresherPullRequest(
+  candidate: ThreadStatusPullRequest,
+  existing: ThreadStatusPullRequest,
+): boolean {
+  const candidateSynced = candidate.syncedAtMs !== null;
+  const existingSynced = existing.syncedAtMs !== null;
+  if (candidateSynced !== existingSynced) return candidateSynced;
+  const candidateObserved = Math.max(candidate.syncedAtMs ?? 0, candidate.updatedAtMs);
+  const existingObserved = Math.max(existing.syncedAtMs ?? 0, existing.updatedAtMs);
+  if (candidateObserved !== existingObserved) return candidateObserved > existingObserved;
+  const candidateSyncedAt = candidate.syncedAtMs ?? 0;
+  const existingSyncedAt = existing.syncedAtMs ?? 0;
+  if (candidateSyncedAt !== existingSyncedAt) return candidateSyncedAt > existingSyncedAt;
+  if (candidate.updatedAtMs !== existing.updatedAtMs) {
+    return candidate.updatedAtMs > existing.updatedAtMs;
+  }
+  const stateDiff = pullRequestStateRank(candidate.state) - pullRequestStateRank(existing.state);
+  if (stateDiff !== 0) return stateDiff > 0;
+  const candidateRed = Number(candidate.checks === "failing" || candidate.conflicting);
+  const existingRed = Number(existing.checks === "failing" || existing.conflicting);
+  return candidateRed > existingRed;
 }
 
 function backgroundLabel(task: OrchestrationV2PendingBackgroundTask): string {
@@ -284,17 +323,23 @@ function threadSilentTooLong(shell: ThreadStatusShell, silentMs: number | null):
   );
 }
 
-/** Visible pull requests for a thread, open ones first and most recently updated first. */
+/** Visible pull requests for a thread, deduplicated by PR identity, open and newest first. */
 export function threadStatusPullRequests(
   shell: Pick<ThreadStatusShell, "pullRequests">,
 ): ReadonlyArray<ThreadStatusPullRequest> {
-  return [...visibleThreadPullRequests(shell.pullRequests ?? [])]
-    .sort(
-      (left, right) =>
-        Number(left.snapshot?.state !== "open") - Number(right.snapshot?.state !== "open") ||
-        threadPullRequestUpdatedAtMs(right) - threadPullRequestUpdatedAtMs(left),
-    )
-    .map(pullRequestSummary);
+  const byKey = new Map<string, ThreadStatusPullRequest>();
+  for (const link of visibleThreadPullRequests(shell.pullRequests ?? [])) {
+    const summary = pullRequestSummary(link);
+    const previous = byKey.get(summary.key);
+    if (previous === undefined || isFresherPullRequest(summary, previous)) {
+      byKey.set(summary.key, summary);
+    }
+  }
+  return [...byKey.values()].sort(
+    (left, right) =>
+      Number(left.state !== "open") - Number(right.state !== "open") ||
+      right.updatedAtMs - left.updatedAtMs,
+  );
 }
 
 export function threadStatusDigest(input: {
