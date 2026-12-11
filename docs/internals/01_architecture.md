@@ -47,9 +47,11 @@ live in content-addressed files under `turn-blobs/`, written inside the projecti
 the row that names them. A file outlives the last row naming it, because a WAL reader or a
 `migrate-dev-db` snapshot can still hold the old row. The transaction that drops a reference queues
 the file and refreshes its modification time. A sweep unlinks it after a grace window, in a write
-transaction of its own, only if no committed reference row names it and nothing holds files. A
-ProjectionStore read holds them from before its SQLite snapshot opens until its last blob read, and
-`migrate-dev-db` holds the source server's with a `.pin.<pid>.*` file until its copy has linked them.
+transaction of its own, only if no committed reference row names it and no ProjectionStore read is
+active. A ProjectionStore read holds unlinks from before its SQLite snapshot opens until its last
+blob read. `migrate-dev-db` never writes into the source store: it hard-links snapshot blobs before
+copying tables, and if a live server unlinks one before linking, rolls back and retries against a
+fresh read-only snapshot.
 The sweep's write lock keeps a new reference or release from racing the unlink, and a rollback leaves
 the file referenced. Each maintenance pass also unlinks unreferenced files older than the window under
 the same checks, which catches what a crash or a failed write left. Expiry writes the expiry notice

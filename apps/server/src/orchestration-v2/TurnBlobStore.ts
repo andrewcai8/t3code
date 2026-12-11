@@ -53,11 +53,6 @@ const OFFLOADABLE_FIELDS: {
 const BLOB_KEY = /^[0-9a-f]{64}$/;
 // Far below SQLite's 32,766 bound parameters, and short enough to hold the write lock.
 const UNLINK_BATCH_SIZE = 500;
-/**
- * A process that copies files out of a store it does not run, as a dev database seed does, names
- * itself in a `.pin.<pid>.<id>` file there. The store unlinks nothing while that process lives.
- */
-const PIN_FILE = /^\.pin\.([1-9][0-9]*)\./;
 const digestOf = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const blobFile = (path: Path.Path, directory: string, blobKey: string) =>
   path.join(directory, blobKey.slice(0, 2), `${blobKey}.blob`);
@@ -190,16 +185,6 @@ export function expireTurnItem(
     item: expired as OrchestrationV2TurnItem,
     refsJson: Object.keys(kept).length === 0 ? null : JSON.stringify(kept),
   };
-}
-
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM: the process runs under another user.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 function parseJsonOr(content: string, fallback: () => unknown): unknown {
@@ -396,26 +381,10 @@ const make = Effect.fn("TurnBlobStore.make")(function* (
       Effect.orElseSucceed(() => false),
     );
 
-  /** Whether a read here or a pinning process may still need a file no committed row names. */
-  const filesHeld = Effect.gen(function* () {
-    if (activeReads > 0) return true;
-    let held = false;
-    const names = yield* fs
-      .readDirectory(directory)
-      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
-    for (const name of names) {
-      const pid = PIN_FILE.exec(name)?.[1];
-      if (pid === undefined) continue;
-      if (isRunning(Number(pid))) held = true;
-      else yield* removeFile(path.join(directory, name));
-    }
-    return held;
-  });
-
   /**
    * Unlinks the files of `blobKeys` no committed row names once their release, and with
    * `untouchedOnly` their file time, is past the grace window. Each batch checks under its own
-   * write lock, so no writer references or releases a key first, and stops while files are held.
+   * write lock, so no writer references or releases a key first, and stops while a read is active.
    */
   const unlinkUnreferenced = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
@@ -428,7 +397,7 @@ const make = Effect.fn("TurnBlobStore.make")(function* (
       const unlinked = yield* sql
         .withTransaction(
           Effect.gen(function* () {
-            if (yield* filesHeld) return undefined;
+            if (activeReads > 0) return undefined;
             const now = yield* Clock.currentTimeMillis;
             const cutoff = now - policy.orphanGraceMs;
             const referenced = yield* sql<{ readonly blob_key: string }>`
@@ -573,28 +542,9 @@ export const layer = Layer.unwrap(
 );
 
 /**
- * Runs `effect` with a pin file in another process's store `directory`, so that store unlinks no
- * file until `effect` ends. Take it before opening a snapshot of that store's database.
- */
-export const withTurnBlobPin = Effect.fn("TurnBlobStore.withPin")(function* <A, E, R>(
-  directory: string,
-  effect: Effect.Effect<A, E, R>,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const pin = path.join(directory, `.pin.${process.pid}.${NodeCrypto.randomUUID()}`);
-  return yield* Effect.acquireUseRelease(
-    fs
-      .makeDirectory(directory, { recursive: true })
-      .pipe(Effect.andThen(fs.writeFileString(pin, ""))),
-    () => effect,
-    () => fs.remove(pin).pipe(Effect.ignore),
-  );
-});
-
-/**
  * Links blob files into another directory, copying where a link cannot cross file systems. A link
- * keeps the body even after the source store unlinks its own name. A missing source is skipped.
+ * keeps the body even after the source store unlinks its own name. Returns any requested keys
+ * whose source file was not found.
  */
 export const linkTurnBlobs = Effect.fn("TurnBlobStore.link")(function* (
   fromDirectory: string,
@@ -603,24 +553,30 @@ export const linkTurnBlobs = Effect.fn("TurnBlobStore.link")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const missing: Array<string> = [];
   for (const blobKey of blobKeys) {
     if (!BLOB_KEY.test(blobKey)) continue;
     const source = blobFile(path, fromDirectory, blobKey);
     const target = blobFile(path, toDirectory, blobKey);
     yield* fs.makeDirectory(path.dirname(target), { recursive: true });
-    yield* fs.link(source, target).pipe(
-      Effect.catch((error) =>
+    const found = yield* fs.link(source, target).pipe(
+      Effect.as(true),
+      Effect.catch((error) => {
+        if (error.reason._tag === "NotFound") return Effect.succeed(false);
         // Never copy onto an existing name: it may be a link to the source's own file.
-        error.reason._tag === "NotFound" || error.reason._tag === "AlreadyExists"
-          ? Effect.void
-          : fs.copyFile(source, target),
-      ),
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
-        () => Effect.void,
-      ),
+        if (error.reason._tag === "AlreadyExists") return Effect.succeed(true);
+        return fs.copyFile(source, target).pipe(
+          Effect.as(true),
+          Effect.catchIf(
+            (copyError) => copyError.reason._tag === "NotFound",
+            () => Effect.succeed(false),
+          ),
+        );
+      }),
     );
+    if (!found) missing.push(blobKey);
   }
+  return missing;
 });
 
 /** Copies blob files into another store's directory. A missing or corrupted source is skipped. */

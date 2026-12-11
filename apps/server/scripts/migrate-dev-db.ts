@@ -241,6 +241,14 @@ const memberIsVisible = (sql: SqlClient.SqlClient) => sql`
   AND json_extract(member.payload_json, '$.lineage.sideChat') IS NOT 1
   AND json_extract(member.payload_json, '$.lineage.workflowStep') IS NOT 1`;
 
+class StaleTurnBlobSnapshot extends Schema.TaggedError<StaleTurnBlobSnapshot>()(
+  "StaleTurnBlobSnapshot",
+  { missing: Schema.Array(Schema.String) },
+) {}
+
+const MAX_BLOB_SNAPSHOT_ATTEMPTS = 5;
+const BLOB_RECHECK_BATCH_SIZE = 500;
+
 // One read transaction keeps the copy, and its legacy-thread guard, consistent with concurrent
 // server writes. The server imports V1 threads at boot, and the copy keeps only threads with V2
 // rows, so unimported ones would vanish silently (see LegacyV1ThreadImporter.pendingThreadCount).
@@ -249,133 +257,178 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
   blobStaging: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const sourceBlobs = path.join(path.dirname(sourcePath), "turn-blobs");
   yield* sql`ATTACH DATABASE ${`${NodeURL.pathToFileURL(sourcePath).href}?mode=ro`} AS src`;
 
-  // A live server unlinks a body shortly after the last row naming it changes, and the copy can
-  // take longer than that. Its pin, taken before the snapshot opens, holds every file the
-  // snapshot names until the copy has linked them.
-  const copy = sql.withTransaction(
-    Effect.gen(function* () {
-      const schema = yield* sql<{ type: string; name: string; sql: string }>`
-        SELECT type, name, sql FROM src.sqlite_master
-        WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'`;
-      const threadColumns = yield* sql<{ name: string; notnull: number }>`
-        SELECT m.name, c."notnull" FROM src.sqlite_master m, pragma_table_info(m.name, 'src') c
-        WHERE m.type = 'table' AND c.name = 'thread_id'`;
-      const threadIdNullable = new Map(threadColumns.map((row) => [row.name, row.notnull === 0]));
-      // FTS5 makes its own shadow tables and contentless rows cannot be copied:
-      // create the virtual table, skip its shadow tables and rows, and rebuild the
-      // index once the messages and triggers are in.
-      const virtualTables = schema
-        .filter((entry) => entry.type === "table" && /^CREATE VIRTUAL TABLE/i.test(entry.sql))
-        .map((entry) => entry.name);
-      const isShadowTable = (name: string) =>
-        virtualTables.some((virtual) =>
-          FTS5_SHADOW_SUFFIXES.some((suffix) => name === `${virtual}${suffix}`),
+  const confirmedMissing = new Set<string>();
+  let liveRaceRetries = 0;
+
+  // A live server unlinks a body after the grace window once no row names it. We never write into
+  // the live source directory; if a file disappears between snapshot acquisition and linking, we
+  // roll back before copying tables and retry against a fresh read-only snapshot.
+  const copyOnce = () =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const schema = yield* sql<{ type: string; name: string; sql: string }>`
+          SELECT type, name, sql FROM src.sqlite_master
+          WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'`;
+        const threadColumns = yield* sql<{ name: string; notnull: number }>`
+          SELECT m.name, c."notnull" FROM src.sqlite_master m, pragma_table_info(m.name, 'src') c
+          WHERE m.type = 'table' AND c.name = 'thread_id'`;
+        const threadIdNullable = new Map(threadColumns.map((row) => [row.name, row.notnull === 0]));
+        // FTS5 makes its own shadow tables and contentless rows cannot be copied:
+        // create the virtual table, skip its shadow tables and rows, and rebuild the
+        // index once the messages and triggers are in.
+        const virtualTables = schema
+          .filter((entry) => entry.type === "table" && /^CREATE VIRTUAL TABLE/i.test(entry.sql))
+          .map((entry) => entry.name);
+        const isShadowTable = (name: string) =>
+          virtualTables.some((virtual) =>
+            FTS5_SHADOW_SUFFIXES.some((suffix) => name === `${virtual}${suffix}`),
+          );
+        const tables = schema.filter(
+          (entry) => entry.type === "table" && !isShadowTable(entry.name),
         );
-      const tables = schema.filter((entry) => entry.type === "table" && !isShadowTable(entry.name));
-      const filtered = tables.some((table) => table.name === "orchestration_v2_projection_threads");
-      // A row that points into a cleared table cannot be copied, so whatever references one is
-      // cleared with it, however far down the chain a newer migration added it.
-      const references = yield* sql<{ name: string; parent: string }>`
-        SELECT m.name, f."table" AS parent FROM src.sqlite_master m, pragma_foreign_key_list(m.name, 'src') f
-        WHERE m.type = 'table'`;
-      const cleared = new Set(CLEARED_TABLES);
-      for (let grew = true; grew;) {
-        grew = false;
-        for (const { name, parent } of references) {
-          if (cleared.has(parent) && !cleared.has(name)) {
-            cleared.add(name);
-            grew = true;
+        const filtered = tables.some(
+          (table) => table.name === "orchestration_v2_projection_threads",
+        );
+        // A row that points into a cleared table cannot be copied, so whatever references one is
+        // cleared with it, however far down the chain a newer migration added it.
+        const references = yield* sql<{ name: string; parent: string }>`
+          SELECT m.name, f."table" AS parent FROM src.sqlite_master m, pragma_foreign_key_list(m.name, 'src') f
+          WHERE m.type = 'table'`;
+        const cleared = new Set(CLEARED_TABLES);
+        for (let grew = true; grew;) {
+          grew = false;
+          for (const { name, parent } of references) {
+            if (cleared.has(parent) && !cleared.has(name)) {
+              cleared.add(name);
+              grew = true;
+            }
           }
         }
-      }
 
-      if (tables.some((table) => table.name === "projection_threads")) {
-        // The V2 tables, application_event_version, and the partial index arrive in
-        // the same migration. Without the hint SQLite scans each thread's stream.
-        const [pending] = filtered
-          ? yield* sql<{ count: number }>`
-              SELECT COUNT(*) AS count FROM src.projection_threads AS thread
-              WHERE NOT EXISTS (
-                SELECT 1
-                FROM src.orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
-                WHERE event.application_event_version = 2
-                  AND event.aggregate_kind = 'thread'
-                  AND event.stream_id = thread.thread_id
-                  AND event.event_type = 'thread.created'
-              )`
-          : yield* sql<{ count: number }>`SELECT COUNT(*) AS count FROM src.projection_threads`;
-        const legacyThreads = Number(pending?.count ?? 0);
-        if (legacyThreads > 0) {
-          return yield* new MigrateDevDbLegacySourceError({ sourcePath, legacyThreads });
+        if (tables.some((table) => table.name === "projection_threads")) {
+          // The V2 tables, application_event_version, and the partial index arrive in
+          // the same migration. Without the hint SQLite scans each thread's stream.
+          const [pending] = filtered
+            ? yield* sql<{ count: number }>`
+                SELECT COUNT(*) AS count FROM src.projection_threads AS thread
+                WHERE NOT EXISTS (
+                  SELECT 1
+                  FROM src.orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
+                  WHERE event.application_event_version = 2
+                    AND event.aggregate_kind = 'thread'
+                    AND event.stream_id = thread.thread_id
+                    AND event.event_type = 'thread.created'
+                )`
+            : yield* sql<{ count: number }>`SELECT COUNT(*) AS count FROM src.projection_threads`;
+          const legacyThreads = Number(pending?.count ?? 0);
+          if (legacyThreads > 0) {
+            return yield* new MigrateDevDbLegacySourceError({ sourcePath, legacyThreads });
+          }
+        }
+
+        for (const table of tables) yield* sql.unsafe(table.sql).unprepared;
+        if (filtered) {
+          yield* sql`CREATE TEMP TABLE copied_threads (thread_id TEXT PRIMARY KEY)`;
+          yield* sql`INSERT OR IGNORE INTO copied_threads
+            SELECT family.thread_id FROM src.orchestration_v2_projection_threads family
+            JOIN src.orchestration_v2_projection_threads root ON root.thread_id =
+              COALESCE(json_extract(family.payload_json, '$.lineage.rootThreadId'), family.thread_id)
+            WHERE root.thread_id IN (
+              SELECT COALESCE(json_extract(member.payload_json, '$.lineage.rootThreadId'), member.thread_id)
+              FROM src.orchestration_v2_projection_threads member
+              WHERE ${memberIsVisible(sql)})`;
+        }
+        if (tables.some((table) => table.name === "orchestration_v2_turn_item_blobs")) {
+          const blobs = filtered
+            ? yield* sql<{ readonly blob_key: string }>`
+                SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs
+                WHERE thread_id IN (SELECT thread_id FROM copied_threads)`
+            : yield* sql<{ readonly blob_key: string }>`
+                SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs`;
+          const missing = yield* TurnBlobStore.linkTurnBlobs(
+            sourceBlobs,
+            blobStaging,
+            blobs.map((row) => row.blob_key),
+          ).pipe(
+            Effect.mapError(
+              (cause) =>
+                new MigrateDevDbPhaseError({ phase: "blobs", databasePath: blobStaging, cause }),
+            ),
+          );
+          const unexpectedMissing = missing.filter((key) => !confirmedMissing.has(key));
+          if (unexpectedMissing.length > 0) {
+            return yield* new StaleTurnBlobSnapshot({ missing: unexpectedMissing });
+          }
+        }
+        for (const { name } of tables) {
+          if (cleared.has(name) || virtualTables.includes(name)) continue;
+          const nullable = threadIdNullable.get(name);
+          const filter = !filtered
+            ? ""
+            : name === "orchestration_events"
+              ? // Two ranges let SQLite seek the (aggregate_kind, stream_id) index instead of scanning.
+                `WHERE (aggregate_kind = 'thread' AND stream_id IN (SELECT thread_id FROM copied_threads))
+                  OR aggregate_kind < 'thread' OR aggregate_kind > 'thread'`
+              : nullable === undefined || name === PROVIDER_SESSIONS_TABLE
+                ? ""
+                : `WHERE thread_id IN (SELECT thread_id FROM copied_threads)${nullable ? " OR thread_id IS NULL" : ""}`;
+          yield* sql.unsafe(`INSERT INTO main."${name}" SELECT * FROM src."${name}" ${filter}`)
+            .unprepared;
+        }
+        yield* sql`DELETE FROM main.sqlite_sequence`;
+        yield* sql`INSERT INTO main.sqlite_sequence SELECT name, seq FROM src.sqlite_sequence`;
+        for (const entry of schema) {
+          if (entry.type !== "table") yield* sql.unsafe(entry.sql).unprepared;
+        }
+        yield* rebuildMessageSearch(sql);
+      }),
+    );
+
+  yield* Effect.gen(function* () {
+    for (;;) {
+      const outcome = yield* copyOnce().pipe(
+        Effect.as<ReadonlyArray<string> | null>(null),
+        Effect.catchTags({ StaleTurnBlobSnapshot: (stale) => Effect.succeed(stale.missing) }),
+      );
+      if (outcome === null) return;
+      // Outside the rolled-back transaction, check whether each missing key is still named by a
+      // fresh snapshot of src. A key still named there and absent on disk was already missing
+      // before we started; a key no longer named there was replaced and swept by a live server.
+      const stillReferenced = new Set<string>();
+      for (let start = 0; start < outcome.length; start += BLOB_RECHECK_BATCH_SIZE) {
+        const batch = outcome.slice(start, start + BLOB_RECHECK_BATCH_SIZE);
+        const rows = yield* sql<{ readonly blob_key: string }>`
+          SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs
+          WHERE blob_key IN ${sql.in(batch)}`;
+        for (const row of rows) stillReferenced.add(row.blob_key);
+      }
+      let raced = false;
+      for (const blobKey of outcome) {
+        const sourceFile = path.join(sourceBlobs, blobKey.slice(0, 2), `${blobKey}.blob`);
+        if (stillReferenced.has(blobKey) && !(yield* fs.exists(sourceFile))) {
+          confirmedMissing.add(blobKey);
+        } else {
+          raced = true;
         }
       }
-
-      for (const table of tables) yield* sql.unsafe(table.sql).unprepared;
-      if (filtered) {
-        yield* sql`CREATE TEMP TABLE copied_threads (thread_id TEXT PRIMARY KEY)`;
-        yield* sql`INSERT OR IGNORE INTO copied_threads
-          SELECT family.thread_id FROM src.orchestration_v2_projection_threads family
-          JOIN src.orchestration_v2_projection_threads root ON root.thread_id =
-            COALESCE(json_extract(family.payload_json, '$.lineage.rootThreadId'), family.thread_id)
-          WHERE root.thread_id IN (
-            SELECT COALESCE(json_extract(member.payload_json, '$.lineage.rootThreadId'), member.thread_id)
-            FROM src.orchestration_v2_projection_threads member
-            WHERE ${memberIsVisible(sql)})`;
-      }
-      if (tables.some((table) => table.name === "orchestration_v2_turn_item_blobs")) {
-        const blobs = filtered
-          ? yield* sql<{ readonly blob_key: string }>`
-              SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs
-              WHERE thread_id IN (SELECT thread_id FROM copied_threads)`
-          : yield* sql<{ readonly blob_key: string }>`
-              SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs`;
-        yield* TurnBlobStore.linkTurnBlobs(
-          sourceBlobs,
-          blobStaging,
-          blobs.map((row) => row.blob_key),
-        ).pipe(
-          Effect.mapError(
-            (cause) =>
-              new MigrateDevDbPhaseError({ phase: "blobs", databasePath: blobStaging, cause }),
+      if (!raced) continue;
+      liveRaceRetries++;
+      if (liveRaceRetries >= MAX_BLOB_SNAPSHOT_ATTEMPTS) {
+        return yield* new MigrateDevDbPhaseError({
+          phase: "blobs",
+          databasePath: sourceBlobs,
+          cause: new Error(
+            `Turn blobs changed concurrently across ${MAX_BLOB_SNAPSHOT_ATTEMPTS} snapshot attempts.`,
           ),
-        );
+        });
       }
-      for (const { name } of tables) {
-        if (cleared.has(name) || virtualTables.includes(name)) continue;
-        const nullable = threadIdNullable.get(name);
-        const filter = !filtered
-          ? ""
-          : name === "orchestration_events"
-            ? // Two ranges let SQLite seek the (aggregate_kind, stream_id) index instead of scanning.
-              `WHERE (aggregate_kind = 'thread' AND stream_id IN (SELECT thread_id FROM copied_threads))
-                OR aggregate_kind < 'thread' OR aggregate_kind > 'thread'`
-            : nullable === undefined || name === PROVIDER_SESSIONS_TABLE
-              ? ""
-              : `WHERE thread_id IN (SELECT thread_id FROM copied_threads)${nullable ? " OR thread_id IS NULL" : ""}`;
-        yield* sql.unsafe(`INSERT INTO main."${name}" SELECT * FROM src."${name}" ${filter}`)
-          .unprepared;
-      }
-      yield* sql`DELETE FROM main.sqlite_sequence`;
-      yield* sql`INSERT INTO main.sqlite_sequence SELECT name, seq FROM src.sqlite_sequence`;
-      for (const entry of schema) {
-        if (entry.type !== "table") yield* sql.unsafe(entry.sql).unprepared;
-      }
-      yield* rebuildMessageSearch(sql);
-    }),
-  );
-  yield* TurnBlobStore.withTurnBlobPin(sourceBlobs, copy).pipe(
-    Effect.catchTags({
-      PlatformError: (cause) =>
-        Effect.fail(
-          new MigrateDevDbPhaseError({ phase: "blobs", databasePath: sourceBlobs, cause }),
-        ),
-    }),
-  );
-  yield* sql`DETACH DATABASE src`;
+    }
+  }).pipe(Effect.ensuring(sql`DETACH DATABASE src`.pipe(Effect.ignore)));
 });
 
 /**

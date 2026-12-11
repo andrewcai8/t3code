@@ -441,6 +441,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       // Once the seed's snapshot is open and before it stages files, the server replaces the
       // body and the grace window passes before its cleanup runs.
       const services = yield* Effect.context<Digest.Digest | FileSystem.FileSystem | Path.Path>();
+      const replacement = "replaced\n".repeat(2_000);
       let replaced = false;
       const replaceBeforeStaging: Statement.Transformer = (statement) => {
         if (replaced || !statement.compile()[0].includes("src.orchestration_v2_turn_item_blobs")) {
@@ -448,7 +449,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
         }
         replaced = true;
         return Effect.gen(function* () {
-          yield* writeLargeOutput(source, threadId, itemId, "replaced\n".repeat(2_000), live);
+          yield* writeLargeOutput(source, threadId, itemId, replacement, live);
           yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
           yield* cleanUpLive;
         }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
@@ -460,13 +461,97 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       ).pipe(Effect.provideService(Statement.CurrentTransformer, replaceBeforeStaging));
 
       assert.isTrue(replaced);
-      assert.equal(yield* readOutput(result.databasePath, threadId, itemId), selected);
+      // The seed never writes into the source store; it rolls back the stale snapshot and retries
+      // against the fresh snapshot, getting the full replacement body instead of an expiry notice.
+      assert.equal(yield* readOutput(result.databasePath, threadId, itemId), replacement);
       const left = yield* fs.readDirectory(sourceBlobs, { recursive: true });
-      assert.include(left, selectedFile);
+      assert.notInclude(left, selectedFile);
       assert.isEmpty(left.filter((entry) => entry.startsWith(".pin.")));
-      yield* cleanUpLive;
-      assert.notInclude(yield* fs.readDirectory(sourceBlobs, { recursive: true }), selectedFile);
     }),
+  );
+
+  it.effect(
+    "seeds cleanly from a read-only source turn-blobs directory without writing there",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sourceDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-ro-src-" });
+        const destDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-ro-dest-" });
+        const source = yield* createFixtureSource(sourceDir);
+        const sourceBlobs = path.join(path.dirname(source), "turn-blobs");
+        const threadId = ThreadId.make("stopped-thread");
+        const itemId = TurnItemId.make("turn-item:ro-output");
+        const body = "read only source\n".padEnd(12_000, "r");
+        yield* writeLargeOutput(source, threadId, itemId, body);
+        yield* fs.chmod(sourceBlobs, 0o555);
+        yield* Effect.addFinalizer(() => fs.chmod(sourceBlobs, 0o755).pipe(Effect.ignore));
+
+        const result = yield* runMigrateDevDb(
+          { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+          { sharedHome: sourceDir },
+        );
+
+        assert.equal(yield* readOutput(result.databasePath, threadId, itemId), body);
+      }),
+  );
+
+  it.effect(
+    "fails instead of silently dropping output if live writes race every snapshot retry",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sourceDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-race-src-" });
+        const destDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-race-dest-" });
+        const source = yield* createFixtureSource(sourceDir);
+        yield* withDatabase(
+          source,
+          Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA journal_mode = WAL`),
+        );
+        const sourceBlobs = path.join(path.dirname(source), "turn-blobs");
+        const live = Context.get(
+          yield* Layer.build(TurnBlobStore.layerAt(sourceBlobs)),
+          TurnBlobStore.TurnBlobStore,
+        );
+        const threadId = ThreadId.make("stopped-thread");
+        const itemId = TurnItemId.make("turn-item:always-racing");
+        yield* writeLargeOutput(source, threadId, itemId, "initial\n".padEnd(15_000, "0"), live);
+        const cleanUpLive = Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* live.sweep(sql);
+          yield* live.collectOrphans(sql);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: source })));
+        const services = yield* Effect.context<Digest.Digest | FileSystem.FileSystem | Path.Path>();
+        let attempt = 0;
+        const replaceEverySnapshot: Statement.Transformer = (statement) => {
+          const sqlText = statement.compile()[0];
+          if (
+            !sqlText.includes("src.orchestration_v2_turn_item_blobs") ||
+            sqlText.includes("WHERE blob_key IN")
+          ) {
+            return Effect.succeed(statement);
+          }
+          attempt++;
+          const nextBody = `attempt-${attempt}\n`.padEnd(15_000, String(attempt));
+          return Effect.gen(function* () {
+            yield* writeLargeOutput(source, threadId, itemId, nextBody, live);
+            yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
+            yield* cleanUpLive;
+          }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
+        };
+
+        const failure = yield* runMigrateDevDb(
+          { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+          { sharedHome: sourceDir },
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, replaceEverySnapshot),
+          Effect.flip,
+        );
+
+        assert.equal(failure._tag, "MigrateDevDbPhaseError");
+        assert.equal(attempt, 5);
+      }),
   );
 
   it.effect("refuses to drop from the shared database through a symlink or a hard link", () =>

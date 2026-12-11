@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -434,27 +433,23 @@ it.effect("a sweep drains a release queue longer than SQLite's bind limit", () =
   ),
 );
 
-it.effect("a pin file holds every unreferenced file until its process exits", () =>
+it.effect("linkTurnBlobs links present files and reports missing keys", () =>
   withStore((store, directory) =>
     Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
       const fs = yield* FileSystem.FileSystem;
+      const staging = yield* fs.makeTempDirectoryScoped({ prefix: "turn-blobs-stage-" });
       const offloaded = store.offload(heavyItems[0]!, false);
       yield* store.write(offloaded.blobs);
-      yield* store.release(offloaded.blobs.map((blob) => blob.blobKey));
-      yield* TestClock.adjust(policy.orphanGraceMs);
-      const live = `${directory}/.pin.${process.pid}.live`;
-      const exited = `${directory}/.pin.${NodeChildProcess.spawnSync(process.execPath, ["-e", ""]).pid}.exited`;
-      yield* fs.writeFileString(live, "");
-      yield* fs.writeFileString(exited, "");
+      const presentKey = offloaded.blobs[0]!.blobKey;
+      const missingKey = "a".repeat(64);
 
-      assert.equal(yield* store.collectOrphans(sql), 0);
-      yield* store.sweep(sql);
-      assert.lengthOf(yield* blobFiles(directory), 1);
-      assert.isFalse(yield* fs.exists(exited), "a pin whose process exited is removed");
-      yield* fs.remove(live);
-      yield* store.sweep(sql);
-      assert.deepEqual(yield* blobFiles(directory), []);
-    }),
+      const missing = yield* TurnBlobStore.linkTurnBlobs(directory, staging, [
+        presentKey,
+        missingKey,
+      ]);
+
+      assert.deepEqual(missing, [missingKey]);
+      assert.lengthOf(yield* blobFiles(staging), 1);
+    }).pipe(Effect.scoped),
   ),
 );
