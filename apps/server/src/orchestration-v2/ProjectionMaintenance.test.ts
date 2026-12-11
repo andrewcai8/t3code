@@ -1180,15 +1180,14 @@ it.effect("a pinned run fork keeps only the source runs it shows, through a chai
         pinnedAt: now,
         forkedFrom: { type: "run", threadId: fork.id, runId: RunId.make(`run:${fork.id}:1`) },
       };
-      for (const thread of [source, fork, pinned]) {
-        yield* sink.write({
-          events: [{ ...threadCreated(thread, now), id: EventId.make(`e:${thread.id}`) }],
-        });
-      }
+      // Each fork records the runs it shows when it is created, after the run it forks at.
       for (const [thread, prefix] of [
         [source, "source"],
         [fork, "fork"],
       ] as const) {
+        yield* sink.write({
+          events: [{ ...threadCreated(thread, now), id: EventId.make(`e:${thread.id}`) }],
+        });
         for (const ordinal of [1, 2]) {
           yield* sink.write({
             events: [
@@ -1198,6 +1197,9 @@ it.effect("a pinned run fork keeps only the source runs it shows, through a chai
           });
         }
       }
+      yield* sink.write({
+        events: [{ ...threadCreated(pinned, now), id: EventId.make(`e:${pinned.id}`) }],
+      });
 
       yield* TestClock.adjust("8 days");
       assert.equal((yield* maintenance.pruneEventStore()).expiredTurnBlobCount, 2);

@@ -250,9 +250,13 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const path = yield* Path.Path;
+  const sourceBlobs = path.join(path.dirname(sourcePath), "turn-blobs");
   yield* sql`ATTACH DATABASE ${`${NodeURL.pathToFileURL(sourcePath).href}?mode=ro`} AS src`;
 
-  yield* sql.withTransaction(
+  // A live server unlinks a body shortly after the last row naming it changes, and the copy can
+  // take longer than that. Its pin, taken before the snapshot opens, holds every file the
+  // snapshot names until the copy has linked them.
+  const copy = sql.withTransaction(
     Effect.gen(function* () {
       const schema = yield* sql<{ type: string; name: string; sql: string }>`
         SELECT type, name, sql FROM src.sqlite_master
@@ -322,8 +326,6 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
             FROM src.orchestration_v2_projection_threads member
             WHERE ${memberIsVisible(sql)})`;
       }
-      // A server unlinks a body shortly after the last row naming it changes, and the copy below
-      // can take longer than that, so link the files this snapshot names first.
       if (tables.some((table) => table.name === "orchestration_v2_turn_item_blobs")) {
         const blobs = filtered
           ? yield* sql<{ readonly blob_key: string }>`
@@ -332,7 +334,7 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
           : yield* sql<{ readonly blob_key: string }>`
               SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs`;
         yield* TurnBlobStore.linkTurnBlobs(
-          path.join(path.dirname(sourcePath), "turn-blobs"),
+          sourceBlobs,
           blobStaging,
           blobs.map((row) => row.blob_key),
         ).pipe(
@@ -363,6 +365,14 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
         if (entry.type !== "table") yield* sql.unsafe(entry.sql).unprepared;
       }
       yield* rebuildMessageSearch(sql);
+    }),
+  );
+  yield* TurnBlobStore.withTurnBlobPin(sourceBlobs, copy).pipe(
+    Effect.catchTags({
+      PlatformError: (cause) =>
+        Effect.fail(
+          new MigrateDevDbPhaseError({ phase: "blobs", databasePath: sourceBlobs, cause }),
+        ),
     }),
   );
   yield* sql`DETACH DATABASE src`;

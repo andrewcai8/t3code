@@ -111,7 +111,6 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
-import type * as SqlError from "effect/sql/SqlError";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import { isSameOrInsideProjectPath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
@@ -2657,6 +2656,26 @@ export const storedTurnItem = Effect.fnUntraced(function* (
   };
 });
 
+/**
+ * The JSON array of source run ids a run fork shows: those it recorded when created, or for forks
+ * made before that, its fork run and earlier runs that had not rolled back when it forked.
+ * `fork` is the fork's row in orchestration_v2_projection_threads.
+ */
+export const forkMembershipJson = (sql: SqlClient.SqlClient, fork: Statement.Fragment) => sql`
+  COALESCE(${fork}.fork_run_ids_json, (
+    SELECT json_group_array(run.run_id)
+    FROM orchestration_v2_projection_runs AS run
+    WHERE run.thread_id = json_extract(${fork}.payload_json, '$.forkedFrom.threadId')
+      AND run.ordinal <= (
+        SELECT ordinal FROM orchestration_v2_projection_runs
+        WHERE run_id = json_extract(${fork}.payload_json, '$.forkedFrom.runId')
+      )
+      AND NOT COALESCE(
+        run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(${fork}.created_at), 0
+      )
+  ))
+`;
+
 /** Whether a turn item row reads back as exactly `item`. */
 export const storedTurnItemMatches = Effect.fnUntraced(function* (
   row: TurnItemRow,
@@ -2672,7 +2691,7 @@ export const storedTurnItemMatches = Effect.fnUntraced(function* (
   const stored = yield* decodeTurnItemPayload(row.payload_json).pipe(
     Effect.flatMap((compact) => turnBlobs.hydrate(compact, refsJson)),
   );
-  return (yield* encodeTurnItemPayload(stored.item)) === expectedJson;
+  return (yield* encodeTurnItemPayload(stored)) === expectedJson;
 });
 
 type ProjectionStoreServices = SqlClient.SqlClient | Digest.Digest;
@@ -2683,35 +2702,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const sql = yield* SqlClient.SqlClient;
     const digests = yield* Digest.Digest;
     const turnBlobs = yield* TurnBlobStore.TurnBlobStore;
-    const hydrateTurnItemRow = (row: TurnItemRow) =>
-      Effect.flatMap(decodeTurnItemPayload(row.payload_json), (item) =>
-        row.blob_refs_json === null
-          ? Effect.succeed({ item, lost: false })
-          : turnBlobs.hydrate(item, row.blob_refs_json),
-      );
     // Every stored item decodes here, so no reader sees a preview where a body was offloaded.
-    const decodeTurnItem = (
-      row: TurnItemRow,
-    ): Effect.Effect<
-      OrchestrationV2TurnItem,
-      Schema.SchemaError | SqlError.SqlError | TurnBlobStore.TurnBlobStoreError
-    > =>
-      Effect.flatMap(hydrateTurnItemRow(row), (read) => {
-        if (!read.lost) return Effect.succeed(read.item);
-        // A write or expiry that committed after this row was read may have released its file.
-        return sql<TurnItemRow>`
-          SELECT payload_json, blob_refs_json FROM orchestration_v2_projection_turn_items
-          WHERE turn_item_id = ${read.item.id}
-        `.pipe(
-          Effect.flatMap(([current]) =>
-            current === undefined ||
-            (current.payload_json === row.payload_json &&
-              current.blob_refs_json === row.blob_refs_json)
-              ? Effect.succeed(read.item)
-              : Effect.map(hydrateTurnItemRow(current), (reread) => reread.item),
-          ),
-        );
-      });
+    // Every read runs under `turnBlobs.withReadPin`, so the files its rows name stay.
+    const decodeTurnItem = Effect.fnUntraced(function* (row: TurnItemRow) {
+      const item = yield* decodeTurnItemPayload(row.payload_json);
+      return row.blob_refs_json === null
+        ? item
+        : yield* turnBlobs.hydrate(item, row.blob_refs_json);
+    });
     const decodeTurnItemRows = (threadId: ThreadId) => (rows: ReadonlyArray<TurnItemRow>) =>
       Effect.forEach(rows, decodeTurnItem).pipe(
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
@@ -8301,30 +8299,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             END
           FROM measured WHERE output_ref IS NOT NULL
         `;
-        // Rows often share a body, and each check reads the whole file to verify its digest.
-        const blobs = new Map(
-          rows.flatMap((row) =>
-            row.blob_key === null ? [] : [[row.blob_key, row.byte_size] as const],
-          ),
-        );
-        const readable = new Set(
-          (yield* Effect.forEach(
-            blobs,
-            ([blobKey, byteSize]) =>
-              Effect.map(turnBlobs.contains(blobKey, byteSize), (whole) =>
-                whole ? blobKey : null,
-              ),
-            { concurrency: 8 },
-          )).filter((blobKey) => blobKey !== null),
-        );
-        return rows.reduce(
-          (sum, row) =>
-            sum +
-            (row.blob_key !== null && readable.has(row.blob_key)
-              ? row.blob_text_bytes
-              : row.text_bytes),
-          0,
-        );
+        // Rows often share a body, and each check reads the whole file to verify its digest, so
+        // files are checked one at a time and only until the floor passes `limit`.
+        let floor = 0;
+        const blobs = new Map<
+          string,
+          { readonly byteSize: number; wholeBytes: number; lostBytes: number }
+        >();
+        for (const row of rows) {
+          if (row.blob_key === null) {
+            floor += row.text_bytes;
+            continue;
+          }
+          const blob = blobs.get(row.blob_key) ?? {
+            byteSize: row.byte_size,
+            wholeBytes: 0,
+            lostBytes: 0,
+          };
+          blob.wholeBytes += row.blob_text_bytes;
+          blob.lostBytes += row.text_bytes;
+          blobs.set(row.blob_key, blob);
+        }
+        for (const [blobKey, blob] of blobs) {
+          if (floor > limit) break;
+          floor += (yield* turnBlobs.contains(blobKey, blob.byteSize))
+            ? blob.wholeBytes
+            : blob.lostBytes;
+        }
+        return floor;
       },
       (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
     );
@@ -8616,18 +8618,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getForkSourceRunIds = Effect.fn("ProjectionStore.getForkSourceRunIds")(
       function* (threadId: ThreadId) {
         const rows = yield* sql<{ readonly run_ids: string }>`
-          SELECT COALESCE(fork.fork_run_ids_json, (
-            SELECT json_group_array(run.run_id)
-            FROM orchestration_v2_projection_runs AS run
-            WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId')
-              AND run.ordinal <= (
-                SELECT ordinal FROM orchestration_v2_projection_runs
-                WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')
-              )
-              AND NOT COALESCE(
-                run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0
-              )
-          )) AS run_ids
+          SELECT ${forkMembershipJson(sql, sql`fork`)} AS run_ids
           FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ${threadId}
         `;
         return yield* decodeForkRunIds(rows[0]?.run_ids ?? "[]");
@@ -12467,12 +12458,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
 
+    // The pin spans the SQLite snapshot and every blob read after it.
+    const onReader = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      turnBlobs.withReadPin(NodeSqliteClient.readOnly(effect));
     const readOnReader =
       <Args extends ReadonlyArray<unknown>, A, E, R>(
         method: (...args: Args) => Effect.Effect<A, E, R>,
       ) =>
       (...args: Args): Effect.Effect<A, E, R> =>
-        method(...args).pipe(NodeSqliteClient.readOnly);
+        onReader(method(...args));
 
     return {
       apply,
@@ -12495,7 +12489,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
-      getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
+      getOpenRemoteDelegatedTasks: onReader(getOpenRemoteDelegatedTasks),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
       getTurnStartHistory: readOnReader(getTurnStartHistory),
@@ -12533,7 +12527,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getMessagesById: readOnReader(getMessagesById),
       getForkSourceRunIds: readOnReader(getForkSourceRunIds),
       getThreadRecords: (threadId, fields, filter) =>
-        getThreadRecords(threadId, fields, filter).pipe(NodeSqliteClient.readOnly),
+        onReader(getThreadRecords(threadId, fields, filter)),
       getRuntimeRequest: readOnReader(getRuntimeRequest),
       getPlan: readOnReader(getPlan),
       getProviderControlContext: readOnReader(getProviderControlContext),

@@ -666,10 +666,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
 
     // A pinned thread or a live run keeps every body it shows, including what it shows from the
     // sources of its run forks and pending merge-backs, as purgeableThreads walks them. A run fork
-    // shows its source only through the run it forked at, so that source is kept through that
-    // run's ordinal; a NULL bound keeps the whole thread.
+    // shows only the source runs in its membership, as the projection reads it; a NULL
+    // membership keeps the whole thread.
     const retainedThreads = sql`
-      retained(thread_id, through_ordinal) AS (
+      retained(thread_id, run_ids_json) AS (
         SELECT thread_id, NULL FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL AND json_extract(payload_json, '$.pinnedAt') IS NOT NULL
         UNION
@@ -682,11 +682,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           ON transfer.target_thread_id = retained.thread_id
         WHERE transfer.type = 'merge_back' AND transfer.status = 'pending'
         UNION
-        SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId'), fork_run.ordinal
+        SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId'),
+          ${ProjectionStore.forkMembershipJson(sql, sql`fork`)}
         FROM retained
         JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = retained.thread_id
-        LEFT JOIN orchestration_v2_projection_runs AS fork_run
-          ON fork_run.run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')
         WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
       )
     `;
@@ -695,13 +694,19 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       SELECT 1 FROM retained
       WHERE retained.thread_id = ${blob}.thread_id
         AND (
-          retained.through_ordinal IS NULL
-          OR COALESCE((
-            SELECT run.ordinal
+          retained.run_ids_json IS NULL
+          OR NOT EXISTS (
+            SELECT 1
             FROM orchestration_v2_projection_turn_items AS item
             JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
             WHERE item.turn_item_id = ${blob}.turn_item_id
-          ), 0) <= retained.through_ordinal
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM orchestration_v2_projection_turn_items AS item
+            JOIN json_each(retained.run_ids_json) AS member ON member.value = item.run_id
+            WHERE item.turn_item_id = ${blob}.turn_item_id
+          )
         )
     )`;
     // An expired field becomes its expiry notice inside payload_json, so no read reaches a file

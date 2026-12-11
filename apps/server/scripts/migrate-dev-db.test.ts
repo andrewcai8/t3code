@@ -7,6 +7,7 @@ import { assert, it } from "@effect/vitest";
 import { EventId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -439,6 +440,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: source })));
       // Once the seed's snapshot is open and before it stages files, the server replaces the
       // body and the grace window passes before its cleanup runs.
+      const services = yield* Effect.context<Digest.Digest | FileSystem.FileSystem | Path.Path>();
       let replaced = false;
       const replaceBeforeStaging: Statement.Transformer = (statement) => {
         if (replaced || !statement.compile()[0].includes("src.orchestration_v2_turn_item_blobs")) {
@@ -449,7 +451,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
           yield* writeLargeOutput(source, threadId, itemId, "replaced\n".repeat(2_000), live);
           yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
           yield* cleanUpLive;
-        }).pipe(Effect.orDie, Effect.as(statement));
+        }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
       };
 
       const result = yield* runMigrateDevDb(
