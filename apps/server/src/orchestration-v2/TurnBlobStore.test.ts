@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -13,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -87,12 +92,18 @@ const withStore = <A, E>(
     store: TurnBlobStore.TurnBlobStoreShape,
     directory: string,
   ) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | SqlClient.SqlClient>,
+  /** The file system the store sees, to run a step between two of its calls. */
+  storeFs: (fs: FileSystem.FileSystem) => FileSystem.FileSystem = (fs) => fs,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "turn-blobs-" });
     const store = yield* TurnBlobStore.TurnBlobStore.pipe(
-      Effect.provide(TurnBlobStore.layerAt(directory, policy)),
+      Effect.provide(
+        TurnBlobStore.layerAt(directory, policy).pipe(
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, storeFs(fs))),
+        ),
+      ),
     );
     return yield* use(store, directory);
   }).pipe(
@@ -342,6 +353,107 @@ it.effect("a sweep that fails keeps its queue for the next sweep", () =>
         .pipe(Effect.provideService(Statement.CurrentTransformer, failReferenceCheck));
       assert.lengthOf(yield* blobFiles(directory), 1);
 
+      yield* store.sweep(sql);
+      assert.deepEqual(yield* blobFiles(directory), []);
+    }),
+  ),
+);
+
+const insertReference = (blobKey: string) =>
+  Effect.flatMap(
+    SqlClient.SqlClient,
+    (sql) => sql`
+      INSERT INTO orchestration_v2_turn_item_blobs (
+        turn_item_id, thread_id, field_name, blob_key, byte_size, updated_at
+      ) VALUES ('command', 'thread:blobs', 'output', ${blobKey}, 1, '2026-12-01')
+    `,
+  );
+
+it.effect("orphan collection keeps a file whose last reference goes after it read the age", () => {
+  let afterStat: (target: string) => Effect.Effect<void> = () => Effect.void;
+  return withStore(
+    (store, directory) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fs = yield* FileSystem.FileSystem;
+        const offloaded = store.offload(heavyItems[0]!, false);
+        const [blob] = offloaded.blobs;
+        yield* store.write(offloaded.blobs);
+        yield* insertReference(blob!.blobKey);
+        const [file] = yield* blobFiles(directory);
+        const writtenAt = Option.getOrThrow((yield* fs.stat(`${directory}/${file}`)).mtime);
+        yield* TestClock.setTime(writtenAt.getTime() + policy.orphanGraceMs + 1_000);
+        // A writer drops the last row naming the file once collection has found it old.
+        afterStat = (target) => {
+          if (!target.endsWith(`${blob!.blobKey}.blob`)) return Effect.void;
+          afterStat = () => Effect.void;
+          return Effect.orDie(
+            sql.withTransaction(
+              Effect.andThen(
+                sql`DELETE FROM orchestration_v2_turn_item_blobs`,
+                store.release([blob!.blobKey]),
+              ),
+            ),
+          );
+        };
+
+        assert.equal(yield* store.collectOrphans(sql), 0);
+        const byteSize = Buffer.byteLength(blob!.content, "utf8");
+        assert.isTrue(yield* store.contains(blob!.blobKey, byteSize));
+        yield* TestClock.adjust(policy.orphanGraceMs);
+        assert.equal(yield* store.collectOrphans(sql), 1);
+        assert.deepEqual(yield* blobFiles(directory), []);
+      }),
+    (fs) => ({ ...fs, stat: (target) => Effect.tap(fs.stat(target), () => afterStat(target)) }),
+  );
+});
+
+it.effect("a sweep drains a release queue longer than SQLite's bind limit", () =>
+  withStore((store, directory) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const offloaded = store.offload(heavyItems[0]!, false);
+      yield* store.write(offloaded.blobs);
+      const absent = Array.from({ length: 33_000 }, (_, index) =>
+        NodeCrypto.createHash("sha256").update(String(index)).digest("hex"),
+      );
+      yield* store.release([...absent, offloaded.blobs[0]!.blobKey]);
+      yield* TestClock.adjust(policy.orphanGraceMs);
+
+      yield* store.sweep(sql);
+      assert.deepEqual(yield* blobFiles(directory), []);
+      let checks = 0;
+      const countChecks: Statement.Transformer = (statement) => {
+        if (statement.compile()[0].includes("orchestration_v2_turn_item_blobs")) checks++;
+        return Effect.succeed(statement);
+      };
+      yield* store
+        .sweep(sql)
+        .pipe(Effect.provideService(Statement.CurrentTransformer, countChecks));
+      assert.equal(checks, 0, "the queue is empty");
+    }),
+  ),
+);
+
+it.effect("a pin file holds every unreferenced file until its process exits", () =>
+  withStore((store, directory) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const offloaded = store.offload(heavyItems[0]!, false);
+      yield* store.write(offloaded.blobs);
+      yield* store.release(offloaded.blobs.map((blob) => blob.blobKey));
+      yield* TestClock.adjust(policy.orphanGraceMs);
+      const live = `${directory}/.pin.${process.pid}.live`;
+      const exited = `${directory}/.pin.${NodeChildProcess.spawnSync(process.execPath, ["-e", ""]).pid}.exited`;
+      yield* fs.writeFileString(live, "");
+      yield* fs.writeFileString(exited, "");
+
+      assert.equal(yield* store.collectOrphans(sql), 0);
+      yield* store.sweep(sql);
+      assert.lengthOf(yield* blobFiles(directory), 1);
+      assert.isFalse(yield* fs.exists(exited), "a pin whose process exited is removed");
+      yield* fs.remove(live);
       yield* store.sweep(sql);
       assert.deepEqual(yield* blobFiles(directory), []);
     }),

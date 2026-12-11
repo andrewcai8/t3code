@@ -18,7 +18,9 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
@@ -42,19 +44,21 @@ import {
 import * as TurnBlobStore from "./TurnBlobStore.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 
-const database = SqlitePersistence.layerMemory;
-const eventStoreProvided = EventStore.layer.pipe(Layer.provideMerge(database));
-const projectionStoreProvided = ProjectionStore.layer.pipe(
-  Layer.provide(NodeCrypto.layerDigest),
-  Layer.provideMerge(database),
-);
-const stores = Layer.mergeAll(database, eventStoreProvided, projectionStoreProvided);
-const layerTest = Layer.mergeAll(
-  stores,
-  OrchestrationEventStore.layer.pipe(Layer.provide(database)),
-  EventSink.layer.pipe(Layer.provide(stores)),
-  ProjectionMaintenance.layer.pipe(Layer.provide(stores)),
-);
+const layerOn = <E, R>(database: Layer.Layer<SqlClient.SqlClient, E, R>) => {
+  const eventStoreProvided = EventStore.layer.pipe(Layer.provideMerge(database));
+  const projectionStoreProvided = ProjectionStore.layer.pipe(
+    Layer.provide(NodeCrypto.layerDigest),
+    Layer.provideMerge(database),
+  );
+  const stores = Layer.mergeAll(database, eventStoreProvided, projectionStoreProvided);
+  return Layer.mergeAll(
+    stores,
+    OrchestrationEventStore.layer.pipe(Layer.provide(database)),
+    EventSink.layer.pipe(Layer.provide(stores)),
+    ProjectionMaintenance.layer.pipe(Layer.provide(stores)),
+  );
+};
+const layerTest = layerOn(SqlitePersistence.layerMemory);
 
 const providerInstanceId = ProviderInstanceId.make("codex");
 const providerDriver = ProviderDriverKind.make("codex");
@@ -1003,8 +1007,8 @@ it.effect("a read that races a write returns a body, never an early expiry notic
     [
       // The replaced file outlives the write, so the reader gets the body its row named.
       { overrides: { orphanGraceMs: blobGraceMs }, expected: "old" },
-      // Without the grace window the file is gone, so the reader rereads the committed row.
-      { overrides: { orphanGraceMs: 0 }, expected: "new" },
+      // Without a grace window the read itself holds the file until it ends.
+      { overrides: { orphanGraceMs: 0 }, expected: "old" },
     ] as const,
     ({ overrides, expected }) =>
       withBlobDirectory((directory) => {
@@ -1339,4 +1343,164 @@ it.effect("a maintenance pass removes blob files no row names once the grace win
       assert.deepEqual(yield* blobFileNames(directory), second);
     }).pipe(Effect.provide(layerWithBlobs(directory))),
   ),
+);
+
+it.effect(
+  "a snapshot read keeps the files it names through a replacement and the grace window",
+  () =>
+    withBlobDirectory((directory) => {
+      const blobs = interleavedBlobStore(directory, { orphanGraceMs: blobGraceMs });
+      return Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const store = yield* TurnBlobStore.TurnBlobStore;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const thread = makeThread(ThreadId.make("thread:blob-snapshot"), now);
+        const bodies = { old: `${"a".repeat(10_000)}A`, new: `${"a".repeat(10_000)}B` };
+        yield* sink.write({
+          events: [
+            threadCreated(thread, now),
+            bodyEvent(thread.id, now, "snapshot", { output: bodies.old }),
+          ],
+        });
+        const reading = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        yield* blobs.beforeNextRead(
+          Effect.andThen(Deferred.succeed(reading, undefined), Deferred.await(resume)),
+        );
+        const snapshot = yield* Effect.forkChild(projections.getThreadSnapshot(thread.id));
+        // While the snapshot's SQLite read stays open, a write replaces the body and the grace
+        // window passes before every cleanup runs.
+        yield* Deferred.await(reading);
+        yield* sink.write({
+          events: [
+            {
+              ...bodyEvent(thread.id, now, "snapshot", { output: bodies.new }),
+              id: EventId.make("event:blob:snapshot:new"),
+            },
+          ],
+        });
+        yield* TestClock.adjust(blobGraceMs);
+        yield* store.sweep(sql);
+        yield* store.collectOrphans(sql);
+        yield* Deferred.succeed(resume, undefined);
+
+        const { projection } = yield* Fiber.join(snapshot);
+        const item = projection.turnItems.find((row) => row.id === "turn-item:blob:snapshot");
+        assert.equal(item?.type === "command_execution" ? item.output : undefined, bodies.old);
+        yield* store.sweep(sql);
+        assert.equal(yield* blobFileCount(directory), 1);
+        assert.equal(yield* commandOutput(thread.id, "snapshot"), bodies.new);
+      }).pipe(
+        Effect.provide(
+          layerOn(SqlitePersistence.layerFromPath(`${directory}/statev2.sqlite`)).pipe(
+            Layer.provideMerge(blobs.layer),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      );
+    }),
+);
+
+it.effect("a pinned run fork keeps no source run that rolled back before it forked", () =>
+  withBlobDirectory((directory) =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = yield* DateTime.now;
+      const source = makeThread(ThreadId.make("thread:rollback-source"), now);
+      const keptRun = RunId.make(`run:${source.id}:2`);
+      const fork: OrchestrationV2AppThread = {
+        ...makeThread(ThreadId.make("thread:rollback-fork"), now),
+        pinnedAt: now,
+        forkedFrom: { type: "run", threadId: source.id, runId: keptRun },
+      };
+      const rolledBack = runCreated(source, now, 1);
+      yield* sink.write({
+        events: [{ ...threadCreated(source, now), id: EventId.make(`e:${source.id}`) }],
+      });
+      yield* sink.write({
+        events: [
+          { ...rolledBack, payload: { ...rolledBack.payload, status: "rolled_back" } },
+          runBodyEvent(source, now, 1, "rolled-back-run"),
+        ],
+      });
+      yield* sink.write({
+        events: [runCreated(source, now, 2), runBodyEvent(source, now, 2, "kept-run")],
+      });
+      yield* sink.write({
+        events: [{ ...threadCreated(fork, now), id: EventId.make(`e:${fork.id}`) }],
+      });
+      assert.deepEqual(yield* projections.getForkSourceRunIds(fork.id), [keptRun]);
+
+      yield* TestClock.adjust("8 days");
+      assert.equal((yield* maintenance.pruneEventStore()).expiredTurnBlobCount, 1);
+      assert.include(
+        yield* commandOutput(source.id, "rolled-back-run"),
+        "[Output expired after 7 days",
+      );
+      assert.equal(yield* commandOutput(source.id, "kept-run"), "kept-run line\n".repeat(1_000));
+    }).pipe(Effect.provide(layerWithBlobs(directory))),
+  ),
+);
+
+it.effect("an export's size floor stops reading files once it passes the limit", () =>
+  withBlobDirectory((directory) => {
+    let blobReads = 0;
+    const countingFs = Layer.effect(
+      FileSystem.FileSystem,
+      Effect.map(FileSystem.FileSystem, (fs) => ({
+        ...fs,
+        readFile: (path: string) => {
+          if (path.endsWith(".blob")) blobReads++;
+          return fs.readFile(path);
+        },
+      })),
+    );
+    return Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const outputs = (threadId: ThreadId, prefix: string, count: number, bytes: number) =>
+        Array.from({ length: count }, (_, index) =>
+          bodyEvent(threadId, now, `${prefix}-${index}`, {
+            output: `${prefix}-${index}`.padEnd(bytes, "y"),
+          }),
+        );
+      const inline = makeThread(ThreadId.make("thread:floor-inline"), now);
+      const offloaded = makeThread(ThreadId.make("thread:floor-offloaded"), now);
+      yield* sink.write({
+        events: [
+          { ...threadCreated(inline, now), id: EventId.make("e:floor-inline") },
+          ...outputs(inline.id, "inline", 2, 8_000),
+          ...outputs(inline.id, "inline-file", 24, 9_000),
+        ],
+      });
+      yield* sink.write({
+        events: [
+          { ...threadCreated(offloaded, now), id: EventId.make("e:floor-offloaded") },
+          ...outputs(offloaded.id, "offloaded", 24, 9_000),
+        ],
+      });
+
+      blobReads = 0;
+      assert.isAbove(yield* projections.getTranscriptByteFloor(inline.id, 10_000), 10_000);
+      assert.equal(blobReads, 0, "inline output alone passes the limit");
+      assert.isAbove(yield* projections.getTranscriptByteFloor(offloaded.id, 10_000), 10_000);
+      assert.equal(blobReads, 2, "two whole files pass the limit");
+    }).pipe(
+      Effect.provide(
+        layerTest.pipe(
+          Layer.provide(
+            TurnBlobStore.layerAt(directory, { orphanGraceMs: blobGraceMs }).pipe(
+              Layer.provide(countingFs),
+            ),
+          ),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }),
 );

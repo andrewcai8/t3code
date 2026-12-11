@@ -6,12 +6,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { EventId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as Console from "effect/Console";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as TurnBlobStore from "../src/orchestration-v2/TurnBlobStore.ts";
@@ -25,13 +28,21 @@ const withDatabase = <A, E, R>(
 ) => effect.pipe(Effect.provide(NodeSqliteClient.layer({ filename: databasePath })));
 
 /** Turn items of a database, with their blob files where the server keeps them. */
-const withTurnItems = <A, E, R>(databasePath: string, effect: Effect.Effect<A, E, R>) =>
+const withTurnItems = <A, E, R>(
+  databasePath: string,
+  effect: Effect.Effect<A, E, R>,
+  blobs?: TurnBlobStore.TurnBlobStoreShape,
+) =>
   Effect.flatMap(Path.Path, (path) =>
     effect.pipe(
       Effect.provide(
         ProjectionStore.layer.pipe(
           Layer.provideMerge(NodeSqliteClient.layer({ filename: databasePath })),
-          Layer.provide(TurnBlobStore.layerAt(path.join(path.dirname(databasePath), "turn-blobs"))),
+          Layer.provide(
+            blobs === undefined
+              ? TurnBlobStore.layerAt(path.join(path.dirname(databasePath), "turn-blobs"))
+              : Layer.succeed(TurnBlobStore.TurnBlobStore, blobs),
+          ),
         ),
       ),
     ),
@@ -43,6 +54,7 @@ const writeLargeOutput = (
   threadId: ThreadId,
   itemId: TurnItemId,
   output: string,
+  blobs?: TurnBlobStore.TurnBlobStoreShape,
 ) =>
   withTurnItems(
     databasePath,
@@ -78,6 +90,7 @@ const writeLargeOutput = (
         }),
       );
     }),
+    blobs,
   );
 
 const readOutput = (databasePath: string, threadId: ThreadId, itemId: TurnItemId) =>
@@ -391,6 +404,66 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
 
       assert.isFalse(NodeFS.existsSync(sourceBlobs));
       assert.equal(yield* readOutput(result.databasePath, threadId, itemId), largeOutput);
+    }),
+  );
+
+  it.effect("keeps a body a live server replaces and cleans up while the seed copies it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sourceDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-src-" });
+      const destDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-dest-" });
+      const source = yield* createFixtureSource(sourceDir);
+      // A live server's database, which a writer can commit to while the seed reads it.
+      yield* withDatabase(
+        source,
+        Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA journal_mode = WAL`),
+      );
+      const sourceBlobs = path.join(path.dirname(source), "turn-blobs");
+      // The live server's store, whose release queue outlives each of its writes.
+      const live = Context.get(
+        yield* Layer.build(TurnBlobStore.layerAt(sourceBlobs)),
+        TurnBlobStore.TurnBlobStore,
+      );
+      const threadId = ThreadId.make("stopped-thread");
+      const itemId = TurnItemId.make("turn-item:large-output");
+      const selected = "selected output\n".padEnd(15_000, "x");
+      yield* writeLargeOutput(source, threadId, itemId, selected, live);
+      const [selectedFile] = (yield* fs.readDirectory(sourceBlobs, { recursive: true })).filter(
+        (entry) => entry.endsWith(".blob"),
+      );
+      const cleanUpLive = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* live.sweep(sql);
+        yield* live.collectOrphans(sql);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: source })));
+      // Once the seed's snapshot is open and before it stages files, the server replaces the
+      // body and the grace window passes before its cleanup runs.
+      let replaced = false;
+      const replaceBeforeStaging: Statement.Transformer = (statement) => {
+        if (replaced || !statement.compile()[0].includes("src.orchestration_v2_turn_item_blobs")) {
+          return Effect.succeed(statement);
+        }
+        replaced = true;
+        return Effect.gen(function* () {
+          yield* writeLargeOutput(source, threadId, itemId, "replaced\n".repeat(2_000), live);
+          yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
+          yield* cleanUpLive;
+        }).pipe(Effect.orDie, Effect.as(statement));
+      };
+
+      const result = yield* runMigrateDevDb(
+        { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+        { sharedHome: sourceDir },
+      ).pipe(Effect.provideService(Statement.CurrentTransformer, replaceBeforeStaging));
+
+      assert.isTrue(replaced);
+      assert.equal(yield* readOutput(result.databasePath, threadId, itemId), selected);
+      const left = yield* fs.readDirectory(sourceBlobs, { recursive: true });
+      assert.include(left, selectedFile);
+      assert.isEmpty(left.filter((entry) => entry.startsWith(".pin.")));
+      yield* cleanUpLive;
+      assert.notInclude(yield* fs.readDirectory(sourceBlobs, { recursive: true }), selectedFile);
     }),
   );
 
