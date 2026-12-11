@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- effect's FileSystem has no statfs.
+import * as NodeFS from "node:fs";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -49,24 +51,46 @@ export const scopeDirectoryPrefix = (scopeRefPrefix: string) => `${hex(scopeRefP
 
 export const storeRoot = (path: Path.Path, gitDir: string) => path.join(gitDir, DIRECTORY);
 
-/** Removes the capture indexes of scopes whose refs were deleted. */
+/** A capture index is a few megabytes; a margin this size leaves room for every capture in flight. */
+const MIN_SCRATCH_FREE_BYTES = 256 * 1024 * 1024;
+
+/** Free bytes on the filesystem holding `dir`; 0 when it cannot be read, which keeps indexes on disk. */
+export const scratchFreeBytes = (dir: string) =>
+  Effect.promise(() =>
+    NodeFS.promises.statfs(dir).then(
+      (stats) => stats.bavail * stats.bsize,
+      () => 0,
+    ),
+  );
+
+const scratchRootOf = (path: Path.Path, scratch: string, gitDir: string) =>
+  path.join(scratch, hex(gitDir));
+
+/** Removes the capture indexes of scopes whose refs were deleted, on disk and in the scratch. */
 export const removeForScopes = Effect.fn("GitVcsDriver.checkpoints.removeCaptureIndexes")(
   function* (
     fileSystem: FileSystem.FileSystem,
     path: Path.Path,
+    scratch: string | null,
     gitDir: string,
     scopeRefPrefixes: Iterable<string>,
   ) {
-    const root = storeRoot(path, gitDir);
     const prefixes = [...scopeRefPrefixes].map(scopeDirectoryPrefix);
-    const entries = yield* fileSystem.readDirectory(root);
     yield* Effect.forEach(
-      entries.filter((entry) => prefixes.some((prefix) => entry.startsWith(prefix))),
-      (entry) => fileSystem.remove(path.join(root, entry), { recursive: true, force: true }),
+      scratch === null ? [gitDir] : [gitDir, scratchRootOf(path, scratch, gitDir)],
+      (indexRoot) =>
+        Effect.gen(function* () {
+          const root = storeRoot(path, indexRoot);
+          const entries = yield* fileSystem.readDirectory(root);
+          yield* Effect.forEach(
+            entries.filter((entry) => prefixes.some((prefix) => entry.startsWith(prefix))),
+            (entry) => fileSystem.remove(path.join(root, entry), { recursive: true, force: true }),
+            { discard: true },
+          );
+        }).pipe(Effect.ignore),
       { discard: true },
     );
   },
-  (effect) => Effect.ignore(effect),
 );
 
 /**
@@ -107,15 +131,52 @@ export const make = (
   execute: VcsDriver.VcsDriver["Service"]["execute"],
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
+  scratch: {
+    readonly dir: string | null;
+    readonly uid: number | undefined;
+    readonly freeBytes: (dir: string) => Effect.Effect<number>;
+  },
 ) => {
+  /**
+   * Holds a shadow repository's capture indexes, the capture's own and the kept ones, so moving
+   * one to the other never crosses filesystems: the repository's folder in the scratch when the
+   * scratch is this user's private folder with room, else the repository itself.
+   */
+  const root = (gitDir: string) => {
+    const { dir } = scratch;
+    if (dir === null) return Effect.succeed(gitDir);
+    return Effect.gen(function* () {
+      // Every user can write to /dev/shm, so only a folder no one else can write to is trusted.
+      yield* fileSystem.makeDirectory(dir, { mode: 0o700 }).pipe(
+        Effect.catchIf(
+          (cause) => cause.reason._tag === "AlreadyExists",
+          () => Effect.void,
+        ),
+      );
+      const info = yield* fileSystem.lstat(dir);
+      if (
+        info.type !== "Directory" ||
+        (info.mode & 0o777) !== 0o700 ||
+        (scratch.uid !== undefined && Option.isSome(info.uid) && info.uid.value !== scratch.uid)
+      ) {
+        return gitDir;
+      }
+      yield* fileSystem.access(dir, { writable: true });
+      if ((yield* scratch.freeBytes(dir)) < MIN_SCRATCH_FREE_BYTES) return gitDir;
+      const scratchRoot = scratchRootOf(path, dir, gitDir);
+      yield* fileSystem.makeDirectory(scratchRoot, { recursive: true });
+      return scratchRoot;
+    }).pipe(Effect.orElseSucceed(() => gitDir));
+  };
+
   const locate = (input: {
-    readonly gitDir: string;
+    readonly root: string;
     readonly checkpointRef: string;
     readonly cwd: string;
   }) => {
     const scope = scopeOf(input.checkpointRef);
     const directory = path.join(
-      storeRoot(path, input.gitDir),
+      storeRoot(path, input.root),
       `${scopeDirectoryPrefix(scope)}${hex(input.cwd)}`,
     );
     return { scope, cwd: input.cwd, directory };
@@ -594,5 +655,5 @@ export const make = (
       ),
   );
 
-  return { locate, fingerprint, claim, unchanged, attributesChanged, save };
+  return { root, locate, fingerprint, claim, unchanged, attributesChanged, save };
 };
