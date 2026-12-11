@@ -248,6 +248,17 @@ class StaleTurnBlobSnapshot extends Schema.TaggedError<StaleTurnBlobSnapshot>()(
 
 const MAX_BLOB_SNAPSHOT_ATTEMPTS = 5;
 
+const clearBlobStaging = (fs: FileSystem.FileSystem, blobStaging: string) =>
+  fs.remove(blobStaging, { recursive: true }).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.void,
+    ),
+    Effect.mapError(
+      (cause) => new MigrateDevDbPhaseError({ phase: "blobs", databasePath: blobStaging, cause }),
+    ),
+  );
+
 // One read transaction keeps the copy, and its legacy-thread guard, consistent with concurrent
 // server writes. The server imports V1 threads at boot, and the copy keeps only threads with V2
 // rows, so unimported ones would vanish silently (see LegacyV1ThreadImporter.pendingThreadCount).
@@ -420,7 +431,7 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
         for (let attempt = 1; ; attempt++) {
           // Clear staging on every attempt so a retry never reuses an old hard link to a file
           // the source has since replaced or repaired by rename.
-          yield* fs.remove(blobStaging, { recursive: true }).pipe(Effect.ignore);
+          yield* clearBlobStaging(fs, blobStaging);
           const probeBefore = yield* readProbeVersion;
           const stale = yield* copyOnce(probeBefore).pipe(
             Effect.as(false),
@@ -799,9 +810,8 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
       );
 
   yield* removeDatabaseFiles(snapshotPath);
-  const removeBlobStaging = fs.remove(blobStaging, { recursive: true }).pipe(Effect.ignore);
-  yield* removeBlobStaging;
-  yield* Effect.addFinalizer(() => removeBlobStaging);
+  yield* clearBlobStaging(fs, blobStaging);
+  yield* Effect.addFinalizer(() => fs.remove(blobStaging, { recursive: true }).pipe(Effect.ignore));
   const { executedMigrations, pruned } = yield* Effect.gen(function* () {
     yield* Console.log(`Copying visible threads from ${sourcePath} (read-only)...`);
     yield* copySourceSlice(sourcePath, blobStaging).pipe(

@@ -719,6 +719,113 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       }),
   );
 
+  it.effect(
+    "fails cleanly when staging cleanup hits PermissionDenied before startup or before a retry",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sourceDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "migrate-dev-db-perm-src-",
+        });
+        const destDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "migrate-dev-db-perm-dest-",
+        });
+        const source = yield* createFixtureSource(sourceDir);
+        yield* withDatabase(
+          source,
+          Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA journal_mode = WAL`),
+        );
+        const sourceBlobs = path.join(path.dirname(source), "turn-blobs");
+        const live = Context.get(
+          yield* Layer.build(TurnBlobStore.layerAt(sourceBlobs)),
+          TurnBlobStore.TurnBlobStore,
+        );
+        const threadId = ThreadId.make("stopped-thread");
+        const itemA = TurnItemId.make("turn-item:perm-a");
+        const itemB = TurnItemId.make("turn-item:perm-b");
+        const intactA = "intact-perm-a\n".padEnd(15_000, "a");
+        const initialB = "initial-perm-b\n".padEnd(15_000, "b");
+        const replacementB = "replacement-perm-b\n".padEnd(15_000, "z");
+        yield* writeLargeOutput(source, threadId, itemA, intactA, live);
+        const [fileA] = (yield* fs.readDirectory(sourceBlobs, { recursive: true })).filter(
+          (entry) => entry.endsWith(".blob"),
+        );
+        const subdirA = path.dirname(fileA!);
+        const stagingRoot = path.join(destDir, "userdata", "turn-blobs.migrating");
+        const stagingSubdirA = path.join(stagingRoot, subdirA);
+
+        // Case 1: Undeletable stale file left in staging before startup fails with blobs error.
+        yield* fs.makeDirectory(stagingSubdirA, { recursive: true });
+        yield* fs.writeFileString(path.join(stagingRoot, fileA!), "damaged");
+        yield* fs.chmod(stagingSubdirA, 0o555);
+        yield* Effect.addFinalizer(() =>
+          fs
+            .chmod(stagingSubdirA, 0o755)
+            .pipe(Effect.andThen(fs.remove(stagingRoot, { recursive: true })), Effect.ignore),
+        );
+
+        const startupFailure = yield* runMigrateDevDb(
+          { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+          { sharedHome: sourceDir },
+        ).pipe(Effect.flip);
+        assert.equal(startupFailure._tag, "MigrateDevDbPhaseError");
+        if (startupFailure._tag === "MigrateDevDbPhaseError") {
+          assert.equal(startupFailure.phase, "blobs");
+        }
+        yield* fs.chmod(stagingSubdirA, 0o755);
+        yield* fs.remove(stagingRoot, { recursive: true });
+
+        // Case 2: Staging subdir becomes read-only after attempt 1 links A and before retry clears it.
+        yield* writeLargeOutput(source, threadId, itemB, initialB, live);
+        const cleanUpLive = Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* live.sweep(sql);
+          yield* live.collectOrphans(sql);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: source })));
+        const services = yield* Effect.context<Digest.Digest | FileSystem.FileSystem | Path.Path>();
+        let triggered = false;
+        const lockStagingDuringRetry: Statement.Transformer = (statement) => {
+          if (
+            triggered ||
+            !statement.compile()[0].includes("src.orchestration_v2_turn_item_blobs")
+          ) {
+            return Effect.succeed(statement);
+          }
+          triggered = true;
+          return Effect.gen(function* () {
+            yield* writeLargeOutput(source, threadId, itemB, replacementB, live);
+            yield* TestClock.adjust(TurnBlobStore.defaultTurnBlobPolicy.orphanGraceMs);
+            yield* cleanUpLive;
+          }).pipe(Effect.orDie, Effect.as(statement), Effect.provideContext(services));
+        };
+        const baseFs = yield* FileSystem.FileSystem;
+        const lockSubdirOnSecondRemove: FileSystem.FileSystem = {
+          ...baseFs,
+          remove: (target, options) =>
+            target === stagingRoot && triggered
+              ? baseFs
+                  .chmod(stagingSubdirA, 0o555)
+                  .pipe(Effect.ignore, Effect.andThen(baseFs.remove(target, options)))
+              : baseFs.remove(target, options),
+        };
+
+        const retryFailure = yield* runMigrateDevDb(
+          { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
+          { sharedHome: sourceDir },
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, lockStagingDuringRetry),
+          Effect.provideService(FileSystem.FileSystem, lockSubdirOnSecondRemove),
+          Effect.flip,
+        );
+        yield* fs.chmod(stagingSubdirA, 0o755).pipe(Effect.ignore);
+        assert.equal(retryFailure._tag, "MigrateDevDbPhaseError");
+        if (retryFailure._tag === "MigrateDevDbPhaseError") {
+          assert.equal(retryFailure.phase, "blobs");
+        }
+      }),
+  );
+
   it.effect("refuses to drop from the shared database through a symlink or a hard link", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
