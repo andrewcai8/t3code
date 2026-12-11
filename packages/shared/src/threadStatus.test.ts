@@ -7,6 +7,7 @@ import {
   isCheckCommand,
   lastMessageLine,
   threadStatusDigest,
+  threadStatusPullRequests,
   threadBriefStale,
   threadStatusRowText,
   threadStatusState,
@@ -385,6 +386,38 @@ describe("waiting and hanging", () => {
     expect(aged({ ...running(), ...briefAt(NOW - 10 * 60_000) })).toBe(false);
     // An idle thread's brief may be as old as it likes.
     expect(aged(briefAt(NOW - BRIEF_AGED_WHILE_WORKING_MS))).toBe(false);
+  });
+
+  it("uses each child's own clock when provided so cross-box clock skew does not false-flag a hang", () => {
+    const childNow = NOW - 35 * 60_000;
+    const digest = threadStatusDigest({
+      nowMs: NOW,
+      shell: shell({ status: "waiting", activityRunStatus: "waiting", updatedAt: at(NOW) }),
+      children: [
+        {
+          shell: shell({
+            title: "Remote verify",
+            status: "running",
+            activityRunStatus: "running",
+            updatedAt: at(childNow - 5 * 60_000),
+          }),
+          nowMs: childNow,
+        },
+      ],
+    });
+    expect(digest).toMatchObject({
+      stalled: false,
+      stalledReason: null,
+      children: { running: 1, stalled: 0 },
+    });
+    expect(digest.children.shown[0]).toMatchObject({ silentMs: 5 * 60_000, stalled: false });
+  });
+
+  it("returns every visible pull request from threadStatusPullRequests while digest keeps 5", () => {
+    const prs = [1, 2, 3, 4, 5, 6, 7].map((number) => pullRequest(number, { state: "open" }));
+    const target = shell({ pullRequests: prs });
+    expect(threadStatusPullRequests(target)).toHaveLength(7);
+    expect(threadStatusDigest({ nowMs: NOW, shell: target }).pullRequests).toHaveLength(5);
   });
 });
 

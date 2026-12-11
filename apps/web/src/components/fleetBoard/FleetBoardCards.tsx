@@ -330,7 +330,7 @@ export function FleetTable({
                 </div>
               </TableCell>
               <TableCell>
-                <div className="flex gap-1">
+                <div className="flex flex-wrap gap-1">
                   {card.openPullRequests.map((pullRequest) => (
                     <Badge
                       key={pullRequest.url}

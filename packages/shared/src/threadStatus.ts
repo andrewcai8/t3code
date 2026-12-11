@@ -57,6 +57,8 @@ export interface ThreadStatusExtras {
 export interface ThreadStatusChild extends ThreadStatusExtras {
   readonly shell: ThreadStatusShell;
   readonly link?: string;
+  /** Clock for this child's environment when it runs on a different box from its parent. */
+  readonly nowMs?: number;
 }
 
 export interface ThreadStatusPullRequest {
@@ -272,6 +274,19 @@ function threadSilentTooLong(shell: ThreadStatusShell, silentMs: number | null):
   );
 }
 
+/** Visible pull requests for a thread, open ones first and most recently updated first. */
+export function threadStatusPullRequests(
+  shell: Pick<ThreadStatusShell, "pullRequests">,
+): ReadonlyArray<ThreadStatusPullRequest> {
+  return [...visibleThreadPullRequests(shell.pullRequests ?? [])]
+    .sort(
+      (left, right) =>
+        Number(left.snapshot?.state !== "open") - Number(right.snapshot?.state !== "open") ||
+        threadPullRequestUpdatedAtMs(right) - threadPullRequestUpdatedAtMs(left),
+    )
+    .map(pullRequestSummary);
+}
+
 export function threadStatusDigest(input: {
   readonly shell: ThreadStatusShell;
   readonly children?: ReadonlyArray<ThreadStatusChild>;
@@ -282,17 +297,10 @@ export function threadStatusDigest(input: {
   const brief = shell.brief ?? null;
   const providerGoal =
     shell.goal?.status === "active" ? threadStatusLine(shell.goal.objective) : null;
-  const pullRequests = [...visibleThreadPullRequests(shell.pullRequests ?? [])]
-    .sort(
-      (left, right) =>
-        Number(left.snapshot?.state !== "open") - Number(right.snapshot?.state !== "open") ||
-        threadPullRequestUpdatedAtMs(right) - threadPullRequestUpdatedAtMs(left),
-    )
-    .slice(0, SHOWN_PULL_REQUESTS)
-    .map(pullRequestSummary);
+  const pullRequests = threadStatusPullRequests(shell).slice(0, SHOWN_PULL_REQUESTS);
   const children = (input.children ?? []).map((child): ThreadStatusChildSummary => {
     const state = threadStatusState(child.shell);
-    const silentMs = threadSilentMs(child.shell, state, input.nowMs);
+    const silentMs = threadSilentMs(child.shell, state, child.nowMs ?? input.nowMs);
     return {
       title: threadStatusLine(child.shell.title, 80),
       link: child.link ?? null,
@@ -318,8 +326,8 @@ export function threadStatusDigest(input: {
   const silentMs = threadSilentMs(shell, ownState, input.nowMs);
   // A lead waiting on its running subagents is quiet by design; a silent subagent is the hang.
   const ownStalled = threadSilentTooLong(shell, silentMs) && counts.running === 0;
-  const briefAgeMs =
-    brief === null ? null : Math.max(0, input.nowMs - (Date.parse(brief.updatedAt) || input.nowMs));
+  const briefUpdatedAt = brief === null ? null : epochMs(brief.updatedAt);
+  const briefAgeMs = briefUpdatedAt === null ? null : Math.max(0, input.nowMs - briefUpdatedAt);
   const childRank = (child: ThreadStatusChildSummary) =>
     child.stalled ? CHILD_ORDER.failed : CHILD_ORDER[child.state];
   return {

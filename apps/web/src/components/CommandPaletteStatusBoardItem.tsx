@@ -1,3 +1,4 @@
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { type EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
@@ -31,7 +32,8 @@ import {
 import { quickPromptBroadcastTargets } from "./CommandPaletteQuickPromptItem";
 import { toastManager } from "./ui/toast";
 
-function stateIcon(state: ThreadStatusState) {
+function stateIcon(state: ThreadStatusState, stalled: boolean) {
+  if (stalled) return <CircleAlertIcon className={ITEM_ICON_CLASS} />;
   switch (state) {
     case "needs_you":
     case "failed":
@@ -48,9 +50,14 @@ function stateIcon(state: ThreadStatusState) {
 function childrenByParent(threads: ReadonlyArray<EnvironmentThreadShell>) {
   const children = new Map<string, Array<EnvironmentThreadShell>>();
   for (const thread of threads) {
-    const parent = thread.lineage.parentThreadId;
-    if (parent === null || thread.deletedAt !== null) continue;
-    const key = `${thread.environmentId}\u0000${parent}`;
+    if (thread.deletedAt !== null || thread.archivedAt !== null) continue;
+    const key =
+      thread.lineage.parentThreadId !== null && thread.lineage.relationshipToParent === "subagent"
+        ? `${thread.environmentId}\u0000${thread.lineage.parentThreadId}`
+        : thread.delegatedFrom != null
+          ? `${thread.delegatedFrom.environmentId}\u0000${thread.delegatedFrom.threadId}`
+          : null;
+    if (key === null) continue;
     children.set(key, [...(children.get(key) ?? []), thread]);
   }
   return children;
@@ -65,8 +72,9 @@ function statusOf(
     shell: thread.source,
     children: (children.get(`${thread.environmentId}\u0000${thread.id}`) ?? []).map((child) => ({
       shell: child.source,
+      nowMs: toServerClock(child.environmentId, nowMs),
     })),
-    nowMs,
+    nowMs: toServerClock(thread.environmentId, nowMs),
   });
 }
 
@@ -161,7 +169,7 @@ export function useCommandPaletteStatusBoardItem(
             // A status wraps and clamps on its own line; beside the title it would be cut to one.
             ...(summary.length === 0 ? {} : { description: summary, descriptionBelow: true }),
             searchTerms: [thread.title, summary],
-            icon: stateIcon(digest.state),
+            icon: stateIcon(digest.state, digest.stalled),
             run: async () => {
               await navigate({
                 to: "/$environmentId/$threadId",

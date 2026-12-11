@@ -190,12 +190,24 @@ describe("buildFleetCards", () => {
     expect(cards.frozen!.digest.silentMs).toBe(102 * 60_000);
   });
 
-  it("shows listed, unsettled top-level threads, and snoozed ones only when asked", () => {
+  it("shows listed, unsettled top-level threads (including forks), and snoozed ones only when asked", () => {
     const snoozed = thread("snoozed", {}, { snoozedUntil: "2026-12-03T00:00:00.000Z" });
     const threads = [
       thread("shown"),
+      thread(
+        "forked",
+        {},
+        {
+          lineage: {
+            rootThreadId: ThreadId.make("shown"),
+            parentThreadId: ThreadId.make("shown"),
+            relationshipToParent: "fork",
+          },
+        },
+      ),
       snoozed,
       thread("settled", {}, { settledOverride: "settled" }),
+      thread("settled-at-only", {}, { settledAt: "2026-12-01T00:00:00.000Z" }),
       thread("archived", {}, { archivedAt: "2026-12-01T00:00:00.000Z" }),
       thread("deleted", {}, { deletedAt: "2026-12-01T00:00:00.000Z" }),
       thread("home:default"),
@@ -222,8 +234,104 @@ describe("buildFleetCards", () => {
         },
       ),
     ];
-    expect(cardsOf(threads).map((card) => card.thread.title)).toEqual(["shown"]);
-    expect(cardsOf(threads, true).map((card) => card.thread.title)).toEqual(["shown", "snoozed"]);
+    const shown = cardsOf(threads);
+    expect(shown.map((card) => card.thread.title).toSorted()).toEqual(["forked", "shown"]);
+    // A fork is its own top-level thread, never attached as a subagent of the source thread.
+    expect(byTitle(shown).shown!.children).toEqual([]);
+    expect(
+      cardsOf(threads, true)
+        .map((card) => card.thread.title)
+        .toSorted(),
+    ).toEqual(["forked", "shown", "snoozed"]);
+  });
+
+  it("attaches remote delegated subagents to their lead, ignores archived subagents, and adjusts for box clock skew", () => {
+    const cards = byTitle(
+      buildFleetCards({
+        threads: [
+          thread("lead", { status: "waiting", activityRunStatus: "waiting" }),
+          thread(
+            "remote stuck",
+            { ...running, updatedAt: minutesAgo(45) },
+            {
+              environmentId: A2,
+              delegatedFrom: {
+                environmentId: S1,
+                threadId: ThreadId.make("lead"),
+                title: "lead",
+              } as Thread["delegatedFrom"],
+            },
+          ),
+          thread(
+            "archived helper",
+            { ...running, updatedAt: minutesAgo(90) },
+            {
+              archivedAt: "2026-12-02T10:00:00.000Z",
+              lineage: {
+                rootThreadId: ThreadId.make("lead"),
+                parentThreadId: ThreadId.make("lead"),
+                relationshipToParent: "subagent",
+              },
+            },
+          ),
+        ],
+        boxes: BOXES,
+        projects: PROJECTS,
+        nowMs: NOW,
+        includeSnoozed: false,
+      }),
+    );
+    expect(Object.keys(cards)).toEqual(["lead"]);
+    expect(cards.lead!.attention).toEqual(["hanging_child"]);
+    expect(cards.lead!.children.map((child) => child.thread.title)).toEqual(["remote stuck"]);
+
+    // When ms-a2's clock lags client clock by 40m, a 45m client delta is only 5m of silence there.
+    const skewed = byTitle(
+      buildFleetCards({
+        threads: [
+          thread("lead", { status: "waiting", activityRunStatus: "waiting" }),
+          thread(
+            "remote active",
+            { ...running, updatedAt: minutesAgo(45) },
+            {
+              environmentId: A2,
+              delegatedFrom: {
+                environmentId: S1,
+                threadId: ThreadId.make("lead"),
+                title: "lead",
+              } as Thread["delegatedFrom"],
+            },
+          ),
+        ],
+        boxes: BOXES,
+        projects: PROJECTS,
+        nowMs: NOW,
+        clockMs: (envId) => (envId === A2 ? NOW - 40 * 60_000 : NOW),
+        includeSnoozed: false,
+      }),
+    );
+    expect(skewed.lead!.attention).toEqual([]);
+    expect(skewed.lead!.children[0]).toMatchObject({ stalled: false, silentMs: 5 * 60_000 });
+  });
+
+  it("counts and classifies every open pull request past the digest cap of five", () => {
+    const prs = [
+      ...[1, 2, 3, 4, 5, 6].map((number) => pullRequest(number, { checksState: "passing" })),
+      pullRequest(7, { checksState: "failing" }),
+    ];
+    const [card] = cardsOf([thread("big stack", { pullRequests: prs })]);
+    expect(card!.pullRequests).toHaveLength(7);
+    expect(card!.openPullRequests).toHaveLength(7);
+    // PR #7 is failing, so the stack is still verifying (stage 2) and needs attention.
+    expect(card!.stage).toBe(2);
+    expect(card!.attention).toEqual(["pr_failing"]);
+    expect(fleetTelemetry([card!], BOXES).pullRequests).toEqual({
+      open: 7,
+      passing: 6,
+      failing: 1,
+      pending: 0,
+      conflicting: 0,
+    });
   });
 });
 

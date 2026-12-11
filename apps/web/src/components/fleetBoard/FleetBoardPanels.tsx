@@ -1,3 +1,4 @@
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { formatThreadStatus, threadStatusSummary } from "@t3tools/shared/threadStatus";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import type { ReactNode } from "react";
@@ -91,8 +92,7 @@ export function FleetNeedsYouRail({
       <ul className="flex flex-col gap-1.5">
         {cards.map((card) => {
           const reason = card.attention[0]!;
-          const stalledChild =
-            reason === "hanging_child" ? card.children.find((child) => child.stalled) : undefined;
+          const stalledChild = card.children.find((child) => child.stalled);
           return (
             <li
               key={card.key}
@@ -327,13 +327,13 @@ export function FleetInspector({
           }
         >
           <FleetStagePipe stage={card.stage} />
-          {digest.pullRequests.length === 0 ? (
+          {card.pullRequests.length === 0 ? (
             <p className="text-muted-foreground text-xs">
               <T>No pull requests yet</T>
             </p>
           ) : (
             <div className="flex flex-wrap gap-1">
-              {digest.pullRequests.map((pullRequest) => {
+              {card.pullRequests.map((pullRequest) => {
                 const status = fleetPullRequestStatus(pullRequest);
                 return (
                   <Badge
@@ -366,7 +366,9 @@ export function FleetInspector({
         >
           <ul className="flex max-h-48 flex-col gap-0.5 overflow-y-auto">
             {card.children.map((child) => (
-              <li key={child.thread.id}>
+              <li
+                key={scopedThreadKey(scopeThreadRef(child.thread.environmentId, child.thread.id))}
+              >
                 <button
                   type="button"
                   data-fleet-child={child.thread.id}

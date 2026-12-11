@@ -10,6 +10,7 @@ import { type EnvironmentId, isHomeThreadId, isListedThreadLineage } from "@t3to
 import {
   threadNeedsYou,
   threadStatusDigest,
+  threadStatusPullRequests,
   type ThreadNeedsYouKind,
   type ThreadStatusDigest,
   type ThreadStatusPullRequest,
@@ -89,6 +90,7 @@ export interface FleetCard {
   /** Why the user is needed, most urgent first; empty when nothing waits on them. */
   readonly attention: ReadonlyArray<FleetAttentionReason>;
   readonly children: ReadonlyArray<FleetChild>;
+  readonly pullRequests: ReadonlyArray<ThreadStatusPullRequest>;
   readonly openPullRequests: ReadonlyArray<ThreadStatusPullRequest>;
 }
 
@@ -166,9 +168,9 @@ function isFleetThread(
     thread.deletedAt === null &&
     thread.archivedAt === null &&
     thread.settledOverride !== "settled" &&
-    thread.lineage.parentThreadId === null &&
+    thread.settledAt === null &&
     isListedThreadLineage(thread.lineage) &&
-    thread.delegatedFrom === null &&
+    thread.delegatedFrom == null &&
     !isHomeThreadId(thread.id) &&
     (options.includeSnoozed || !effectiveSnoozed(thread, { now: options.now }))
   );
@@ -187,11 +189,14 @@ function pullRequestReady(pullRequest: ThreadStatusPullRequest): boolean {
 // A failed run has not finished its work, so only these count as done.
 const FINISHED_STATES: ReadonlySet<ThreadStatusState> = new Set(["idle", "stopped"]);
 
-function fleetDeliveryStage(digest: ThreadStatusDigest): FleetDeliveryStage {
-  const open = digest.pullRequests.filter((pullRequest) => pullRequest.state === "open");
+function fleetDeliveryStage(
+  digest: ThreadStatusDigest,
+  pullRequests: ReadonlyArray<ThreadStatusPullRequest>,
+): FleetDeliveryStage {
+  const open = pullRequests.filter((pullRequest) => pullRequest.state === "open");
   if (open.length > 0) return open.every(pullRequestReady) ? 3 : 2;
   const finished = FINISHED_STATES.has(digest.state);
-  if (digest.pullRequests.some((pullRequest) => pullRequest.state === "merged")) {
+  if (pullRequests.some((pullRequest) => pullRequest.state === "merged")) {
     return finished ? 5 : 4;
   }
   if (finished) return 5;
@@ -233,19 +238,34 @@ function repositoryLabel(project: EnvironmentProject | undefined): string | null
   return identity.name ?? null;
 }
 
+function subagentParentKey(thread: EnvironmentThreadShell): string | null {
+  if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
+  if (
+    thread.lineage.parentThreadId !== null &&
+    thread.lineage.relationshipToParent === "subagent"
+  ) {
+    return scopedKey(thread.environmentId, thread.lineage.parentThreadId);
+  }
+  if (thread.delegatedFrom != null) {
+    return scopedKey(thread.delegatedFrom.environmentId, thread.delegatedFrom.threadId);
+  }
+  return null;
+}
+
 export function buildFleetCards(input: {
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly boxes: ReadonlyArray<FleetBox>;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly nowMs: number;
+  readonly clockMs?: (environmentId: EnvironmentId) => number;
   readonly includeSnoozed: boolean;
 }): ReadonlyArray<FleetCard> {
   const now = new Date(input.nowMs).toISOString();
+  const clockMs = input.clockMs ?? (() => input.nowMs);
   const childrenByParent = new Map<string, Array<EnvironmentThreadShell>>();
   for (const thread of input.threads) {
-    const parent = thread.lineage.parentThreadId;
-    if (parent === null || thread.deletedAt !== null) continue;
-    const key = scopedKey(thread.environmentId, parent);
+    const key = subagentParentKey(thread);
+    if (key === null) continue;
     childrenByParent.set(key, [...(childrenByParent.get(key) ?? []), thread]);
   }
   const boxById = new Map(input.boxes.map((box) => [box.environmentId, box]));
@@ -257,14 +277,21 @@ export function buildFleetCards(input: {
     .filter((thread) => isFleetThread(thread, { now, includeSnoozed: input.includeSnoozed }))
     .map((thread): FleetCard => {
       const childShells = childrenByParent.get(scopedKey(thread.environmentId, thread.id)) ?? [];
+      const threadNowMs = clockMs(thread.environmentId);
       const digest = threadStatusDigest({
         shell: thread.source,
-        children: childShells.map((child) => ({ shell: child.source })),
-        nowMs: input.nowMs,
+        children: childShells.map((child) => ({
+          shell: child.source,
+          nowMs: clockMs(child.environmentId),
+        })),
+        nowMs: threadNowMs,
       });
       const children = childShells
         .map((child): FleetChild => {
-          const own = threadStatusDigest({ shell: child.source, nowMs: input.nowMs });
+          const own = threadStatusDigest({
+            shell: child.source,
+            nowMs: clockMs(child.environmentId),
+          });
           return {
             thread: child,
             state: own.state,
@@ -273,11 +300,10 @@ export function buildFleetCards(input: {
           };
         })
         .toSorted((left, right) => childOrder(left) - childOrder(right));
-      const openPullRequests = digest.pullRequests.filter(
-        (pullRequest) => pullRequest.state === "open",
-      );
+      const pullRequests = threadStatusPullRequests(thread.source);
+      const openPullRequests = pullRequests.filter((pullRequest) => pullRequest.state === "open");
       const project = projectByKey.get(scopedKey(thread.environmentId, thread.projectId));
-      const stage = fleetDeliveryStage(digest);
+      const stage = fleetDeliveryStage(digest, pullRequests);
       return {
         key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
         thread,
@@ -293,6 +319,7 @@ export function buildFleetCards(input: {
         column: STAGE_COLUMN[stage],
         attention: attentionReasons(thread, digest, openPullRequests),
         children,
+        pullRequests,
         openPullRequests,
       };
     });

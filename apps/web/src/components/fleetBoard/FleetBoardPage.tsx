@@ -1,3 +1,4 @@
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import { formatThreadStatus } from "@t3tools/shared/threadStatus";
 import { T, useGT, useMessages, Var } from "gt-react";
 import * as Schema from "effect/Schema";
@@ -224,7 +225,14 @@ export function FleetBoardPage() {
     label: environment.label,
     connected: connectedIds.includes(environment.environmentId),
   }));
-  const cards = buildFleetCards({ threads, boxes, projects, nowMs, includeSnoozed });
+  const cards = buildFleetCards({
+    threads,
+    boxes,
+    projects,
+    nowMs,
+    clockMs: (environmentId) => toServerClock(environmentId, nowMs),
+    includeSnoozed,
+  });
   const telemetry = fleetTelemetry(cards, boxes);
   const shown = filterFleetCards(cards, filter, query);
   const layout = layoutFleetCards(shown);
