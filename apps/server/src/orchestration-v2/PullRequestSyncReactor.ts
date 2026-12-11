@@ -50,6 +50,9 @@ const SLOW_SYNC_INTERVAL_MS = 15 * 60 * 1_000;
 // requested refreshes, watches and a host CLI's merge command still read it at once.
 export const QUIET_AFTER_MS = 30 * 60 * 1_000;
 export const QUIET_SYNC_INTERVAL_MS = 5 * 60 * 1_000;
+// A thread can settle before its pull request merges, e.g. while a merge queue holds it, so the
+// sweep still reads settled threads' open pull requests on this cadence until they merge or close.
+const SETTLED_OPEN_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
 // A pull request closed this long ago is rarely reopened, so the sweep stops reading it, as it
 // does merged ones. A reader that sees it open, or a requested refresh, still reads it at once.
 const CLOSED_FINAL_AFTER_MS = 24 * 60 * 60 * 1_000;
@@ -521,9 +524,14 @@ export const make = Effect.gen(function* () {
     if ((failedReads.get(key)?.retryAtMs ?? 0) > nowMs) return false;
     if (requested.has(key)) return true;
     const active = entries.filter((entry) => isUnsettled(entry.thread));
-    if (active.length === 0) return false;
     const last = lastSyncedAt.get(key);
     const sinceLastMs = last === undefined ? Number.POSITIVE_INFINITY : nowMs - last;
+    if (active.length === 0) {
+      return (
+        entries.some(({ link }) => link.snapshot === null || link.snapshot.state === "open") &&
+        sinceLastMs >= SETTLED_OPEN_SYNC_INTERVAL_MS
+      );
+    }
     if (missing.has(key)) return sinceLastMs >= SLOW_SYNC_INTERVAL_MS;
     if (retryStacks.has(key) || active.some((entry) => entry.link.snapshot === null)) return true;
     // Merged snapshots without mergedAt cannot settle threads; reread slowly until supplied.
@@ -1016,7 +1024,7 @@ export const make = Effect.gen(function* () {
             // Every reaction skips a running command, so only an ended one forks.
             return active ? Effect.void : inThreadOrder(event.threadId, reaction);
           }
-          // Settled threads are not swept, so read their links once to settle with fresh status.
+          // Settled threads are swept slowly; read their links once to settle with fresh status.
           case "thread.settled":
             return inThreadOrder(event.threadId, refreshUnmergedLinks(event.threadId));
           case "run.updated":
