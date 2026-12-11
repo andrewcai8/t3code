@@ -20,6 +20,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServer } from "effect/http";
@@ -264,6 +265,8 @@ const fakeNsc = (hubPort: number) => {
     bootstraps: [] as Array<string>,
     commands: [] as Array<string>,
     runResult: { stdout: "", stderr: "", status: 0 },
+    onList: undefined as (() => Effect.Effect<void>) | undefined,
+    onBootstrapStart: undefined as (() => Effect.Effect<void>) | undefined,
   };
   const finished = (
     output: Deferred.Deferred<{ stdout: string; stderr: string; code: number }>,
@@ -343,6 +346,7 @@ const fakeNsc = (hubPort: number) => {
   };
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
+      const spawnScope = yield* Scope.Scope;
       if (command._tag !== "StandardCommand") return yield* Effect.die("Unexpected command");
       if (!world.installed) {
         return yield* PlatformError.systemError({
@@ -382,7 +386,17 @@ const fakeNsc = (hubPort: number) => {
       const output = yield* Deferred.make<{ stdout: string; stderr: string; code: number }>();
       // The bootstrap's mode arrives on stdin; anything else answers at once.
       if (!args.at(-1)?.endsWith("exec node'")) {
-        yield* Deferred.succeed(output, respond(args, ""));
+        const reply = respond(args, "");
+        if (args[0] === "list" && world.onList) {
+          const gate = world.onList;
+          yield* gate().pipe(
+            Effect.andThen(Deferred.succeed(output, reply)),
+            Effect.ignore,
+            Effect.forkScoped,
+          );
+        } else {
+          yield* Deferred.succeed(output, reply);
+        }
         return finished(output, Sink.drain);
       }
       let input = "";
@@ -393,7 +407,20 @@ const fakeNsc = (hubPort: number) => {
             input += new TextDecoder().decode(chunk);
           }),
         ).pipe(
-          Sink.mapEffect(() => Deferred.succeed(output, respond(args, input)).pipe(Effect.asVoid)),
+          Sink.mapEffect(() => {
+            const reply = respond(args, input);
+            const mode = /const mode = "([^"]+)"/.exec(input)?.[1];
+            if (mode === "start" && world.onBootstrapStart) {
+              const gate = world.onBootstrapStart;
+              return gate().pipe(
+                Effect.andThen(Deferred.succeed(output, reply)),
+                Effect.ignore,
+                Effect.forkIn(spawnScope),
+                Effect.asVoid,
+              );
+            }
+            return Deferred.succeed(output, reply).pipe(Effect.asVoid);
+          }),
         ),
       );
     }),
@@ -848,5 +875,190 @@ describe("Namespace device host", () => {
       expect(refreshed.devices).toEqual([]);
       expect(refreshed.detail).toContain("has no iOS Simulators");
     }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live(
+    "gives both threads a session when a second open refreshes mid-boot through DeviceService",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        hub.state.simulators = [
+          { id: SHUT_DOWN, name: "iPhone 17", version: "iOS 27.2", booted: false },
+        ];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        const bootEntered = Promise.withResolvers<void>();
+        const releaseBoot = Promise.withResolvers<void>();
+        hub.state.onBoot = async () => {
+          bootEntered.resolve();
+          await releaseBoot.promise;
+        };
+
+        const openOne = yield* Effect.forkChild(
+          service.open({
+            threadId: ThreadId.make("thread-one"),
+            hostId: host.id,
+            deviceId: "ns:tkbgdh6fp4seo",
+            platform: "ios",
+          }),
+        );
+        yield* Effect.promise(() => bootEntered.promise);
+
+        // Second caller refreshes while the Mac is already connected (listing ns:<mac>:<udid>).
+        const openTwo = yield* Effect.forkChild(
+          service.open({
+            threadId: ThreadId.make("thread-two"),
+            hostId: host.id,
+            deviceId: "ns:tkbgdh6fp4seo",
+            platform: "ios",
+          }),
+        );
+        yield* Effect.yieldNow;
+        releaseBoot.resolve();
+
+        const [sessionOne, sessionTwo] = yield* Effect.all([
+          Fiber.join(openOne),
+          Fiber.join(openTwo),
+        ]);
+        expect(sessionOne).toMatchObject({
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+          openedAs: "ns:tkbgdh6fp4seo",
+        });
+        expect(sessionTwo).toMatchObject({
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+          openedAs: "ns:tkbgdh6fp4seo",
+        });
+        const bootPosts = hub.calls.filter((entry) =>
+          entry.call.startsWith("POST /api/devices/boot"),
+        );
+        expect(bootPosts).toHaveLength(1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "stops the remote hub when support is disabled and the open is cancelled before SSH replies",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        hub.state.simulators = [
+          { id: RUNNING, name: "iPhone 17", version: "iOS 27.2", booted: true },
+        ];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        const startEntered = yield* Deferred.make<void>();
+        const releaseStart = yield* Deferred.make<void>();
+        world.onBootstrapStart = () =>
+          Deferred.succeed(startEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseStart)),
+          );
+
+        const openFiber = yield* Effect.forkChild(
+          Effect.exit(
+            service.open({
+              threadId: ThreadId.make("thread-cancel"),
+              hostId: host.id,
+              deviceId: "ns:tkbgdh6fp4seo",
+              platform: "ios",
+            }),
+          ),
+        );
+        yield* Deferred.await(startEntered);
+        world.onBootstrapStart = undefined;
+
+        yield* service.configure({ enabled: false });
+        yield* Fiber.interrupt(openFiber);
+        yield* Deferred.succeed(releaseStart, undefined);
+
+        expect(world.forwards.size).toBe(0);
+        expect(world.bootstraps).toEqual([
+          "tkbgdh6fp4seo start 0.0.0.0",
+          "tkbgdh6fp4seo stop 0.0.0.0",
+        ]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "does not let an older listing overwrite a newer exclusion and boot an excluded Mac",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture({
+          ...config,
+          labelFilter: "verify-ios=vios-p22-driver",
+        });
+        world.macs = [{ ...verifyMac }];
+        hub.state.simulators = [
+          { id: SHUT_DOWN, name: "iPhone 17", version: "iOS 27.2", booted: false },
+        ];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        const readyzEntered = Promise.withResolvers<void>();
+        const releaseReadyz = Promise.withResolvers<void>();
+        hub.state.onReadyz = async () => {
+          readyzEntered.resolve();
+          await releaseReadyz.promise;
+        };
+
+        const openFiber = yield* Effect.forkChild(
+          Effect.exit(
+            service.open({
+              threadId: ThreadId.make("thread-stale-list"),
+              hostId: host.id,
+              deviceId: "ns:tkbgdh6fp4seo",
+              platform: "ios",
+            }),
+          ),
+        );
+        yield* Effect.promise(() => readyzEntered.promise);
+
+        // Hold an older listing that still matches the Mac, remove its label, then run a newer listing.
+        const staleListEntered = yield* Deferred.make<void>();
+        const releaseStaleList = yield* Deferred.make<void>();
+        let holdNextList = true;
+        world.onList = () => {
+          if (!holdNextList) return Effect.void;
+          holdNextList = false;
+          return Deferred.succeed(staleListEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseStaleList)),
+          );
+        };
+
+        const staleListFiber = yield* Effect.forkChild(service.list);
+        yield* Deferred.await(staleListEntered);
+
+        world.macs = [{ cluster_id: "tkbgdh6fp4seo", labels: {} }];
+        const freshState = yield* service.list;
+        expect(freshState.devices).toEqual([]);
+
+        yield* Deferred.succeed(releaseStaleList, undefined);
+        yield* Fiber.join(staleListFiber);
+        releaseReadyz.resolve();
+
+        const openOutcome = yield* Fiber.join(openFiber);
+        expect(Exit.isFailure(openOutcome)).toBe(true);
+        expect(world.forwards.size).toBe(0);
+        const bootPosts = hub.calls.filter((entry) =>
+          entry.call.startsWith("POST /api/devices/boot"),
+        );
+        expect(bootPosts).toHaveLength(0);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
   );
 });

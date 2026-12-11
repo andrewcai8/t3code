@@ -971,7 +971,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       yield* ensurePlatform(host, input.platform);
       const ready = yield* readiness(host.id);
       let state = yield* refresh(ready);
-      let device = findDeviceOrBootedAvd(state, host.id, input.deviceId, input.platform);
+      let device =
+        findDeviceOrBootedAvd(state, host.id, input.deviceId, input.platform) ??
+        (() => {
+          if (!ready.devices.resolveDevice) return undefined;
+          const hostDevices = state.devices.filter((candidate) => candidate.hostId === host.id);
+          const resolved = ready.devices.resolveDevice(input.deviceId, hostDevices);
+          return resolved && resolved.platform === input.platform
+            ? { ...resolved, hostId: host.id }
+            : undefined;
+        })();
       if (!device) {
         return yield* missingAfterRefresh(state, host.id, input.deviceId, input.platform);
       }

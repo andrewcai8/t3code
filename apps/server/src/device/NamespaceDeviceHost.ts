@@ -247,6 +247,8 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   const startedHubs = new Set<string>();
   // Bumped by every stop, so a connection that finishes afterwards closes instead of staying.
   let epoch = 0;
+  let listStarts = 0;
+  let publishedListStart = 0;
   let ready: DeviceHost.DeviceHostReady | null = null;
   let platforms: ReadonlyArray<DevicePlatformAvailability> = [];
 
@@ -304,46 +306,57 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     });
   };
 
+  let listInstancesSeq = 0;
+  let publishedListInstancesSeq = 0;
+
   const listInstances = Effect.gen(function* () {
+    const seq = ++listInstancesSeq;
     const args = ["list", "-o", "json"];
-    const result = yield* nsc(args, { timeout: LIST_TIMEOUT });
-    if (result.code !== 0) return yield* nscFailure(args, result.stderr);
-    const decoded = yield* decodeNscList(result.stdout.trim() || "null").pipe(
-      Effect.mapError(
-        (cause) =>
-          new NscError({
-            reason: "failed",
-            binary,
-            command: "list",
-            detail: "its output could not be read.",
-            cause,
-          }),
+    const result = yield* nsc(args, { timeout: LIST_TIMEOUT }).pipe(
+      Effect.flatMap((response) =>
+        response.code !== 0
+          ? Effect.fail(nscFailure(args, response.stderr))
+          : decodeNscList(response.stdout.trim() || "null").pipe(
+              Effect.mapError(
+                (cause) =>
+                  new NscError({
+                    reason: "failed",
+                    binary,
+                    command: "list",
+                    detail: "its output could not be read.",
+                    cause,
+                  }),
+              ),
+            ),
+      ),
+      Effect.tap(() =>
+        Effect.sync(() => {
+          if (seq < publishedListInstancesSeq) return;
+          publishedListInstancesSeq = seq;
+          platforms = [
+            { platform: "ios", available: true },
+            {
+              platform: "android",
+              available: false,
+              reason: "Namespace Macs run iOS Simulators only.",
+            },
+          ];
+        }),
+      ),
+      Effect.tapError((error) =>
+        Effect.sync(() => {
+          if (seq < publishedListInstancesSeq) return;
+          publishedListInstancesSeq = seq;
+          platforms = (["ios", "android"] as const).map((platform) => ({
+            platform,
+            available: false,
+            reason: error.message,
+          }));
+        }),
       ),
     );
-    return selectNamespaceInstances(config, decoded ?? []);
-  }).pipe(
-    Effect.tap(() =>
-      Effect.sync(() => {
-        platforms = [
-          { platform: "ios", available: true },
-          {
-            platform: "android",
-            available: false,
-            reason: "Namespace Macs run iOS Simulators only.",
-          },
-        ];
-      }),
-    ),
-    Effect.tapError((error) =>
-      Effect.sync(() => {
-        platforms = (["ios", "android"] as const).map((platform) => ({
-          platform,
-          available: false,
-          reason: error.message,
-        }));
-      }),
-    ),
-  );
+    return selectNamespaceInstances(config, result ?? []);
+  });
 
   const remoteCommand = (script: string) => [
     "sh",
@@ -492,6 +505,8 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     instanceId: string,
     startedIn: number,
   ) {
+    // Register before invoking ssh so a stop() that races with a cancelled start still stops it.
+    startedHubs.add(instanceId);
     const remote = yield* decodeStarted(
       (yield* bootstrap(instanceId, "start")).trim().split(/\r?\n/).at(-1) ?? "",
     ).pipe(
@@ -507,13 +522,14 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       ),
     );
     if (ready === null || epoch !== startedIn) {
+      startedHubs.delete(instanceId);
       yield* bootstrap(instanceId, "stop").pipe(Effect.ignore);
       return yield* unavailable(`${config.label} was stopped.`);
     }
     if (!instances.has(instanceId)) {
+      startedHubs.delete(instanceId);
       return yield* unavailable(`The Namespace instance ${instanceId} is not running.`);
     }
-    startedHubs.add(instanceId);
     const scope = yield* Scope.fork(hostScope);
     return yield* Effect.gen(function* () {
       const forward = yield* forwardPort(instanceId, remote.hubPort, scope);
@@ -682,13 +698,28 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   });
 
   const list: DeviceHost.DeviceOperations["list"] = Effect.gen(function* () {
+    const listStart = ++listStarts;
     const running = yield* listInstances.pipe(
       // Readiness checks nsc again, and says what is wrong with it.
-      Effect.tapError(() => Effect.sync(() => void (ready = null))),
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          if (listStart >= publishedListStart) ready = null;
+        }),
+      ),
       Effect.mapError(
         (cause) => new DeviceOperationError({ operation: "list", reason: "request_failed", cause }),
       ),
     );
+    if (listStart < publishedListStart) {
+      const currentRunning = [...instances.values()];
+      const macs = yield* Effect.forEach(currentRunning, listMac, { concurrency: 4 });
+      const details = macs.flatMap((mac) => (mac.detail ? [mac.detail] : []));
+      return {
+        devices: macs.flatMap((mac) => mac.devices),
+        detail: details.length > 0 ? details.join("\n") : undefined,
+      };
+    }
+    publishedListStart = listStart;
     instances = new Map(running.map((instance) => [instance.instanceId, instance]));
     const ended = [...new Set([...connections.keys(), ...listed.keys()])].filter(
       (instanceId) => !instances.has(instanceId),
@@ -815,6 +846,19 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
           connection.hub.screenshot(hubDevice(simulator.instanceId, simulator.udid, device)),
         ),
       );
+    },
+    resolveDevice: (deviceId, hostDevices) => {
+      const parsed = parseNamespaceDeviceId(deviceId);
+      if (parsed?.kind !== "instance") return undefined;
+      const simulators = hostDevices.filter((candidate) => {
+        const candidateId = parseNamespaceDeviceId(candidate.id);
+        return (
+          candidateId?.kind === "simulator" &&
+          candidateId.instanceId === parsed.instanceId &&
+          candidate.platform === "ios"
+        );
+      });
+      return pickSimulator(simulators);
     },
     endsDevices: true,
   };
