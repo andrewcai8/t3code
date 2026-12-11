@@ -650,11 +650,35 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     seq: number,
     simulators: ReadonlyArray<DeviceHost.HostDevice>,
   ) => {
-    if (!instances.has(instanceId)) return listed.get(instanceId) ?? [];
+    if (!instances.has(instanceId)) return [];
     if (seq < (listedSeq.get(instanceId) ?? 0)) return listed.get(instanceId) ?? simulators;
     listedSeq.set(instanceId, seq);
     listed.set(instanceId, simulators);
     return simulators;
+  };
+
+  const markBooted = (
+    instanceId: string,
+    startedIn: number,
+    udid: string,
+    fallback: DeviceHost.HostDevice,
+  ) => {
+    if (ready === null || epoch !== startedIn || !instances.has(instanceId)) return;
+    const current = listed.get(instanceId);
+    const bootedEntry: DeviceHost.HostDevice = { ...fallback, id: udid, booted: true };
+    listedSeq.set(instanceId, ++macListSeq);
+    if (!current) {
+      listed.set(instanceId, [bootedEntry]);
+      return;
+    }
+    listed.set(
+      instanceId,
+      current.some((candidate) => candidate.id === udid)
+        ? current.map((candidate) =>
+            candidate.id === udid ? { ...candidate, booted: true } : candidate,
+          )
+        : [...current, bootedEntry],
+    );
   };
 
   const asHostDevice = (instanceId: string, simulator: DeviceHost.HostDevice) => ({
@@ -664,8 +688,15 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   });
 
   /** The simulator as the Mac's hub knows it, from its last listing when it has one. */
-  const hubDevice = (instanceId: string, udid: string, device: DeviceHost.HostDevice) =>
-    listed.get(instanceId)?.find((candidate) => candidate.id === udid) ?? { ...device, id: udid };
+  const hubDevice = (instanceId: string, udid: string, device: DeviceHost.HostDevice) => {
+    const cached = listed.get(instanceId)?.find((candidate) => candidate.id === udid);
+    if (cached) return cached;
+    const suffix = ` · ${macName(instanceId)}`;
+    const version = device.version.endsWith(suffix)
+      ? device.version.slice(0, -suffix.length)
+      : device.version;
+    return { ...device, id: udid, version };
+  };
 
   const listMac = Effect.fn("NamespaceDeviceHost.listMac")(function* (instance: NamespaceInstance) {
     const remembered = listed.get(instance.instanceId);
@@ -693,6 +724,9 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
           Effect.orElseSucceed(() => Option.none()),
         )
       : Option.none();
+    if (!instances.has(instance.instanceId)) {
+      return { devices: [], detail: undefined };
+    }
     if (Option.isSome(fresh)) {
       const simulators = recordListed(
         instance.instanceId,
@@ -786,30 +820,29 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
           cause: new Error("Not a Namespace device id"),
         });
       }
+      const startedIn = epoch;
       const connection = yield* connect(parsed.instanceId);
       return yield* connection.bootLock.withPermit(
         Effect.gen(function* () {
           const seq = ++macListSeq;
-          const { devices: allDevices } = yield* connection.hub.list;
-          const simulators = allDevices.filter((candidate) => candidate.platform === "ios");
-          recordListed(parsed.instanceId, seq, simulators);
+          const listedResult = yield* connection.hub.list;
+          const listComplete = !listedResult.incompletePlatforms?.includes("ios");
+          const simulators = listComplete
+            ? recordListed(
+                parsed.instanceId,
+                seq,
+                listedResult.devices.filter((candidate) => candidate.platform === "ios"),
+              )
+            : (listed.get(parsed.instanceId) ?? []);
           if (parsed.kind === "simulator") {
             const existing = simulators.find((candidate) => candidate.id === parsed.udid);
             if (existing?.booted) {
               yield* connection.hub.attach(existing);
               return formatNamespaceDeviceId({ ...parsed, udid: existing.id });
             }
-            const booted = yield* connection.hub.boot(
-              existing ?? hubDevice(parsed.instanceId, parsed.udid, device),
-              context,
-            );
-            recordListed(
-              parsed.instanceId,
-              ++macListSeq,
-              simulators.map((candidate) =>
-                candidate.id === booted ? { ...candidate, booted: true } : candidate,
-              ),
-            );
+            const target = existing ?? hubDevice(parsed.instanceId, parsed.udid, device);
+            const booted = yield* connection.hub.boot(target, context);
+            markBooted(parsed.instanceId, startedIn, booted, target);
             return formatNamespaceDeviceId({ ...parsed, udid: booted });
           }
           const simulator = pickSimulator(simulators);
@@ -818,8 +851,13 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
               hostId,
               deviceId: device.id,
               reason: "launch_failed",
-              diagnostics: `${macName(parsed.instanceId)} has no iOS Simulators. Create one there with Xcode or xcrun simctl create.`,
-              cause: new Error("No iOS Simulators"),
+              diagnostics:
+                !listComplete && listedResult.detail
+                  ? listedResult.detail
+                  : `${macName(parsed.instanceId)} has no iOS Simulators. Create one there with Xcode or xcrun simctl create.`,
+              cause: new Error(
+                !listComplete ? "Incomplete iOS device listing" : "No iOS Simulators",
+              ),
             });
           }
           // A running simulator, such as the one an ios-verify run drives, is attached as it is.
@@ -832,13 +870,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
             });
           }
           const udid = yield* connection.hub.boot(simulator, context);
-          recordListed(
-            parsed.instanceId,
-            ++macListSeq,
-            simulators.map((candidate) =>
-              candidate.id === udid ? { ...candidate, booted: true } : candidate,
-            ),
-          );
+          markBooted(parsed.instanceId, startedIn, udid, simulator);
           return formatNamespaceDeviceId({
             kind: "simulator",
             instanceId: parsed.instanceId,

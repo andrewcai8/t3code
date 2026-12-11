@@ -170,7 +170,13 @@ const startHub = Effect.acquireRelease(
           simulators: ReadonlyArray<HubSimulator>;
           onReadyz?: (() => Promise<void>) | undefined;
           onBoot?: (() => Promise<void>) | undefined;
-          onDevices?: (() => Promise<{ readonly status?: number } | void>) | undefined;
+          onDevices?:
+            | (() => Promise<{
+                readonly status?: number;
+                readonly simulators?: ReadonlyArray<HubSimulator>;
+                readonly errors?: ReadonlyArray<{ readonly message: string }>;
+              } | void>)
+            | undefined;
         };
       }>((resolve) => {
         const calls: Array<{ call: string; authorization?: string }> = [];
@@ -178,7 +184,13 @@ const startHub = Effect.acquireRelease(
           simulators: ReadonlyArray<HubSimulator>;
           onReadyz?: (() => Promise<void>) | undefined;
           onBoot?: (() => Promise<void>) | undefined;
-          onDevices?: (() => Promise<{ readonly status?: number } | void>) | undefined;
+          onDevices?:
+            | (() => Promise<{
+                readonly status?: number;
+                readonly simulators?: ReadonlyArray<HubSimulator>;
+                readonly errors?: ReadonlyArray<{ readonly message: string }>;
+              } | void>)
+            | undefined;
         } = { simulators: [] };
         const server = NodeHttp.createServer(async (request, response) => {
           const url = new URL(request.url ?? "/", "http://hub");
@@ -203,12 +215,13 @@ const startHub = Effect.acquireRelease(
             response.end(JSON.stringify(value));
           };
           if (url.pathname === "/api/devices") {
-            const snapshot = state.simulators;
+            const initialSnapshot = state.simulators;
             const override = state.onDevices ? await state.onDevices() : undefined;
             if (override?.status && override.status !== 200) {
               response.statusCode = override.status;
               return response.end("unavailable");
             }
+            const snapshot = override?.simulators ?? initialSnapshot;
             return json({
               simulators: snapshot.map((simulator) => ({
                 ...simulator,
@@ -216,6 +229,7 @@ const startHub = Effect.acquireRelease(
                 physical: false,
               })),
               emulators: [],
+              ...(override?.errors ? { errors: override.errors } : {}),
             });
           }
           if (url.pathname === "/api/devices/boot") {
@@ -1216,6 +1230,164 @@ describe("Namespace device host", () => {
         expect(overlapTwo.sessions.map((session) => session.deviceId)).toEqual([
           `ns:tkbgdh6fp4seo:${RUNNING}`,
         ]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "preserves an active sibling session when a delayed boot completes right before HTTP 503",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        const simX: HubSimulator = {
+          id: SHUT_DOWN,
+          name: "iPhone 17",
+          version: "iOS 27.2",
+          booted: false,
+        };
+        const simY: HubSimulator = {
+          id: NEWEST_IPHONE,
+          name: "iPhone 17 Pro",
+          version: "iOS 27.2",
+          booted: true,
+        };
+        hub.state.simulators = [simX];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        for (const [label, targetId] of [
+          ["placeholder", "ns:tkbgdh6fp4seo"],
+          ["simulator", `ns:tkbgdh6fp4seo:${SHUT_DOWN}`],
+        ] as const) {
+          hub.state.onDevices = undefined;
+          hub.state.simulators = [simX];
+          if (label === "simulator") {
+            yield* service.list;
+          }
+
+          const bootEntered = Promise.withResolvers<void>();
+          const releaseBoot = Promise.withResolvers<void>();
+          hub.state.onBoot = async () => {
+            bootEntered.resolve();
+            await releaseBoot.promise;
+          };
+
+          const openX = yield* Effect.forkChild(
+            service.open({
+              threadId: ThreadId.make(`thread-x-${label}`),
+              hostId: host.id,
+              deviceId: targetId,
+              platform: "ios",
+            }),
+          );
+          yield* Effect.promise(() => bootEntered.promise);
+
+          // While X is booting, a newer listing observes [X, Y] and another thread opens Y.
+          hub.state.simulators = [simX, simY];
+          const sessionY = yield* service.open({
+            threadId: ThreadId.make(`thread-y-${label}`),
+            hostId: host.id,
+            deviceId: `ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`,
+            platform: "ios",
+          });
+          expect(sessionY.deviceId).toBe(`ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`);
+
+          // Fail all subsequent GET /api/devices with HTTP 503, then finish X's boot.
+          hub.state.onDevices = async () => ({ status: 503 });
+          hub.state.onBoot = undefined;
+          releaseBoot.resolve();
+
+          const sessionX = yield* Fiber.join(openX);
+          expect(sessionX.deviceId).toBe(`ns:tkbgdh6fp4seo:${SHUT_DOWN}`);
+
+          const after503 = yield* service.list;
+          expect(after503.devices.map((device) => device.id).sort()).toEqual(
+            [`ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`, `ns:tkbgdh6fp4seo:${SHUT_DOWN}`].sort(),
+          );
+          expect(
+            after503.sessions
+              .filter(
+                (session) =>
+                  session.threadId === ThreadId.make(`thread-x-${label}`) ||
+                  session.threadId === ThreadId.make(`thread-y-${label}`),
+              )
+              .map((session) => session.deviceId)
+              .sort(),
+          ).toEqual([`ns:tkbgdh6fp4seo:${NEWEST_IPHONE}`, `ns:tkbgdh6fp4seo:${SHUT_DOWN}`].sort());
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "does not clear cached simulators when boot-time GET reports incomplete iOS discovery",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        const simA: HubSimulator = {
+          id: RUNNING,
+          name: "iPhone 17",
+          version: "iOS 27.2",
+          booted: true,
+        };
+        const simB: HubSimulator = {
+          id: SHUT_DOWN,
+          name: "iPhone 17 Pro",
+          version: "iOS 27.2",
+          booted: false,
+        };
+        hub.state.simulators = [simA, simB];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        const sessionA = yield* service.open({
+          threadId: ThreadId.make("thread-a-incomplete"),
+          hostId: host.id,
+          deviceId: "ns:tkbgdh6fp4seo",
+          platform: "ios",
+        });
+        expect(sessionA.deviceId).toBe(`ns:tkbgdh6fp4seo:${RUNNING}`);
+
+        // Preliminary open refresh succeeds; boot-time GET returns incomplete iOS discovery;
+        // every subsequent GET fails with HTTP 503.
+        let calls = 0;
+        hub.state.onDevices = async () => {
+          calls += 1;
+          if (calls === 1) return undefined;
+          if (calls === 2) {
+            return {
+              simulators: [],
+              errors: [
+                { message: "[apple-utils] Failed to run `xcrun simctl list devices --json`" },
+              ],
+            };
+          }
+          return { status: 503 };
+        };
+
+        const sessionB = yield* service.open({
+          threadId: ThreadId.make("thread-b-incomplete"),
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+          platform: "ios",
+        });
+        expect(sessionB.deviceId).toBe(`ns:tkbgdh6fp4seo:${SHUT_DOWN}`);
+
+        const after503 = yield* service.list;
+        expect(after503.devices.map((device) => device.id).sort()).toEqual(
+          [`ns:tkbgdh6fp4seo:${RUNNING}`, `ns:tkbgdh6fp4seo:${SHUT_DOWN}`].sort(),
+        );
+        expect(after503.sessions.map((session) => session.deviceId).sort()).toEqual(
+          [`ns:tkbgdh6fp4seo:${RUNNING}`, `ns:tkbgdh6fp4seo:${SHUT_DOWN}`].sort(),
+        );
       }).pipe(
         Effect.scoped,
         Effect.provide(
