@@ -526,12 +526,13 @@ export const make = Effect.gen(function* () {
     const active = entries.filter((entry) => isUnsettled(entry.thread));
     const last = lastSyncedAt.get(key);
     const sinceLastMs = last === undefined ? Number.POSITIVE_INFINITY : nowMs - last;
-    if (active.length === 0) {
-      return (
-        entries.some(({ link }) => link.snapshot === null || link.snapshot.state === "open") &&
-        sinceLastMs >= SETTLED_OPEN_SYNC_INTERVAL_MS
-      );
-    }
+    const settledOpenDue = () =>
+      entries.some(
+        (entry) =>
+          !isUnsettled(entry.thread) &&
+          (entry.link.snapshot === null || entry.link.snapshot.state === "open"),
+      ) && sinceLastMs >= SETTLED_OPEN_SYNC_INTERVAL_MS;
+    if (active.length === 0) return settledOpenDue();
     if (missing.has(key)) return sinceLastMs >= SLOW_SYNC_INTERVAL_MS;
     if (retryStacks.has(key) || active.some((entry) => entry.link.snapshot === null)) return true;
     // Merged snapshots without mergedAt cannot settle threads; reread slowly until supplied.
@@ -540,7 +541,7 @@ export const make = Effect.gen(function* () {
         ? snapshot.mergedAt != null
         : snapshot?.state === "closed" &&
           nowMs - Date.parse(snapshot.closedAt ?? "") >= CLOSED_FINAL_AFTER_MS;
-    if (active.every(isFinal)) return false;
+    if (active.every(isFinal)) return settledOpenDue();
     const open = active.filter((entry) => entry.link.snapshot?.state === "open");
     if (open.length > 0) {
       const quiet = open.every((entry) => {
@@ -731,28 +732,38 @@ export const make = Effect.gen(function* () {
             );
       if (needsStack) {
         if (fetchedStack === null) {
-          retryStacks.add(key);
-          return;
-        }
-        const fetched = fetchedStack.stack;
-        stacksReadThisSweep.set(key, fetched);
-        // New upper layers leave older members' fields unchanged; differing layer lists need a stack read.
-        // Only flag siblings in the same project: different credentials can yield lists that never agree.
-        if (fetched !== null) {
-          const fetchedKey = nativeStackKeyOf(first.link, fetched);
-          for (const [siblingKey, siblingEntries] of groups) {
-            if (siblingKey === key) continue;
-            if (siblingEntries[0]!.thread.projectId !== first.thread.projectId) continue;
-            const readThisSweep = stacksReadThisSweep.get(siblingKey);
-            const stale = siblingEntries.some(({ link }) => {
-              const stack = readThisSweep === undefined ? link.stack : readThisSweep;
-              return (
-                stack !== null &&
-                nativeStackKeyOf(link, stack) === fetchedKey &&
-                !sameLayerNumbers(stack, fetched)
-              );
-            });
-            if (stale) retryStacks.add(siblingKey);
+          // Wait for stack siblings before saving only when an unsettled thread could settle early.
+          const blocksActiveSettlement = entries.some(
+            (entry) =>
+              isUnsettled(entry.thread) &&
+              entry.link.snapshot?.state !== "merged" &&
+              entry.link.snapshot?.state !== "closed",
+          );
+          if (blocksActiveSettlement) {
+            retryStacks.add(key);
+            return;
+          }
+        } else {
+          const fetched = fetchedStack.stack;
+          stacksReadThisSweep.set(key, fetched);
+          // New upper layers leave older members' fields unchanged; differing layer lists need a stack read.
+          // Only flag siblings in the same project: different credentials can yield lists that never agree.
+          if (fetched !== null) {
+            const fetchedKey = nativeStackKeyOf(first.link, fetched);
+            for (const [siblingKey, siblingEntries] of groups) {
+              if (siblingKey === key) continue;
+              if (siblingEntries[0]!.thread.projectId !== first.thread.projectId) continue;
+              const readThisSweep = stacksReadThisSweep.get(siblingKey);
+              const stale = siblingEntries.some(({ link }) => {
+                const stack = readThisSweep === undefined ? link.stack : readThisSweep;
+                return (
+                  stack !== null &&
+                  nativeStackKeyOf(link, stack) === fetchedKey &&
+                  !sameLayerNumbers(stack, fetched)
+                );
+              });
+              if (stale) retryStacks.add(siblingKey);
+            }
           }
         }
       }
