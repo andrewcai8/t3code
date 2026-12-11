@@ -5,6 +5,7 @@ import {
   formatThreadStatus,
   threadStatusDigest,
   threadStatusRowText,
+  threadStatusState,
   type ThreadStatusState,
 } from "@t3tools/shared/threadStatus";
 import { useNavigate } from "@tanstack/react-router";
@@ -63,16 +64,49 @@ function childrenByParent(threads: ReadonlyArray<EnvironmentThreadShell>) {
   return children;
 }
 
+function collectDescendants(
+  rootKey: string,
+  children: ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>>,
+): ReadonlyArray<EnvironmentThreadShell> {
+  const seen = new Set<string>([rootKey]);
+  const queue = [rootKey];
+  const result: Array<EnvironmentThreadShell> = [];
+  for (const current of queue) {
+    for (const child of children.get(current) ?? []) {
+      const childKey = `${child.environmentId}\u0000${child.id}`;
+      if (seen.has(childKey)) continue;
+      seen.add(childKey);
+      result.push(child);
+      queue.push(childKey);
+    }
+  }
+  return result;
+}
+
+function liveShell(thread: EnvironmentThreadShell) {
+  return thread.connectionPhase === undefined || thread.connectionPhase === "connected"
+    ? thread.source
+    : { ...thread.source, updatedAt: undefined };
+}
+
 function statusOf(
   thread: EnvironmentThreadShell,
   children: ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>>,
   nowMs: number,
 ) {
+  const descendants = collectDescendants(`${thread.environmentId}\u0000${thread.id}`, children);
   return threadStatusDigest({
-    shell: thread.source,
-    children: (children.get(`${thread.environmentId}\u0000${thread.id}`) ?? []).map((child) => ({
-      shell: child.source,
+    shell: liveShell(thread),
+    children: descendants.map((child) => ({
+      shell: liveShell(child),
       nowMs: toServerClock(child.environmentId, nowMs),
+      hasRunningChildren: collectDescendants(
+        `${child.environmentId}\u0000${child.id}`,
+        children,
+      ).some((grandchild) => {
+        const state = threadStatusState(grandchild.source);
+        return state === "working" || state === "waiting" || state === "needs_you";
+      }),
     })),
     nowMs: toServerClock(thread.environmentId, nowMs),
   });

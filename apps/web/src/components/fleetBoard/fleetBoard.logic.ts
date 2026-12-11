@@ -11,9 +11,11 @@ import {
   threadNeedsYou,
   threadStatusDigest,
   threadStatusPullRequests,
+  threadStatusState,
   type ThreadNeedsYouKind,
   type ThreadStatusDigest,
   type ThreadStatusPullRequest,
+  type ThreadStatusShell,
   type ThreadStatusState,
 } from "@t3tools/shared/threadStatus";
 
@@ -181,6 +183,7 @@ function pullRequestReady(pullRequest: ThreadStatusPullRequest): boolean {
     !pullRequest.draft &&
     !pullRequest.conflicting &&
     pullRequest.review !== "changes-requested" &&
+    pullRequest.review !== "review-required" &&
     (pullRequest.checks === "passing" ||
       (pullRequest.checks === null && pullRequest.review === "approved"))
   );
@@ -252,6 +255,45 @@ function subagentParentKey(thread: EnvironmentThreadShell): string | null {
   return null;
 }
 
+function collectDescendants(
+  rootKey: string,
+  childrenByParent: ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>>,
+): ReadonlyArray<EnvironmentThreadShell> {
+  const seen = new Set<string>([rootKey]);
+  const queue = [rootKey];
+  const descendants: Array<EnvironmentThreadShell> = [];
+  for (const current of queue) {
+    for (const child of childrenByParent.get(current) ?? []) {
+      const childKey = scopedKey(child.environmentId, child.id);
+      if (seen.has(childKey)) continue;
+      seen.add(childKey);
+      descendants.push(child);
+      queue.push(childKey);
+    }
+  }
+  return descendants;
+}
+
+function isThreadLive(thread: EnvironmentThreadShell, boxConnected: boolean): boolean {
+  return (
+    boxConnected && (thread.connectionPhase === undefined || thread.connectionPhase === "connected")
+  );
+}
+
+/**
+ * A cached shell from an offline box stops receiving updates; dropping its `updatedAt` keeps
+ * elapsed client time from misreading connection loss as a hang.
+ */
+function shellForDigest(thread: EnvironmentThreadShell, boxConnected: boolean): ThreadStatusShell {
+  return isThreadLive(thread, boxConnected)
+    ? thread.source
+    : { ...thread.source, updatedAt: undefined };
+}
+
+function childStateIsActive(state: ThreadStatusState): boolean {
+  return state === "working" || state === "waiting" || state === "needs_you";
+}
+
 export function buildFleetCards(input: {
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly boxes: ReadonlyArray<FleetBox>;
@@ -260,7 +302,6 @@ export function buildFleetCards(input: {
   readonly clockMs?: (environmentId: EnvironmentId) => number;
   readonly includeSnoozed: boolean;
 }): ReadonlyArray<FleetCard> {
-  const now = new Date(input.nowMs).toISOString();
   const clockMs = input.clockMs ?? (() => input.nowMs);
   const childrenByParent = new Map<string, Array<EnvironmentThreadShell>>();
   for (const thread of input.threads) {
@@ -274,29 +315,48 @@ export function buildFleetCards(input: {
   );
 
   const cards = input.threads
-    .filter((thread) => isFleetThread(thread, { now, includeSnoozed: input.includeSnoozed }))
+    .filter((thread) =>
+      isFleetThread(thread, {
+        now: new Date(clockMs(thread.environmentId)).toISOString(),
+        includeSnoozed: input.includeSnoozed,
+      }),
+    )
     .map((thread): FleetCard => {
-      const childShells = childrenByParent.get(scopedKey(thread.environmentId, thread.id)) ?? [];
+      const box = boxById.get(thread.environmentId) ?? {
+        environmentId: thread.environmentId,
+        label: thread.environmentId,
+        connected: false,
+      };
+      const childShells = collectDescendants(
+        scopedKey(thread.environmentId, thread.id),
+        childrenByParent,
+      );
+      const childHasRunning = (child: EnvironmentThreadShell): boolean =>
+        collectDescendants(scopedKey(child.environmentId, child.id), childrenByParent).some(
+          (grandchild) => childStateIsActive(threadStatusState(grandchild.source)),
+        );
       const threadNowMs = clockMs(thread.environmentId);
       const digest = threadStatusDigest({
-        shell: thread.source,
+        shell: shellForDigest(thread, box.connected),
         children: childShells.map((child) => ({
-          shell: child.source,
+          shell: shellForDigest(child, boxById.get(child.environmentId)?.connected ?? false),
           nowMs: clockMs(child.environmentId),
+          hasRunningChildren: childHasRunning(child),
         })),
         nowMs: threadNowMs,
       });
       const children = childShells
         .map((child): FleetChild => {
+          const hasRunningChildren = childHasRunning(child);
           const own = threadStatusDigest({
-            shell: child.source,
+            shell: shellForDigest(child, boxById.get(child.environmentId)?.connected ?? false),
             nowMs: clockMs(child.environmentId),
           });
           return {
             thread: child,
-            state: own.state,
+            state: own.state === "idle" && hasRunningChildren ? "waiting" : own.state,
             silentMs: own.silentMs,
-            stalled: own.stalledReason === "thread_silent",
+            stalled: !hasRunningChildren && own.stalledReason === "thread_silent",
           };
         })
         .toSorted((left, right) => childOrder(left) - childOrder(right));
@@ -308,11 +368,7 @@ export function buildFleetCards(input: {
         key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
         thread,
         digest,
-        box: boxById.get(thread.environmentId) ?? {
-          environmentId: thread.environmentId,
-          label: thread.environmentId,
-          connected: false,
-        },
+        box,
         projectName: project?.title ?? null,
         repository: repositoryLabel(project),
         stage,
@@ -412,6 +468,8 @@ export interface FleetTelemetry {
     readonly failing: number;
     readonly pending: number;
     readonly conflicting: number;
+    /** Unique open pull requests that are failing checks or conflicting. */
+    readonly red: number;
   };
 }
 
@@ -423,7 +481,8 @@ export function fleetTelemetry(
     boxes.map((box) => [box.environmentId, { box, threads: 0, active: 0, hanging: 0 }]),
   );
   const totals = { working: 0, waiting: 0, hanging: 0, needsYou: 0 };
-  const pullRequests = { open: 0, passing: 0, failing: 0, pending: 0, conflicting: 0 };
+  const pullRequests = { open: 0, passing: 0, failing: 0, pending: 0, conflicting: 0, red: 0 };
+  const seenPullRequests = new Set<string>();
   for (const card of cards) {
     const summary = byBox.get(card.box.environmentId) ?? {
       box: card.box,
@@ -442,9 +501,12 @@ export function fleetTelemetry(
     if (card.digest.state === "waiting") totals.waiting += 1;
     if (card.attention.length > 0) totals.needsYou += 1;
     for (const pullRequest of card.openPullRequests) {
+      if (seenPullRequests.has(pullRequest.url)) continue;
+      seenPullRequests.add(pullRequest.url);
       pullRequests.open += 1;
       if (pullRequest.checks !== null) pullRequests[pullRequest.checks] += 1;
       if (pullRequest.conflicting) pullRequests.conflicting += 1;
+      if (pullRequest.checks === "failing" || pullRequest.conflicting) pullRequests.red += 1;
     }
   }
   return { boxes: [...byBox.values()], ...totals, pullRequests };

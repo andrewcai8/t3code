@@ -7,6 +7,7 @@ import type { Thread } from "../../types";
 import {
   buildFleetCards,
   filterFleetCards,
+  fleetPullRequestStatus,
   fleetTelemetry,
   layoutFleetCards,
   type FleetBox,
@@ -16,9 +17,10 @@ import {
 const NOW = Date.parse("2026-12-02T12:00:00.000Z");
 const S1 = EnvironmentId.make("box-s1");
 const A2 = EnvironmentId.make("box-a2");
+const OFFLINE = EnvironmentId.make("box-offline");
 const BOXES: ReadonlyArray<FleetBox> = [
   { environmentId: S1, label: "s1-max", connected: true },
-  { environmentId: A2, label: "ms-a2", connected: false },
+  { environmentId: A2, label: "ms-a2", connected: true },
 ];
 const PROJECT = ProjectId.make("project-hono");
 const PROJECTS = [
@@ -58,6 +60,7 @@ function pullRequest(
   snapshot: {
     readonly state?: "open" | "merged";
     readonly checksState?: "passing" | "failing" | "pending";
+    readonly reviewDecision?: "approved" | "changes-requested" | "review-required";
     readonly mergeability?: "conflicting";
   },
 ) {
@@ -331,7 +334,87 @@ describe("buildFleetCards", () => {
       failing: 1,
       pending: 0,
       conflicting: 0,
+      red: 1,
     });
+  });
+
+  it("rolls up nested silent grandchildren, flags needsUserAction waits, holds review-required PRs, and never flags disconnected boxes as hanging", () => {
+    const cards = byTitle(
+      buildFleetCards({
+        threads: [
+          thread("lead", { status: "waiting", activityRunStatus: "waiting" }),
+          thread(
+            "middle",
+            { status: "waiting", activityRunStatus: "waiting", updatedAt: minutesAgo(1) },
+            {
+              lineage: {
+                rootThreadId: ThreadId.make("lead"),
+                parentThreadId: ThreadId.make("lead"),
+                relationshipToParent: "subagent",
+              },
+            },
+          ),
+          thread(
+            "deep hang",
+            { ...running, updatedAt: minutesAgo(45) },
+            {
+              lineage: {
+                rootThreadId: ThreadId.make("lead"),
+                parentThreadId: ThreadId.make("middle"),
+                relationshipToParent: "subagent",
+              },
+            },
+          ),
+          thread("login wait", {
+            status: "completed",
+            pendingBackgroundTasks: [
+              {
+                taskId: "oauth",
+                kind: "command",
+                description: "Sign in",
+                awaited: true,
+                needsUserAction: true,
+              },
+            ],
+          }),
+          thread("needs review", {
+            pullRequests: [
+              pullRequest(20, { checksState: "passing", reviewDecision: "review-required" }),
+            ],
+          }),
+          thread(
+            "offline worker",
+            { ...running, updatedAt: minutesAgo(90) },
+            { environmentId: OFFLINE },
+          ),
+        ],
+        boxes: [...BOXES, { environmentId: OFFLINE, label: "mac-offline", connected: false }],
+        projects: PROJECTS,
+        nowMs: NOW,
+        includeSnoozed: false,
+      }),
+    );
+
+    expect(cards.lead!.attention).toEqual(["hanging_child"]);
+    expect(cards.lead!.children.map((child) => child.thread.title)).toEqual([
+      "deep hang",
+      "middle",
+    ]);
+    expect(cards.lead!.children[0]).toMatchObject({ stalled: true, silentMs: 45 * 60_000 });
+
+    expect(cards["login wait"]!.digest.state).toBe("needs_you");
+    expect(cards["login wait"]!.attention).toEqual(["question"]);
+
+    expect(cards["needs review"]!.stage).toBe(2);
+    expect(fleetPullRequestStatus(cards["needs review"]!.openPullRequests[0]!)).toBe("open");
+
+    // Offline box cached shell cannot prove silence: stays working, not hanging.
+    expect(cards["offline worker"]!.digest).toMatchObject({
+      state: "working",
+      silentMs: null,
+      stalled: false,
+    });
+    expect(cards["offline worker"]!.attention).toEqual([]);
   });
 });
 
@@ -379,17 +462,22 @@ describe("filterFleetCards and fleetTelemetry", () => {
     ]);
   });
 
-  it("counts each box and the whole fleet, connected or not", () => {
-    expect(fleetTelemetry(cards, BOXES)).toEqual({
+  it("counts each box and deduplicates pull requests and red totals across the fleet", () => {
+    const sharedPr = pullRequest(9, { checksState: "failing", mergeability: "conflicting" });
+    const withDuplicate = [
+      ...cards,
+      ...cardsOf([thread("Also linked #9", { pullRequests: [sharedPr] })]),
+    ];
+    expect(fleetTelemetry(withDuplicate, BOXES)).toEqual({
       boxes: [
-        { box: BOXES[0], threads: 2, active: 1, hanging: 0 },
+        { box: BOXES[0], threads: 3, active: 1, hanging: 0 },
         { box: BOXES[1], threads: 2, active: 2, hanging: 1 },
       ],
       working: 2,
       waiting: 1,
       hanging: 1,
-      needsYou: 2,
-      pullRequests: { open: 2, passing: 1, failing: 1, pending: 0, conflicting: 1 },
+      needsYou: 3,
+      pullRequests: { open: 2, passing: 1, failing: 1, pending: 0, conflicting: 1, red: 1 },
     });
   });
 });

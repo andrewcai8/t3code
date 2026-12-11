@@ -419,6 +419,45 @@ describe("waiting and hanging", () => {
     expect(threadStatusPullRequests(target)).toHaveLength(7);
     expect(threadStatusDigest({ nowMs: NOW, shell: target }).pullRequests).toHaveLength(5);
   });
+
+  it("marks a background task with needsUserAction as needs_you", () => {
+    const waitingOnLogin = shell({
+      status: "completed",
+      pendingBackgroundTasks: [
+        {
+          taskId: "login",
+          kind: "command",
+          description: "Complete browser sign-in",
+          awaited: true,
+          needsUserAction: true,
+        },
+      ],
+    });
+    expect(threadStatusState(waitingOnLogin)).toBe("needs_you");
+    expect(threadStatusDigest({ nowMs: NOW, shell: waitingOnLogin })).toMatchObject({
+      state: "needs_you",
+      needsYou: "a question",
+    });
+  });
+
+  it("does not flag an intermediate child as stalled while it has running descendants", () => {
+    const digest = threadStatusDigest({
+      nowMs: NOW,
+      shell: shell({ status: "waiting", activityRunStatus: "waiting", updatedAt: at(NOW) }),
+      children: [
+        {
+          shell: shell({
+            title: "Middle lead",
+            status: "running",
+            activityRunStatus: "running",
+            updatedAt: at(NOW - 45 * 60_000),
+          }),
+          hasRunningChildren: true,
+        },
+      ],
+    });
+    expect(digest).toMatchObject({ stalled: false, children: { running: 1, stalled: 0 } });
+  });
 });
 
 describe("lastMessageLine", () => {

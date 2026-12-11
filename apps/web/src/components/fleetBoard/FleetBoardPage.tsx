@@ -134,10 +134,10 @@ function TelemetryStrip({ telemetry }: { readonly telemetry: FleetTelemetry }) {
           </T>
         }
         badge={
-          pullRequests.failing + pullRequests.conflicting > 0 ? (
+          pullRequests.red > 0 ? (
             <Badge size="sm" variant="error">
               <T>
-                <Var>{pullRequests.failing + pullRequests.conflicting}</Var> red
+                <Var>{pullRequests.red}</Var> red
               </T>
             </Badge>
           ) : null

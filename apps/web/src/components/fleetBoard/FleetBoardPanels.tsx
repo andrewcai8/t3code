@@ -1,3 +1,4 @@
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { formatThreadStatus, threadStatusSummary } from "@t3tools/shared/threadStatus";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
@@ -296,7 +297,11 @@ export function FleetInspector({
                     : "text-muted-foreground",
                 )}
               >
-                {formatRelativeTimeLabel(brief.updatedAt, nowMs, resolve)}
+                {formatRelativeTimeLabel(
+                  brief.updatedAt,
+                  toServerClock(thread.environmentId, nowMs),
+                  resolve,
+                )}
                 {digest.briefStale ? (
                   <>
                     {" · "}

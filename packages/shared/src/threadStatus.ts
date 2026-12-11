@@ -6,7 +6,10 @@ import type {
 
 import * as DateTime from "effect/DateTime";
 
-import { backgroundWorkHoldsCompletion } from "./orchestrationV2PendingBackgroundWork.ts";
+import {
+  backgroundWorkHoldsCompletion,
+  backgroundWorkNeedsUserAction,
+} from "./orchestrationV2PendingBackgroundWork.ts";
 import { threadPullRequestUpdatedAtMs, visibleThreadPullRequests } from "./threadPullRequests.ts";
 
 /**
@@ -59,6 +62,8 @@ export interface ThreadStatusChild extends ThreadStatusExtras {
   readonly link?: string;
   /** Clock for this child's environment when it runs on a different box from its parent. */
   readonly nowMs?: number;
+  /** True when this child itself has active descendants, so its own silence is not a hang. */
+  readonly hasRunningChildren?: boolean;
 }
 
 export interface ThreadStatusPullRequest {
@@ -184,15 +189,20 @@ const NEEDS_YOU_LABELS: Record<ThreadNeedsYouKind, string> = {
 
 export function threadNeedsYou(shell: ThreadStatusShell): ThreadNeedsYouKind | null {
   const request = shell.pendingRuntimeRequest;
-  if (request == null || request.blocking === false) return null;
-  switch (request.kind) {
-    case "user_input":
-      return "question";
-    case "auth_refresh":
-      return "sign_in";
-    default:
-      return "approval";
+  if (request != null && request.blocking !== false) {
+    switch (request.kind) {
+      case "user_input":
+        return "question";
+      case "auth_refresh":
+        return "sign_in";
+      default:
+        return "approval";
+    }
   }
+  if (backgroundWorkNeedsUserAction(shell.pendingBackgroundTasks ?? [])) {
+    return "question";
+  }
+  return null;
 }
 
 export function threadStatusState(shell: ThreadStatusShell): ThreadStatusState {
@@ -310,7 +320,8 @@ export function threadStatusDigest(input: {
         child.lastLine ??
         null,
       silentMs,
-      stalled: threadSilentTooLong(child.shell, silentMs),
+      stalled:
+        child.hasRunningChildren === true ? false : threadSilentTooLong(child.shell, silentMs),
     };
   });
   const counts = { running: 0, done: 0, failed: 0, stalled: 0 };
