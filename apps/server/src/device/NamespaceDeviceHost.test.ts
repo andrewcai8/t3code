@@ -1932,4 +1932,179 @@ describe("Namespace device host", () => {
         ),
       ),
   );
+
+  it.live(
+    "ignores a late shutdown when an out-of-order stopped GET arrives after a newer running GET",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        const simX: HubSimulator = {
+          id: RUNNING,
+          name: "iPhone 17",
+          version: "iOS 27.2",
+          booted: true,
+        };
+        hub.state.simulators = [simX];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        yield* service.open({
+          threadId: ThreadId.make("thread-x-ooo-initial"),
+          hostId: host.id,
+          deviceId: "ns:tkbgdh6fp4seo",
+          platform: "ios",
+        });
+
+        const shutdownApplied = Promise.withResolvers<void>();
+        const releaseShutdown = Promise.withResolvers<void>();
+        hub.state.onShutdown = async () => {
+          shutdownApplied.resolve();
+          await releaseShutdown.promise;
+        };
+
+        const shutdownFiber = yield* Effect.forkChild(
+          service.shutdown({
+            hostId: host.id,
+            deviceId: `ns:tkbgdh6fp4seo:${RUNNING}`,
+            platform: "ios",
+          }),
+        );
+        yield* Effect.promise(() => shutdownApplied.promise);
+        hub.state.onShutdown = undefined;
+
+        // Start a GET that samples X stopped, and hold its response until AFTER a newer running GET.
+        const stoppedGetEntered = Promise.withResolvers<void>();
+        const releaseStoppedGet = Promise.withResolvers<void>();
+        let holdStopped = true;
+        hub.state.onDevices = async () => {
+          if (holdStopped) {
+            holdStopped = false;
+            stoppedGetEntered.resolve();
+            await releaseStoppedGet.promise;
+            return { simulators: [{ ...simX, booted: false }] };
+          }
+          return undefined;
+        };
+
+        const stoppedListFiber = yield* Effect.forkChild(service.list);
+        yield* Effect.promise(() => stoppedGetEntered.promise);
+
+        // Boot X externally, attach a second thread, and complete a newer GET showing X running.
+        hub.state.simulators = [{ ...simX, booted: true }];
+        const attached = yield* service.open({
+          threadId: ThreadId.make("thread-x-ooo-attach"),
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${RUNNING}`,
+          platform: "ios",
+        });
+        expect(attached.deviceId).toBe(`ns:tkbgdh6fp4seo:${RUNNING}`);
+        expect(
+          (yield* service.list).devices.find(
+            (device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`,
+          )?.booted,
+        ).toBe(true);
+
+        // Deliver the held stopped GET out of order, switch to 503, then release the stale shutdown.
+        releaseStoppedGet.resolve();
+        yield* Fiber.join(stoppedListFiber);
+
+        hub.state.onDevices = async () => ({ status: 503 });
+        releaseShutdown.resolve();
+        yield* Fiber.join(shutdownFiber);
+
+        const during503 = yield* service.list;
+        expect(
+          during503.devices.find((device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`)?.booted,
+        ).toBe(true);
+        expect(during503.sessions.map((session) => session.threadId)).toContain(
+          ThreadId.make("thread-x-ooo-attach"),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live("does not resurrect or open a deleted simulator when a late boot response arrives", () =>
+    Effect.gen(function* () {
+      const { hub, world, host } = yield* namespaceFixture();
+      world.macs = [{ ...verifyMac }];
+      const simX: HubSimulator = {
+        id: SHUT_DOWN,
+        name: "iPhone 17",
+        version: "iOS 27.2",
+        booted: false,
+      };
+      const simY: HubSimulator = {
+        id: RUNNING,
+        name: "iPhone 17 Pro",
+        version: "iOS 27.2",
+        booted: true,
+      };
+      hub.state.simulators = [simX, simY];
+      const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+      // Open Y first so the Mac is connected and lists both simulators.
+      yield* service.open({
+        threadId: ThreadId.make("thread-y-keeper"),
+        hostId: host.id,
+        deviceId: "ns:tkbgdh6fp4seo",
+        platform: "ios",
+      });
+
+      const bootApplied = Promise.withResolvers<void>();
+      const releaseBoot = Promise.withResolvers<void>();
+      hub.state.onBoot = async () => {
+        hub.state.simulators = [{ ...simX, booted: true }, simY];
+        bootApplied.resolve();
+        await releaseBoot.promise;
+      };
+
+      const openX = yield* Effect.forkChild(
+        Effect.exit(
+          service.open({
+            threadId: ThreadId.make("thread-x-deleted"),
+            hostId: host.id,
+            deviceId: `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+            platform: "ios",
+          }),
+        ),
+      );
+      yield* Effect.promise(() => bootApplied.promise);
+      hub.state.onBoot = undefined;
+
+      // Healthy GET sees X running; then X is stopped and deleted externally, and a healthy GET
+      // confirms only Y remains.
+      expect(
+        (yield* service.list).devices.find(
+          (device) => device.id === `ns:tkbgdh6fp4seo:${SHUT_DOWN}`,
+        )?.booted,
+      ).toBe(true);
+
+      hub.state.simulators = [simY];
+      expect((yield* service.list).devices.map((device) => device.id)).toEqual([
+        `ns:tkbgdh6fp4seo:${RUNNING}`,
+      ]);
+
+      // Switch inventory to 503 and release the stale boot response.
+      hub.state.onDevices = async () => ({ status: 503 });
+      releaseBoot.resolve();
+
+      const outcome = yield* Fiber.join(openX);
+      expect(Exit.isFailure(outcome)).toBe(true);
+
+      const during503 = yield* service.list;
+      expect(during503.devices.map((device) => device.id)).toEqual([`ns:tkbgdh6fp4seo:${RUNNING}`]);
+      expect(during503.sessions.map((session) => session.deviceId)).toEqual([
+        `ns:tkbgdh6fp4seo:${RUNNING}`,
+      ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+      ),
+    ),
+  );
 });

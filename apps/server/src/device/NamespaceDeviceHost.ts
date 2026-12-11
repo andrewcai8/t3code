@@ -253,11 +253,20 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       }
     >
   >();
-  // Highest start sequence of a completed boot/shutdown per Mac and simulator, kept across
-  // healthy GETs so a late response from an earlier op cannot overwrite a newer op's result.
-  const powerOpStartSeq = new Map<string, Map<string, number>>();
-  // Highest complete-GET seq that directly observed each power state (without override) per Mac/UDID.
-  const observedPowerSeq = new Map<string, Map<string, { booted: number; stopped: number }>>();
+  // Per-Mac, per-UDID power op history and post-override complete-GET high-water marks.
+  const powerHistory = new Map<
+    string,
+    Map<
+      string,
+      {
+        lastOpStart: number;
+        overrideFloor: number;
+        booted: number;
+        stopped: number;
+        absent: number;
+      }
+    >
+  >();
   const locks = new Map<string, Semaphore.Semaphore>();
   const reconnecting = new Set<string>();
   // Macs whose remote hub was started, even before their forward is published, so stop() reaches them.
@@ -649,8 +658,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       listed.delete(instanceId);
       listedSeq.delete(instanceId);
       powerOverrides.delete(instanceId);
-      powerOpStartSeq.delete(instanceId);
-      observedPowerSeq.delete(instanceId);
+      powerHistory.delete(instanceId);
       startedHubs.delete(instanceId);
       return connection ? Scope.close(connection.scope, Exit.void) : Effect.void;
     });
@@ -664,36 +672,56 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     physical: false,
   });
 
+  const historyOf = (instanceId: string, udid: string) => {
+    let mac = powerHistory.get(instanceId);
+    if (!mac) {
+      mac = new Map();
+      powerHistory.set(instanceId, mac);
+    }
+    let entry = mac.get(udid);
+    if (!entry) {
+      entry = { lastOpStart: 0, overrideFloor: 0, booted: 0, stopped: 0, absent: 0 };
+      mac.set(udid, entry);
+    }
+    return entry;
+  };
+
   const recordListed = (
     instanceId: string,
     seq: number,
     simulators: ReadonlyArray<DeviceHost.HostDevice>,
   ) => {
     if (!instances.has(instanceId)) return [];
-    if (seq < (listedSeq.get(instanceId) ?? 0)) return listed.get(instanceId) ?? simulators;
-    let observed = observedPowerSeq.get(instanceId);
-    if (!observed) {
-      observed = new Map();
-      observedPowerSeq.set(instanceId, observed);
-    }
-    const overrides = powerOverrides.get(instanceId);
-    const next: Array<DeviceHost.HostDevice> = [];
     const seen = new Set<string>();
     for (const simulator of simulators) {
       seen.add(simulator.id);
+      const entry = historyOf(instanceId, simulator.id);
+      if (seq >= entry.overrideFloor) {
+        if (simulator.booted) {
+          if (seq > entry.booted) entry.booted = seq;
+        } else if (seq > entry.stopped) {
+          entry.stopped = seq;
+        }
+      }
+    }
+    const macHistory = powerHistory.get(instanceId);
+    if (macHistory) {
+      for (const [udid, entry] of macHistory) {
+        if (!seen.has(udid) && seq >= entry.overrideFloor && seq > entry.absent) {
+          entry.absent = seq;
+        }
+      }
+    }
+    if (seq < (listedSeq.get(instanceId) ?? 0)) return listed.get(instanceId) ?? simulators;
+    const overrides = powerOverrides.get(instanceId);
+    const next: Array<DeviceHost.HostDevice> = [];
+    for (const simulator of simulators) {
       const override = overrides?.get(simulator.id);
       if (override && seq < override.seq) {
         next.push({ ...simulator, booted: override.booted });
         continue;
       }
       if (override) overrides?.delete(simulator.id);
-      const entry = observed.get(simulator.id) ?? { booted: 0, stopped: 0 };
-      if (simulator.booted) {
-        if (seq > entry.booted) entry.booted = seq;
-      } else {
-        if (seq > entry.stopped) entry.stopped = seq;
-      }
-      observed.set(simulator.id, entry);
       next.push(simulator);
     }
     if (overrides) {
@@ -724,23 +752,16 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     fallback?: DeviceHost.HostDevice,
   ) => {
     if (epoch !== startedIn || !instances.has(instanceId)) return;
-    const prevStart = powerOpStartSeq.get(instanceId)?.get(udid) ?? 0;
-    if (opStart < prevStart) return;
-    const observed = observedPowerSeq.get(instanceId)?.get(udid);
-    if (observed) {
-      const seenTarget = booted ? observed.booted : observed.stopped;
-      const seenOpposite = booted ? observed.stopped : observed.booted;
-      if (seenTarget > opStart && seenOpposite > seenTarget) return;
-    }
+    const entry = historyOf(instanceId, udid);
+    if (opStart < entry.lastOpStart) return;
+    if (booted && entry.absent > opStart) return;
+    const seenTarget = booted ? entry.booted : entry.stopped;
+    const seenOpposite = booted ? entry.stopped : entry.booted;
+    if (seenTarget > opStart && seenOpposite > seenTarget) return;
 
-    let starts = powerOpStartSeq.get(instanceId);
-    if (!starts) {
-      starts = new Map();
-      powerOpStartSeq.set(instanceId, starts);
-    }
-    starts.set(udid, opStart);
-
+    entry.lastOpStart = opStart;
     const seq = ++macListSeq;
+    entry.overrideFloor = seq;
     const bootedEntry = fallback === undefined ? undefined : { ...fallback, id: udid, booted };
     let overrides = powerOverrides.get(instanceId);
     if (!overrides) {
@@ -868,8 +889,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
         ...connections.keys(),
         ...listed.keys(),
         ...powerOverrides.keys(),
-        ...powerOpStartSeq.keys(),
-        ...observedPowerSeq.keys(),
+        ...powerHistory.keys(),
       ]),
     ].filter((instanceId) => !instances.has(instanceId));
     yield* Effect.forEach(
@@ -934,6 +954,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
             }
             const target = existing ?? hubDevice(parsed.instanceId, parsed.udid, device);
             const opStart = ++macListSeq;
+            historyOf(parsed.instanceId, target.id);
             const booted = yield* connection.hub.boot(target, context);
             recordPowerState(parsed.instanceId, startedIn, opStart, booted, true, target);
             return formatNamespaceDeviceId({ ...parsed, udid: booted });
@@ -963,6 +984,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
             });
           }
           const opStart = ++macListSeq;
+          historyOf(parsed.instanceId, simulator.id);
           const udid = yield* connection.hub.boot(simulator, context);
           recordPowerState(parsed.instanceId, startedIn, opStart, udid, true, simulator);
           return formatNamespaceDeviceId({
@@ -1095,8 +1117,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     const opened = [...new Set([...connections.keys(), ...startedHubs])];
     startedHubs.clear();
     powerOverrides.clear();
-    powerOpStartSeq.clear();
-    observedPowerSeq.clear();
+    powerHistory.clear();
     yield* Effect.forEach([...new Set([...opened, ...listed.keys()])], disconnect, {
       discard: true,
     });
