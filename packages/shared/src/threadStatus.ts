@@ -266,40 +266,40 @@ function pullRequestStateRank(state: ThreadStatusPullRequest["state"]): number {
   return 0;
 }
 
+const CHECKS_TIE_RANK: Record<NonNullable<ThreadStatusPullRequest["checks"]>, number> = {
+  passing: 1,
+  pending: 2,
+  failing: 3,
+};
+
+function pullRequestFreshnessKey(pr: ThreadStatusPullRequest): readonly number[] {
+  return [
+    pr.syncedAtMs !== null ? 1 : 0,
+    pr.forgeUpdatedAtMs ?? Number.NEGATIVE_INFINITY,
+    pr.syncedAtMs ?? Number.NEGATIVE_INFINITY,
+    pullRequestStateRank(pr.state),
+    Number(pr.checks === "failing" || pr.conflicting),
+    pr.checks === null ? 0 : CHECKS_TIE_RANK[pr.checks],
+    Number(pr.conflicting),
+  ];
+}
+
 /**
- * True when `candidate` is a fresher (or more authoritative) observation of the same PR.
- * Compares forge timestamps in the forge's own time domain first, then box sync timestamps
- * normalized to a common clock, never mixing the two domains.
+ * Strict weak ordering over observations of the same PR so choosing the freshest copy is
+ * transitive and independent of card order: synced before unsynced, forge `updatedAt` in the
+ * forge clock (present before null), then normalized box `syncedAt` in the common clock, then
+ * terminal/failing tie-breakers.
  */
 export function isFresherPullRequest(
   candidate: ThreadStatusPullRequest,
   existing: ThreadStatusPullRequest,
 ): boolean {
-  const candidateSynced = candidate.syncedAtMs !== null;
-  const existingSynced = existing.syncedAtMs !== null;
-  if (candidateSynced !== existingSynced) return candidateSynced;
-  if (
-    candidate.forgeUpdatedAtMs !== null &&
-    existing.forgeUpdatedAtMs !== null &&
-    candidate.forgeUpdatedAtMs !== existing.forgeUpdatedAtMs
-  ) {
-    return candidate.forgeUpdatedAtMs > existing.forgeUpdatedAtMs;
+  const left = pullRequestFreshnessKey(candidate);
+  const right = pullRequestFreshnessKey(existing);
+  for (let index = 0; index < left.length; index++) {
+    if (left[index] !== right[index]) return left[index]! > right[index]!;
   }
-  if (
-    candidate.syncedAtMs !== null &&
-    existing.syncedAtMs !== null &&
-    candidate.syncedAtMs !== existing.syncedAtMs
-  ) {
-    return candidate.syncedAtMs > existing.syncedAtMs;
-  }
-  if ((candidate.forgeUpdatedAtMs !== null) !== (existing.forgeUpdatedAtMs !== null)) {
-    return candidate.forgeUpdatedAtMs !== null;
-  }
-  const stateDiff = pullRequestStateRank(candidate.state) - pullRequestStateRank(existing.state);
-  if (stateDiff !== 0) return stateDiff > 0;
-  const candidateRed = Number(candidate.checks === "failing" || candidate.conflicting);
-  const existingRed = Number(existing.checks === "failing" || existing.conflicting);
-  return candidateRed > existingRed;
+  return false;
 }
 
 function backgroundLabel(task: OrchestrationV2PendingBackgroundTask): string {

@@ -62,7 +62,7 @@ function pullRequest(
     readonly checksState?: "passing" | "failing" | "pending";
     readonly reviewDecision?: "approved" | "changes-requested" | "review-required";
     readonly mergeability?: "conflicting";
-    readonly updatedAt?: string;
+    readonly updatedAt?: string | null;
     readonly syncedAt?: string;
   },
   urlSuffix = "",
@@ -81,7 +81,7 @@ function pullRequest(
       headBranch: `branch-${number}`,
       baseBranch: "main",
       isDraft: false,
-      updatedAt: snapshot.updatedAt ?? "2026-12-02T11:00:00.000Z",
+      updatedAt: snapshot.updatedAt === undefined ? "2026-12-02T11:00:00.000Z" : snapshot.updatedAt,
       syncedAt: snapshot.syncedAt ?? "2026-12-02T11:00:00.000Z",
       ...snapshot,
     },
@@ -589,5 +589,59 @@ describe("filterFleetCards and fleetTelemetry", () => {
       conflicting: 0,
       red: 1,
     });
+  });
+
+  it("produces identical PR totals across every card permutation even when one snapshot has a null forge updatedAt", () => {
+    const a = thread("A", {
+      pullRequests: [
+        pullRequest(50, {
+          state: "merged",
+          updatedAt: "2026-12-02T11:55:00.000Z",
+          syncedAt: "2026-12-02T11:56:00.000Z",
+        }),
+      ],
+    });
+    const b = thread("B", {
+      pullRequests: [
+        pullRequest(50, {
+          state: "open",
+          checksState: "failing",
+          updatedAt: null,
+          syncedAt: "2026-12-02T11:57:00.000Z",
+        }),
+      ],
+    });
+    const c = thread("C", {
+      pullRequests: [
+        pullRequest(50, {
+          state: "open",
+          checksState: "passing",
+          updatedAt: "2026-12-02T11:52:00.000Z",
+          syncedAt: "2026-12-02T11:58:00.000Z",
+        }),
+      ],
+    });
+    const permutations: ReadonlyArray<ReadonlyArray<Thread>> = [
+      [a, b, c],
+      [a, c, b],
+      [b, a, c],
+      [b, c, a],
+      [c, a, b],
+      [c, b, a],
+    ];
+    for (const order of permutations) {
+      const ordered = order.map((item, index) => ({
+        ...item,
+        updatedAt: `2026-12-02T11:59:0${index}.000Z`,
+      }));
+      expect(fleetTelemetry(cardsOf(ordered), BOXES).pullRequests).toEqual({
+        open: 0,
+        passing: 0,
+        failing: 0,
+        pending: 0,
+        conflicting: 0,
+        red: 0,
+      });
+    }
   });
 });
