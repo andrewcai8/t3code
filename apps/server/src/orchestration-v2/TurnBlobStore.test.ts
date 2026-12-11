@@ -12,9 +12,12 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TurnBlobStore from "./TurnBlobStore.ts";
 
 const policy: TurnBlobStore.TurnBlobPolicy = {
@@ -80,7 +83,7 @@ const withStore = <A, E>(
   use: (
     store: TurnBlobStore.TurnBlobStoreShape,
     directory: string,
-  ) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
+  ) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | SqlClient.SqlClient>,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -89,7 +92,18 @@ const withStore = <A, E>(
       Effect.provide(TurnBlobStore.layerAt(directory, policy)),
     );
     return yield* use(store, directory);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.merge(NodeServices.layer, SqlitePersistence.layerMemory)),
+  );
+
+/** The same bytes with one ASCII character changed, so the length still matches. */
+const corruptInPlace = (path: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const content = yield* fs.readFileString(path);
+    yield* fs.writeFileString(path, `${content[0] === "a" ? "b" : "a"}${content.slice(1)}`);
+  });
 
 const blobFiles = (directory: string) =>
   Effect.gen(function* () {
@@ -148,86 +162,139 @@ it.effect("leaves a dynamic tool's output in the item when told to", () =>
   ),
 );
 
-it.effect("stores one file per distinct body, rewrites a torn file, and keeps an intact one", () =>
-  withStore((store, directory) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const output = heavy("shared");
-      const first = store.offload(
-        { ...base("first"), type: "command_execution", input: "a", output },
-        false,
-      );
-      const second = store.offload(
-        { ...base("second"), type: "command_execution", input: "b", output },
-        false,
-      );
-      assert.deepEqual(second.blobs, first.blobs);
-      yield* store.write(first.blobs);
-      yield* store.write(second.blobs);
-      const files = yield* blobFiles(directory);
-      assert.strictEqual(files.length, 1);
+it.effect(
+  "stores one file per distinct body, rewrites a damaged file, and keeps an intact one",
+  () =>
+    withStore((store, directory) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const output = heavy("shared");
+        const first = store.offload(
+          { ...base("first"), type: "command_execution", input: "a", output },
+          false,
+        );
+        const second = store.offload(
+          { ...base("second"), type: "command_execution", input: "b", output },
+          false,
+        );
+        assert.deepEqual(second.blobs, first.blobs);
+        yield* store.write(first.blobs);
+        yield* store.write(second.blobs);
+        const files = yield* blobFiles(directory);
+        assert.strictEqual(files.length, 1);
 
-      const path = (yield* Path.Path).join(directory, files[0]!);
-      const before = yield* fs.stat(path);
-      yield* store.write(first.blobs);
-      assert.deepEqual((yield* fs.stat(path)).mtime, before.mtime);
+        const path = (yield* Path.Path).join(directory, files[0]!);
+        const before = yield* fs.stat(path);
+        yield* store.write(first.blobs);
+        assert.deepEqual((yield* fs.stat(path)).mtime, before.mtime);
 
-      yield* fs.writeFileString(path, output.slice(0, 10));
-      yield* store.write(first.blobs);
-      assert.strictEqual(yield* fs.readFileString(path), output);
-      assert.deepEqual(yield* blobFiles(directory), files);
-    }),
-  ),
+        yield* fs.writeFileString(path, output.slice(0, 10));
+        yield* store.write(first.blobs);
+        assert.strictEqual(yield* fs.readFileString(path), output);
+        yield* corruptInPlace(path);
+        yield* store.write(first.blobs);
+        assert.strictEqual(yield* fs.readFileString(path), output);
+        assert.deepEqual(yield* blobFiles(directory), files);
+      }),
+    ),
 );
 
-it.effect("reads a missing or torn blob back as its preview with an expiry notice", () =>
-  withStore((store, directory) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const [command, , tool] = heavyItems;
-      const commandStored = store.offload(command!, false);
-      const toolStored = store.offload(tool!, false);
-      yield* store.write(toolStored.blobs);
-      const path = yield* Path.Path;
-      for (const torn of yield* blobFiles(directory)) {
-        yield* fs.writeFileString(path.join(directory, torn), "{");
-      }
+it.effect(
+  "reads a missing, torn, or corrupted blob back as its preview with an expiry notice",
+  () =>
+    withStore((store, directory) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const [command, , tool, subagent] = heavyItems;
+        const commandStored = store.offload(command!, false);
+        const toolStored = store.offload(tool!, false);
+        yield* store.write(toolStored.blobs);
+        const path = yield* Path.Path;
+        for (const torn of yield* blobFiles(directory)) {
+          yield* fs.writeFileString(path.join(directory, torn), "{");
+        }
+        const subagentStored = store.offload(subagent!, false);
+        const tornFiles = yield* blobFiles(directory);
+        yield* store.write(subagentStored.blobs);
+        for (const file of yield* blobFiles(directory)) {
+          if (!tornFiles.includes(file)) yield* corruptInPlace(path.join(directory, file));
+        }
+        const corrupted = yield* store.hydrate(
+          roundTrip(encode(subagentStored.item)),
+          subagentStored.refsJson!,
+        );
+        assert.strictEqual(corrupted.type, "subagent");
+        if (corrupted.type !== "subagent") return;
+        for (const value of [corrupted.prompt, corrupted.result]) {
+          assert.match(String(value), /\[Output expired after 7 days \(\d+ bytes\)\]$/);
+        }
 
-      const expiredCommand = yield* store.hydrate(
-        roundTrip(encode(commandStored.item)),
-        commandStored.refsJson!,
-      );
-      assert.strictEqual(expiredCommand.type, "command_execution");
-      if (expiredCommand.type !== "command_execution") return;
-      assert.strictEqual(
-        expiredCommand.output,
-        `${heavy("output").slice(0, policy.previewChars)}\n\n[Output expired after 7 days (${Buffer.byteLength(heavy("output"))} bytes)]`,
-      );
+        const expiredCommand = yield* store.hydrate(
+          roundTrip(encode(commandStored.item)),
+          commandStored.refsJson!,
+        );
+        assert.strictEqual(expiredCommand.type, "command_execution");
+        if (expiredCommand.type !== "command_execution") return;
+        assert.strictEqual(
+          expiredCommand.output,
+          `${heavy("output").slice(0, policy.previewChars)}\n\n[Output expired after 7 days (${Buffer.byteLength(heavy("output"))} bytes)]`,
+        );
 
-      const expiredTool = yield* store.hydrate(
-        roundTrip(encode(toolStored.item)),
-        toolStored.refsJson!,
-      );
-      assert.strictEqual(expiredTool.type, "dynamic_tool");
-      if (expiredTool.type !== "dynamic_tool") return;
-      for (const value of [expiredTool.input, expiredTool.output]) {
-        assert.include(value as object, { expired: true });
-        assert.match((value as { readonly message: string }).message, /^Output expired after 7/);
-      }
-      assert.deepEqual(roundTrip(encode(expiredTool)), expiredTool);
-    }),
-  ),
+        const expiredTool = yield* store.hydrate(
+          roundTrip(encode(toolStored.item)),
+          toolStored.refsJson!,
+        );
+        assert.strictEqual(expiredTool.type, "dynamic_tool");
+        if (expiredTool.type !== "dynamic_tool") return;
+        for (const value of [expiredTool.input, expiredTool.output]) {
+          assert.include(value as object, { expired: true });
+          assert.match((value as { readonly message: string }).message, /^Output expired after 7/);
+        }
+        assert.deepEqual(roundTrip(encode(expiredTool)), expiredTool);
+      }),
+    ),
 );
 
-it.effect("deleting a blob twice succeeds", () =>
+it.effect("unlinks a released blob only after no committed row names it", () =>
   withStore((store, directory) =>
     Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
       const offloaded = store.offload(heavyItems[0]!, false);
       yield* store.write(offloaded.blobs);
-      const keys = offloaded.blobs.map((blob) => blob.blobKey);
-      yield* store.remove(keys);
-      yield* store.remove(keys);
-      assert.deepEqual(yield* blobFiles(directory), []);
+      const blobKey = offloaded.blobs[0]!.blobKey;
+      yield* sql`
+        INSERT INTO orchestration_v2_turn_item_blobs (
+          turn_item_id, thread_id, field_name, blob_key, byte_size, updated_at
+        ) VALUES ('command', 'thread:blobs', 'output', ${blobKey}, 1, '2026-12-01')
+      `;
+      yield* store.release([blobKey]);
+
+      // Inside a transaction the reference's uncommitted delete must not count.
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* sql`DELETE FROM orchestration_v2_turn_item_blobs`;
+            yield* store.sweep(sql);
+            return yield* Effect.fail("rolled back");
+          }),
+        )
+        .pipe(Effect.flip);
+      yield* store.sweep(sql);
+      assert.lengthOf(yield* blobFiles(directory), 1);
+
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`DELETE FROM orchestration_v2_turn_item_blobs`;
+          yield* TurnBlobStore.releaseTurnBlobs(sql, store, [blobKey]);
+        }),
+      );
+      // A key from the database that is not a digest never reaches the file system.
+      const fs = yield* FileSystem.FileSystem;
+      const victim = (yield* Path.Path).join(directory, "victim.blob");
+      yield* fs.writeFileString(victim, "kept");
+      yield* store.release(["aa/../../victim"]);
+      yield* store.sweep(sql);
+      assert.deepEqual(yield* blobFiles(directory), ["victim.blob"]);
     }),
   ),
 );

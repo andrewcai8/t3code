@@ -170,7 +170,6 @@ const expectedUpstreamAbove51: ReadonlyArray<readonly [number, string]> = [
   [133, "StripStoredToolOutputImageBytes"],
   [134, "RefreshLinkLabelSearchText"],
   [135, "ScheduledTaskGateScript"],
-  [136, "TurnItemBlobs"],
 ];
 /** Upstream migrations newer than any fork-era ledger, which a moved ledger still runs. */
 const upstreamAfterForkEra = expectedUpstreamAbove51.filter(([id]) => id > 56);
@@ -188,6 +187,7 @@ const expectedForkLedger: ReadonlyArray<readonly [number, string]> = [
   [11, "ScheduledTaskLoadBalance"],
   [12, "ScheduledTaskLastFire"],
   [13, "AutomationThreadBackfill"],
+  [14, "TurnItemBlobs"],
 ];
 
 /** Replaces the ledger above upstream's shared 51 with what an older fork build recorded. */

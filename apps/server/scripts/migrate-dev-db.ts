@@ -18,6 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Command, Flag } from "effect/cli";
 
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
+import * as TurnBlobStore from "../src/orchestration-v2/TurnBlobStore.ts";
 import { rebuildMessageSearch } from "../src/orchestration-v2/messageSearchIndex.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -110,7 +111,7 @@ export class MigrateDevDbDestinationBusyError extends Schema.TaggedError<Migrate
 export class MigrateDevDbPhaseError extends Schema.TaggedError<MigrateDevDbPhaseError>()(
   "MigrateDevDbPhaseError",
   {
-    phase: Schema.Literals(["lock", "snapshot", "prune", "compact", "migrate"]),
+    phase: Schema.Literals(["lock", "snapshot", "prune", "compact", "migrate", "blobs"]),
     databasePath: Schema.String,
     cause: Schema.Defect(),
   },
@@ -758,6 +759,22 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   }).pipe(
     Effect.provide(NodeSqliteClient.layer({ filename: databasePath })),
     wrapPhase("compact", databasePath),
+  );
+
+  // Large turn item bodies live in blob files beside each database, not in the rows copied.
+  yield* Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ blob_key: string }>`
+      SELECT DISTINCT blob_key FROM orchestration_v2_turn_item_blobs`;
+    const copied = yield* TurnBlobStore.copyTurnBlobs(
+      path.join(path.dirname(sourcePath), "turn-blobs"),
+      path.join(stateDir, "turn-blobs"),
+      rows.map((row) => row.blob_key),
+    );
+    yield* Console.log(`Copied ${copied} of ${rows.length} turn blob files.`);
+  }).pipe(
+    Effect.provide(NodeSqliteClient.layer({ filename: databasePath })),
+    wrapPhase("blobs", databasePath),
   );
 
   const size = (yield* fs.stat(databasePath)).size;

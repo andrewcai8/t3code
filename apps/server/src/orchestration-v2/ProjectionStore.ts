@@ -1423,7 +1423,7 @@ type PayloadRow = {
   readonly payload_json: string;
 };
 
-type TurnItemRow = PayloadRow & {
+export type TurnItemRow = PayloadRow & {
   readonly blob_refs_json: string | null;
 };
 
@@ -2654,6 +2654,19 @@ export const storedTurnItem = Effect.fnUntraced(function* (
     refsJson: offloaded.refsJson,
     blobs: offloaded.blobs,
   };
+});
+
+/** Whether a turn item row stores exactly `item`. */
+export const storedTurnItemMatches = Effect.fnUntraced(function* (
+  row: TurnItemRow,
+  item: OrchestrationV2TurnItem,
+  turnBlobs: TurnBlobStore.TurnBlobStoreShape,
+) {
+  // Rows from before turn blobs, and rows whose bodies expired, hold the whole item inline.
+  if (row.blob_refs_json === null) return row.payload_json === (yield* encodeTurnItemPayload(item));
+  // Blob keys are digests of the bodies, so equal refs mean equal bodies.
+  const stored = yield* storedTurnItem(item, turnBlobs);
+  return row.payload_json === stored.payloadJson && row.blob_refs_json === stored.refsJson;
 });
 
 type ProjectionStoreServices = SqlClient.SqlClient | Digest.Digest;
@@ -8218,55 +8231,69 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     // result, are a floor for the export. Other stored bytes are not: decoding drops fields. A
     // rolled back run is the only way the export hides a tool row, and rows a fork inherits only
     // add to it. The output sum parses payloads, so it runs only when the tool rows exceed `limit`.
-    const getTranscriptByteFloor: ProjectionStoreV2Shape["getTranscriptByteFloor"] = (
-      threadId,
-      limit,
-    ) =>
-      sql<{ bytes: number }>`
-        WITH tool_rows AS (
-          SELECT item.payload_json,
-            -- An expired output reads back as its preview, which json_tree below already counts.
-            CASE WHEN EXISTS (
-              SELECT 1 FROM orchestration_v2_turn_item_blobs AS blob
-              WHERE blob.turn_item_id = item.turn_item_id AND blob.field_name = 'output'
-            ) THEN json_extract(item.blob_refs_json, '$.output') END AS output_ref
-          FROM orchestration_v2_projection_turn_items AS item
-          WHERE item.thread_id = ${threadId}
-            AND item.type IN ('command_execution', 'dynamic_tool')
-            AND (item.run_id IS NULL OR item.run_id NOT IN (
-              SELECT run_id FROM orchestration_v2_projection_runs
-              WHERE thread_id = ${threadId} AND status = 'rolled_back'
-            ))
-        )
-        SELECT CASE
-          WHEN (
-            SELECT COALESCE(SUM(
-              octet_length(payload_json) + COALESCE(json_extract(output_ref, '$.byteSize'), 0)
-            ), 0) FROM tool_rows
-          ) <= ${limit}
-            THEN 0
-          ELSE (
-            -- An offloaded text output counts whole. A structured one counts nothing, since its
-            -- blob size includes JSON syntax the text leaves do not.
-            -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
-            SELECT COALESCE(SUM(CASE
-              WHEN output_ref IS NOT NULL THEN CASE
-                WHEN json_extract(output_ref, '$.kind') = 'string'
-                  THEN json_extract(output_ref, '$.byteSize')
-                ELSE 0
-              END
-              WHEN json_valid(payload_json) THEN (
-              SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
-              FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
-              WHERE leaf.type = 'text'
-            ) ELSE 0 END), 0)
+    const getTranscriptByteFloor: ProjectionStoreV2Shape["getTranscriptByteFloor"] = Effect.fn(
+      "ProjectionStore.getTranscriptByteFloor",
+    )(
+      function* (threadId, limit) {
+        // One read: rows are measured only once payload and blob sizes together exceed `limit`.
+        // An offloaded output's payload holds its preview, which is all a lost blob reads back as.
+        const rows = yield* sql<{
+          readonly text_bytes: number;
+          readonly blob_key: string | null;
+          readonly byte_size: number;
+          readonly blob_text_bytes: number;
+        }>`
+          WITH tool_rows AS (
+            SELECT payload_json, json_extract(blob_refs_json, '$.output') AS output_ref
+            FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${threadId}
+              AND type IN ('command_execution', 'dynamic_tool')
+              AND (run_id IS NULL OR run_id NOT IN (
+                SELECT run_id FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${threadId} AND status = 'rolled_back'
+              ))
+          ),
+          measured AS (
+            SELECT output_ref,
+              -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
+              CASE WHEN json_valid(payload_json) THEN (
+                SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
+                FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
+                WHERE leaf.type = 'text'
+              ) ELSE 0 END AS text_bytes
             FROM tool_rows
+            WHERE (
+              SELECT COALESCE(SUM(
+                octet_length(payload_json) + COALESCE(json_extract(output_ref, '$.byteSize'), 0)
+              ), 0) FROM tool_rows
+            ) > ${limit}
           )
-        END AS bytes
-      `.pipe(
-        Effect.map((rows) => rows[0]?.bytes ?? 0),
-        Effect.mapError(controlReadError(threadId)),
-      );
+          SELECT COALESCE(SUM(text_bytes), 0) AS text_bytes, NULL AS blob_key, 0 AS byte_size,
+            0 AS blob_text_bytes
+          FROM measured WHERE output_ref IS NULL
+          UNION ALL
+          SELECT text_bytes, json_extract(output_ref, '$.blobKey'),
+            json_extract(output_ref, '$.byteSize'),
+            CASE json_extract(output_ref, '$.kind')
+              WHEN 'string' THEN json_extract(output_ref, '$.byteSize')
+              ELSE COALESCE(json_extract(output_ref, '$.textBytes'), 0)
+            END
+          FROM measured WHERE output_ref IS NOT NULL
+        `;
+        const counted = yield* Effect.forEach(
+          rows,
+          (row) =>
+            row.blob_key === null
+              ? Effect.succeed(row.text_bytes)
+              : turnBlobs
+                  .contains(row.blob_key, row.byte_size)
+                  .pipe(Effect.map((present) => (present ? row.blob_text_bytes : row.text_bytes))),
+          { concurrency: 8 },
+        );
+        return counted.reduce((sum, bytes) => sum + bytes, 0);
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
     const getRunCount: ProjectionStoreV2Shape["getRunCount"] = (threadId) =>
       sql<{
         count: number;
@@ -9874,7 +9901,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   SELECT
                     item.thread_id,
                     item.turn_item_id,
-                    octet_length(item.payload_json) AS bytes,
+                    -- Materializing reads each offloaded body back from its blob.
+                    octet_length(item.payload_json) + COALESCE((
+                      SELECT SUM(json_extract(ref.value, '$.byteSize'))
+                      FROM json_each(item.blob_refs_json) AS ref
+                    ), 0) AS bytes,
                     CASE
                       WHEN item.type = 'subagent' AND item.thread_id = ${threadId}
                         THEN json_extract(item.payload_json, '$.subagentId')

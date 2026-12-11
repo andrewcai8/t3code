@@ -73,6 +73,9 @@ const TURN_BLOB_BACKFILL_BATCH_SIZE = 10;
 const decodeTurnItemPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJson),
 );
+const encodeTurnItemPayload = Schema.encodeEffect(
+  Schema.fromJsonString(OrchestrationV2TurnItemJson),
+);
 // Titles default to the first message, so a tombstone cannot keep the real one.
 export const DELETED_THREAD_TITLE = "Deleted thread";
 
@@ -420,6 +423,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     ) {
       const threads = yield* purgeableThreads(deletedThreadId);
       const now = DateTime.formatIso(yield* DateTime.now);
+      const hasTurnBlobs = yield* TurnBlobStore.hasTurnBlobSchema(sql);
       let purged = 0;
       // Each statement commits on its own, so a huge thread never holds the writer for long.
       const drain = Effect.fnUntraced(function* (
@@ -477,27 +481,31 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             AND ${stillDeleted}
         `;
         // Before the turn items, so a purge interrupted here still finds the thread and returns.
-        yield* drain(
-          sql.withTransaction(
-            Effect.gen(function* () {
-              const released = yield* sql<{ readonly blob_key: string }>`
-                DELETE FROM orchestration_v2_turn_item_blobs
-                WHERE rowid IN (
-                  SELECT rowid FROM orchestration_v2_turn_item_blobs
-                  WHERE thread_id = ${threadId} LIMIT ${PURGE_BATCH_SIZE}
-                )
-                  AND ${stillDeleted}
-                RETURNING blob_key
-              `;
-              yield* TurnBlobStore.releaseTurnBlobs(
-                sql,
-                turnBlobs,
-                released.map((row) => row.blob_key),
-              );
-              return released;
-            }),
-          ),
-        );
+        if (hasTurnBlobs) {
+          yield* drain(
+            sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const released = yield* sql<{ readonly blob_key: string }>`
+                    DELETE FROM orchestration_v2_turn_item_blobs
+                    WHERE rowid IN (
+                      SELECT rowid FROM orchestration_v2_turn_item_blobs
+                      WHERE thread_id = ${threadId} LIMIT ${PURGE_BATCH_SIZE}
+                    )
+                      AND ${stillDeleted}
+                    RETURNING blob_key
+                  `;
+                  yield* TurnBlobStore.releaseTurnBlobs(
+                    sql,
+                    turnBlobs,
+                    released.map((row) => row.blob_key),
+                  );
+                  return released;
+                }),
+              )
+              .pipe(Effect.tap(() => turnBlobs.sweep(sql))),
+          );
+        }
         for (const table of DELETED_THREAD_CONTENT_TABLES) {
           yield* drain(sql`
             DELETE FROM ${sql(table)}
@@ -646,6 +654,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               return moved;
             }),
           );
+          yield* turnBlobs.sweep(sql);
           yield* Effect.yieldNow;
           yield* betweenPages;
         }
@@ -656,20 +665,31 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       return offloaded;
     });
 
-    // Pinned threads and threads with a live run keep their bodies. The turn item keeps its
-    // refs, so it reads back as its preview with an expiry notice.
-    const expirable = sql`
-      NOT EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_threads AS thread
-        WHERE thread.thread_id = blob.thread_id
-          AND json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL
+    // A pinned thread or a live run keeps every body it shows, including what it shows from the
+    // sources of its run forks and pending merge-backs, as purgeableThreads walks them.
+    const retainedThreadIds = sql`
+      WITH RECURSIVE retained(thread_id) AS (
+        SELECT thread_id FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL AND json_extract(payload_json, '$.pinnedAt') IS NOT NULL
+        UNION
+        SELECT thread_id FROM orchestration_v2_projection_runs
+        WHERE status IN ('preparing', 'starting', 'running', 'waiting')
+        UNION
+        SELECT transfer.source_thread_id
+        FROM retained
+        JOIN orchestration_v2_projection_context_transfers AS transfer
+          ON transfer.target_thread_id = retained.thread_id
+        WHERE transfer.type = 'merge_back' AND transfer.status = 'pending'
+        UNION
+        SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId')
+        FROM retained
+        JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = retained.thread_id
+        WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
       )
-      AND NOT EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs AS run
-        WHERE run.thread_id = blob.thread_id
-          AND run.status IN ('preparing', 'starting', 'running', 'waiting')
-      )
+      SELECT thread_id FROM retained WHERE thread_id IS NOT NULL
     `;
+    // An expired field becomes its expiry notice inside payload_json, so no read reaches a file
+    // that another item may still hold under the same content key.
     const expireTurnBlobs = Effect.fnUntraced(function* (
       policy: TurnBlobStore.TurnBlobPolicy,
       now: DateTime.Utc,
@@ -687,7 +707,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           readonly updated_at: string;
           readonly expirable: number;
         }>`
-          SELECT blob.rowid AS row_id, blob.updated_at, ${expirable} AS expirable
+          SELECT blob.rowid AS row_id, blob.updated_at,
+            blob.thread_id NOT IN (${retainedThreadIds}) AS expirable
           FROM orchestration_v2_turn_item_blobs AS blob
             INDEXED BY orchestration_v2_turn_item_blobs_updated_at_idx
           WHERE blob.updated_at < ${cutoff}
@@ -698,24 +719,67 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const candidates = rows.filter((row) => row.expirable === 1).map((row) => row.row_id);
         yield* Effect.yieldNow;
         if (candidates.length > 0) {
-          expired += yield* sql.withTransaction(
-            Effect.gen(function* () {
-              // A blob refreshed, pinned, or put back to work since the read stays.
-              const released = yield* sql<{ readonly blob_key: string }>`
-                DELETE FROM orchestration_v2_turn_item_blobs AS blob
-                WHERE blob.rowid IN ${sql.in(candidates)}
-                  AND blob.updated_at < ${cutoff}
-                  AND ${expirable}
-                RETURNING blob_key
-              `;
-              yield* TurnBlobStore.releaseTurnBlobs(
-                sql,
-                turnBlobs,
-                released.map((row) => row.blob_key),
-              );
-              return released.length;
-            }),
-          );
+          expired += yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                // A blob refreshed, pinned, or put back to work since the read stays.
+                const released = yield* sql<{
+                  readonly turn_item_id: string;
+                  readonly field_name: string;
+                  readonly blob_key: string;
+                }>`
+                  DELETE FROM orchestration_v2_turn_item_blobs AS blob
+                  WHERE blob.rowid IN ${sql.in(candidates)}
+                    AND blob.updated_at < ${cutoff}
+                    AND blob.thread_id NOT IN (${retainedThreadIds})
+                  RETURNING turn_item_id, field_name, blob_key
+                `;
+                const fieldsByItem = Map.groupBy(released, (row) => row.turn_item_id);
+                const items =
+                  fieldsByItem.size === 0
+                    ? []
+                    : yield* sql<{
+                        readonly turn_item_id: string;
+                        readonly payload_json: string;
+                        readonly blob_refs_json: string | null;
+                      }>`
+                        SELECT turn_item_id, payload_json, blob_refs_json
+                        FROM orchestration_v2_projection_turn_items
+                        WHERE turn_item_id IN ${sql.in([...fieldsByItem.keys()])}
+                      `;
+                for (const row of items) {
+                  const refsJson = row.blob_refs_json;
+                  if (refsJson === null) continue;
+                  const fields = new Set(
+                    fieldsByItem.get(row.turn_item_id)?.map((blob) => blob.field_name),
+                  );
+                  const next = yield* decodeTurnItemPayload(row.payload_json).pipe(
+                    Effect.flatMap((item) => turnBlobs.expire(item, refsJson, fields)),
+                    Effect.flatMap((expired) =>
+                      Effect.map(encodeTurnItemPayload(expired.item), (payloadJson) => ({
+                        payloadJson,
+                        refsJson: expired.refsJson,
+                      })),
+                    ),
+                    Effect.option,
+                  );
+                  // Readers fail on such a row too; it waits for a projection rebuild.
+                  if (next._tag === "None") continue;
+                  yield* sql`
+                    UPDATE orchestration_v2_projection_turn_items
+                    SET payload_json = ${next.value.payloadJson}, blob_refs_json = ${next.value.refsJson}
+                    WHERE turn_item_id = ${row.turn_item_id}
+                  `;
+                }
+                yield* TurnBlobStore.releaseTurnBlobs(
+                  sql,
+                  turnBlobs,
+                  released.map((row) => row.blob_key),
+                );
+                return released.length;
+              }),
+            )
+            .pipe(Effect.tap(() => turnBlobs.sweep(sql)));
           yield* Effect.yieldNow;
         }
         yield* betweenPages;
@@ -770,7 +834,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         // Catches threads deleted before purging existed, and any purge a crash interrupted.
         // It runs first so the legacy prune below takes the v1 events of threads it marks.
         const purgedRowCount = yield* purgeThreads(undefined, betweenPages);
-        const blobPolicy = turnBlobs.policy;
+        // An offline repair can open a database from before turn blobs existed.
+        const blobPolicy =
+          turnBlobs.policy !== undefined && (yield* TurnBlobStore.hasTurnBlobSchema(sql))
+            ? turnBlobs.policy
+            : undefined;
         const offloadedTurnItemCount =
           blobPolicy === undefined ? 0 : yield* backfillTurnBlobs(blobPolicy, now, betweenPages);
         const expiredTurnBlobCount =

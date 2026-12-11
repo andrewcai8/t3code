@@ -43,11 +43,14 @@ command decisions or the database transaction. Effects tied to a lost provider p
 on recovery rather than replayed.
 
 Turn blob files are the one exception to keeping I/O out of the transaction. Large turn item bodies
-live in content-addressed files under `turn-blobs/`, written inside the projection transaction.
-Blob cleanup unlinks a file only under the same write lock once no reference row names it, so a new
-reference never races an unlink. SQL on `payload_json` sees only a preview of those bodies. Read
-items through [ProjectionStore](../../apps/server/src/orchestration-v2/ProjectionStore.ts), which
-restores them.
+live in content-addressed files under `turn-blobs/`, written inside the projection transaction before
+the row that names them. Unlinking waits for the commit, since a rollback restores the reference: the
+transaction queues the file with `afterCommit`, and a sweep unlinks it in a write transaction of its
+own once no committed reference row names it. That write lock keeps a new reference from racing the
+unlink. Expiry writes the expiry notice into `payload_json`, so an expired item never reads a file
+another item still holds. SQL on `payload_json` sees only a preview of offloaded bodies. Read items
+through [ProjectionStore](../../apps/server/src/orchestration-v2/ProjectionStore.ts), which restores
+them.
 
 The event log retains only a bounded replay window, so projections cannot be rebuilt from scratch
 from the log. Retained events must remain decodable across upgrades: schema changes affect stored

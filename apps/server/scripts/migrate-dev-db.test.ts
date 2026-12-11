@@ -1,12 +1,16 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { EventId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
+import * as TurnBlobStore from "../src/orchestration-v2/TurnBlobStore.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { dropResumableFamilies, runMigrateDevDb } from "./migrate-dev-db.ts";
@@ -15,6 +19,19 @@ const withDatabase = <A, E, R>(
   databasePath: string,
   effect: Effect.Effect<A, E, R | SqlClient.SqlClient>,
 ) => effect.pipe(Effect.provide(NodeSqliteClient.layer({ filename: databasePath })));
+
+/** Turn items of a database, with their blob files where the server keeps them. */
+const withTurnItems = <A, E, R>(databasePath: string, effect: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(Path.Path, (path) =>
+    effect.pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provideMerge(NodeSqliteClient.layer({ filename: databasePath })),
+          Layer.provide(TurnBlobStore.layerAt(path.join(path.dirname(databasePath), "turn-blobs"))),
+        ),
+      ),
+    ),
+  );
 
 const insertPeerLink = (sql: SqlClient.SqlClient) => sql`INSERT INTO peer_environment_links
   (environment_id, secret_name, label, urls_json, access, linked_at, expires_at)
@@ -194,6 +211,44 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       const sourceDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-src-" });
       const destDir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-dest-" });
       const source = yield* createFixtureSource(sourceDir);
+      const threadId = ThreadId.make("stopped-thread");
+      const itemId = TurnItemId.make("turn-item:large-output");
+      const largeOutput = "copied output line\n".repeat(1_000);
+      const at = DateTime.makeUnsafe("2026-08-01T00:00:00.000Z");
+      yield* withTurnItems(
+        source,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sql.withTransaction(
+            store.apply({
+              id: EventId.make("event:large-output"),
+              type: "turn-item.updated",
+              threadId,
+              occurredAt: at,
+              payload: {
+                id: itemId,
+                threadId,
+                runId: null,
+                nodeId: null,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                status: "completed",
+                title: "Large output",
+                startedAt: at,
+                completedAt: at,
+                updatedAt: at,
+                type: "command_execution",
+                input: "cat log",
+                output: largeOutput,
+              },
+            }),
+          );
+        }),
+      );
 
       const result = yield* runMigrateDevDb(
         { baseDir: destDir, source, projects: 5, threadsPerProject: 2 },
@@ -201,6 +256,13 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       );
 
       assert.equal(result.databasePath, path.join(destDir, "userdata", "statev2.sqlite"));
+      const copied = yield* withTurnItems(
+        result.databasePath,
+        Effect.flatMap(ProjectionStore.ProjectionStoreV2, (store) =>
+          store.getTurnItem({ threadId, itemId }),
+        ),
+      );
+      assert.equal(copied?.type === "command_execution" ? copied.output : null, largeOutput);
       const kept = yield* withDatabase(
         result.databasePath,
         Effect.gen(function* () {
