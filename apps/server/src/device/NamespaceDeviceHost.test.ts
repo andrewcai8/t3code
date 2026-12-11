@@ -15,6 +15,8 @@ import {
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -163,13 +165,24 @@ const startHub = Effect.acquireRelease(
         readonly sockets: NodeWS.WebSocketServer;
         readonly port: number;
         readonly calls: Array<{ readonly call: string; readonly authorization?: string }>;
-        readonly state: { simulators: ReadonlyArray<HubSimulator> };
+        readonly state: {
+          simulators: ReadonlyArray<HubSimulator>;
+          onReadyz?: () => Promise<void>;
+          onBoot?: () => Promise<void>;
+        };
       }>((resolve) => {
         const calls: Array<{ call: string; authorization?: string }> = [];
-        const state = { simulators: [] as ReadonlyArray<HubSimulator> };
+        const state: {
+          simulators: ReadonlyArray<HubSimulator>;
+          onReadyz?: () => Promise<void>;
+          onBoot?: () => Promise<void>;
+        } = { simulators: [] };
         const server = NodeHttp.createServer(async (request, response) => {
           const url = new URL(request.url ?? "/", "http://hub");
-          if (url.pathname === "/readyz") return response.end("ok");
+          if (url.pathname === "/readyz") {
+            if (state.onReadyz) await state.onReadyz();
+            return response.end("ok");
+          }
           let body = "";
           for await (const chunk of request) body += String(chunk);
           calls.push({
@@ -196,6 +209,7 @@ const startHub = Effect.acquireRelease(
               emulators: [],
             });
           if (url.pathname === "/api/devices/boot") {
+            if (state.onBoot) await state.onBoot();
             const { id } = JSON.parse(body) as { id: string };
             state.simulators = state.simulators.map((simulator) =>
               simulator.id === id ? { ...simulator, booted: true } : simulator,
@@ -684,6 +698,155 @@ describe("Namespace device host", () => {
           authorization: "Bearer hub-token",
         },
       ]);
+    }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live(
+    "stops the remote hub and leaks no forward when stopped during concurrent in-flight opens",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        hub.state.simulators = [
+          { id: RUNNING, name: "iPhone 17", version: "iOS 27.2", booted: true },
+        ];
+        const ready = yield* host.ensureReady(() => Effect.void);
+        const [mac] = (yield* ready.devices.list).devices;
+
+        const readyzEntered = Promise.withResolvers<void>();
+        const releaseReadyz = Promise.withResolvers<void>();
+        hub.state.onReadyz = async () => {
+          readyzEntered.resolve();
+          await releaseReadyz.promise;
+        };
+
+        const openOne = yield* Effect.forkChild(Effect.exit(ready.devices.boot(mac!)));
+        yield* Effect.promise(() => readyzEntered.promise);
+        const openTwo = yield* Effect.forkChild(Effect.exit(ready.devices.boot(mac!)));
+        yield* Effect.yieldNow;
+        yield* host.stop;
+        releaseReadyz.resolve();
+
+        const [exitOne, exitTwo] = yield* Effect.all([Fiber.join(openOne), Fiber.join(openTwo)]);
+        expect(Exit.isFailure(exitOne)).toBe(true);
+        expect(Exit.isFailure(exitTwo)).toBe(true);
+        expect(world.forwards.size).toBe(0);
+        expect(world.bootstraps).toEqual([
+          "tkbgdh6fp4seo start 0.0.0.0",
+          "tkbgdh6fp4seo stop 0.0.0.0",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live(
+    "does not publish a forward when discovery removes a Mac while an open is in flight",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        hub.state.simulators = [
+          { id: RUNNING, name: "iPhone 17", version: "iOS 27.2", booted: true },
+        ];
+        const ready = yield* host.ensureReady(() => Effect.void);
+        const [mac] = (yield* ready.devices.list).devices;
+
+        const readyzEntered = Promise.withResolvers<void>();
+        const releaseReadyz = Promise.withResolvers<void>();
+        hub.state.onReadyz = async () => {
+          readyzEntered.resolve();
+          await releaseReadyz.promise;
+        };
+
+        const pendingOpen = yield* Effect.forkChild(Effect.exit(ready.devices.boot(mac!)));
+        yield* Effect.promise(() => readyzEntered.promise);
+        world.macs = [];
+        expect(yield* ready.devices.list).toEqual({ devices: [], detail: undefined });
+        releaseReadyz.resolve();
+
+        const outcome = yield* Fiber.join(pendingOpen);
+        expect(Exit.isFailure(outcome)).toBe(true);
+        expect(world.forwards.size).toBe(0);
+        expect(
+          yield* ready.upstream!(
+            "/vendor/serve-sim/helper/ws",
+            new URLSearchParams({ device: `ns:tkbgdh6fp4seo:${RUNNING}` }),
+          ),
+        ).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live("serializes concurrent opens so an idle simulator receives only one boot request", () =>
+    Effect.gen(function* () {
+      const { hub, world, host } = yield* namespaceFixture();
+      world.macs = [{ ...verifyMac }];
+      hub.state.simulators = [
+        { id: SHUT_DOWN, name: "iPhone 17", version: "iOS 27.2", booted: false },
+      ];
+      const ready = yield* host.ensureReady(() => Effect.void);
+      const [mac] = (yield* ready.devices.list).devices;
+
+      const bootEntered = Promise.withResolvers<void>();
+      const releaseBoot = Promise.withResolvers<void>();
+      hub.state.onBoot = async () => {
+        bootEntered.resolve();
+        await releaseBoot.promise;
+      };
+
+      const openOne = yield* Effect.forkChild(ready.devices.boot(mac!));
+      yield* Effect.promise(() => bootEntered.promise);
+      const openTwo = yield* Effect.forkChild(ready.devices.boot(mac!));
+      yield* Effect.yieldNow;
+      releaseBoot.resolve();
+
+      const [idOne, idTwo] = yield* Effect.all([Fiber.join(openOne), Fiber.join(openTwo)]);
+      expect(idOne).toBe(`ns:tkbgdh6fp4seo:${SHUT_DOWN}`);
+      expect(idTwo).toBe(`ns:tkbgdh6fp4seo:${SHUT_DOWN}`);
+      const bootPosts = hub.calls.filter((entry) =>
+        entry.call.startsWith("POST /api/devices/boot"),
+      );
+      expect(bootPosts).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live("keeps connected helper paths after a listing failure and retry", () =>
+    Effect.gen(function* () {
+      const { hub, world, host } = yield* namespaceFixture();
+      world.macs = [{ ...verifyMac }];
+      hub.state.simulators = [
+        { id: RUNNING, name: "iPhone 17", version: "iOS 27.2", booted: true },
+      ];
+      const readyBefore = yield* host.ensureReady(() => Effect.void);
+      const [mac] = (yield* readyBefore.devices.list).devices;
+      yield* readyBefore.devices.boot(mac!);
+      const hydrated = yield* host.current;
+      expect(hydrated?.helpers.serveSimAxSettings).toBe("/mac/simax");
+
+      world.signedIn = false;
+      expect(Exit.isFailure(yield* Effect.exit(readyBefore.devices.list))).toBe(true);
+      expect(yield* host.current).toBeNull();
+
+      world.signedIn = true;
+      const readyAfter = yield* host.ensureReady(() => Effect.void);
+      expect(readyAfter.helpers).toEqual({
+        serveSimAxSettings: "/mac/simax",
+        serveSimCli: "/mac/serve-sim.js",
+      });
+      expect(readyAfter.nodePath).toBe("/opt/homebrew/bin/node");
+    }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live("reports a diagnostic when a connected Mac has no iOS Simulators", () =>
+    Effect.gen(function* () {
+      const { hub, world, host } = yield* namespaceFixture();
+      world.macs = [{ ...verifyMac }];
+      hub.state.simulators = [];
+      const ready = yield* host.ensureReady(() => Effect.void);
+      const [mac] = (yield* ready.devices.list).devices;
+      expect(Exit.isFailure(yield* Effect.exit(ready.devices.boot(mac!)))).toBe(true);
+
+      const refreshed = yield* ready.devices.list;
+      expect(refreshed.devices).toEqual([]);
+      expect(refreshed.detail).toContain("has no iOS Simulators");
     }).pipe(Effect.scoped, Effect.provide(services)),
   );
 });

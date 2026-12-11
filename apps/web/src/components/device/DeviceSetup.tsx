@@ -129,6 +129,10 @@ export function platformSetupStatus(
   if (readyHosts.length > 0 && !hasDevices) {
     const [onlyHost] = readyHosts;
     if (readyHosts.length === 1 && onlyHost?.kind === "namespace") {
+      const hostDetail = state.hostStatuses[onlyHost.id]?.detail?.trim();
+      if (hostDetail) {
+        return { ready: false, message: hostDetail };
+      }
       return {
         ready: false,
         message: resolve(

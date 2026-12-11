@@ -216,6 +216,9 @@ interface Connection {
   readonly scope: Scope.Closeable;
   readonly origin: string;
   readonly token: string;
+  readonly nodePath: string;
+  readonly helpers: DeviceHost.DeviceHostReady["helpers"];
+  readonly bootLock: Semaphore.Semaphore;
   readonly hub: DeviceHost.DeviceOperations;
   /** Runs on this Mac, naming simulators by UDID. */
   readonly run: DeviceHost.DeviceHostReady["run"];
@@ -240,6 +243,8 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   const listed = new Map<string, ReadonlyArray<DeviceHost.HostDevice>>();
   const locks = new Map<string, Semaphore.Semaphore>();
   const reconnecting = new Set<string>();
+  // Macs whose remote hub was started, even before their forward is published, so stop() reaches them.
+  const startedHubs = new Set<string>();
   // Bumped by every stop, so a connection that finishes afterwards closes instead of staying.
   let epoch = 0;
   let ready: DeviceHost.DeviceHostReady | null = null;
@@ -485,8 +490,8 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
 
   const openConnection = Effect.fn("NamespaceDeviceHost.openConnection")(function* (
     instanceId: string,
+    startedIn: number,
   ) {
-    const startedIn = epoch;
     const remote = yield* decodeStarted(
       (yield* bootstrap(instanceId, "start")).trim().split(/\r?\n/).at(-1) ?? "",
     ).pipe(
@@ -501,6 +506,14 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
           }),
       ),
     );
+    if (ready === null || epoch !== startedIn) {
+      yield* bootstrap(instanceId, "stop").pipe(Effect.ignore);
+      return yield* unavailable(`${config.label} was stopped.`);
+    }
+    if (!instances.has(instanceId)) {
+      return yield* unavailable(`The Namespace instance ${instanceId} is not running.`);
+    }
+    startedHubs.add(instanceId);
     const scope = yield* Scope.fork(hostScope);
     return yield* Effect.gen(function* () {
       const forward = yield* forwardPort(instanceId, remote.hubPort, scope);
@@ -517,12 +530,24 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
           forward.exited.pipe(Effect.andThen(Effect.failSync(() => forward.forwardFailed()))),
         ),
       );
-      if (epoch !== startedIn) return yield* unavailable(`${config.label} was stopped.`);
+      if (ready === null || epoch !== startedIn) {
+        if (startedHubs.delete(instanceId)) {
+          yield* bootstrap(instanceId, "stop").pipe(Effect.ignore);
+        }
+        return yield* unavailable(`${config.label} was stopped.`);
+      }
+      if (!instances.has(instanceId)) {
+        startedHubs.delete(instanceId);
+        return yield* unavailable(`The Namespace instance ${instanceId} is not running.`);
+      }
       const run = runOn(instanceId);
       const connection: Connection = {
         scope,
         origin,
         token: remote.hubToken,
+        nodePath: remote.nodePath,
+        helpers: remote.helpers,
+        bootLock: Semaphore.makeUnsafe(1),
         run,
         hub: makeDeviceHubOperations({
           hostId,
@@ -548,32 +573,39 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
         Effect.forkIn(scope),
       );
       return connection;
-    }).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
+    }).pipe(
+      Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, Exit.void))),
+    );
   });
 
   /** The Mac's connection, made once however many callers ask at the same time. */
-  const connect = (instanceId: string) => {
-    let lock = locks.get(instanceId);
-    if (!lock) {
-      lock = Semaphore.makeUnsafe(1);
-      locks.set(instanceId, lock);
-    }
-    return lock.withPermit(
-      Effect.suspend(() => {
-        const current = connections.get(instanceId);
-        if (current) return Effect.succeed(current);
-        if (!instances.has(instanceId))
-          return Effect.fail(unavailable(`The Namespace instance ${instanceId} is not running.`));
-        return openConnection(instanceId).pipe(
-          Effect.mapError((error) =>
-            error._tag === "DeviceHostUnavailableError"
-              ? error
-              : unavailable(`${macName(instanceId)}: ${error.message}`, error),
-          ),
-        );
-      }),
-    );
-  };
+  const connect = (instanceId: string) =>
+    Effect.suspend(() => {
+      if (ready === null) return Effect.fail(unavailable(`${config.label} was stopped.`));
+      const startedIn = epoch;
+      let lock = locks.get(instanceId);
+      if (!lock) {
+        lock = Semaphore.makeUnsafe(1);
+        locks.set(instanceId, lock);
+      }
+      return lock.withPermit(
+        Effect.suspend(() => {
+          if (ready === null || epoch !== startedIn)
+            return Effect.fail(unavailable(`${config.label} was stopped.`));
+          const current = connections.get(instanceId);
+          if (current) return Effect.succeed(current);
+          if (!instances.has(instanceId))
+            return Effect.fail(unavailable(`The Namespace instance ${instanceId} is not running.`));
+          return openConnection(instanceId, startedIn).pipe(
+            Effect.mapError((error) =>
+              error._tag === "DeviceHostUnavailableError"
+                ? error
+                : unavailable(`${macName(instanceId)}: ${error.message}`, error),
+            ),
+          );
+        }),
+      );
+    });
 
   /** Closes this host's forward to a Mac. Its hub stays up for the next connection. */
   const disconnect = (instanceId: string) =>
@@ -581,6 +613,7 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
       const connection = connections.get(instanceId);
       connections.delete(instanceId);
       listed.delete(instanceId);
+      startedHubs.delete(instanceId);
       return connection ? Scope.close(connection.scope, Exit.void) : Effect.void;
     });
 
@@ -631,9 +664,13 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
     if (Option.isSome(fresh)) {
       const simulators = fresh.value.devices.filter((device) => device.platform === "ios");
       listed.set(instance.instanceId, simulators);
+      const emptyDetail =
+        simulators.length === 0
+          ? `${instance.name} has no iOS Simulators. Create one there with Xcode or xcrun simctl create.`
+          : undefined;
       return {
         devices: simulators.map((simulator) => asHostDevice(instance.instanceId, simulator)),
-        detail: fresh.value.detail,
+        detail: fresh.value.detail ?? emptyDetail,
       };
     }
     return {
@@ -697,28 +734,51 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
         });
       }
       const connection = yield* connect(parsed.instanceId);
-      if (parsed.kind === "simulator") {
-        const booted = yield* connection.hub.boot(
-          hubDevice(parsed.instanceId, parsed.udid, device),
-          context,
-        );
-        return formatNamespaceDeviceId({ ...parsed, udid: booted });
-      }
-      const { devices: simulators } = yield* connection.hub.list;
-      const simulator = pickSimulator(simulators);
-      if (!simulator) {
-        return yield* new DeviceBootError({
-          hostId,
-          deviceId: device.id,
-          reason: "launch_failed",
-          diagnostics: `${macName(parsed.instanceId)} has no iOS Simulators. Create one there with Xcode or xcrun simctl create.`,
-          cause: new Error("No iOS Simulators"),
-        });
-      }
-      // A running simulator, such as the one an ios-verify run drives, is attached as it is.
-      if (simulator.booted) yield* connection.hub.attach(simulator);
-      const udid = simulator.booted ? simulator.id : yield* connection.hub.boot(simulator, context);
-      return formatNamespaceDeviceId({ kind: "simulator", instanceId: parsed.instanceId, udid });
+      return yield* connection.bootLock.withPermit(
+        Effect.gen(function* () {
+          if (parsed.kind === "simulator") {
+            const { devices: simulators } = yield* connection.hub.list;
+            const existing = simulators.find(
+              (candidate) => candidate.platform === "ios" && candidate.id === parsed.udid,
+            );
+            if (existing?.booted) {
+              yield* connection.hub.attach(existing);
+              return formatNamespaceDeviceId({ ...parsed, udid: existing.id });
+            }
+            const booted = yield* connection.hub.boot(
+              existing ?? hubDevice(parsed.instanceId, parsed.udid, device),
+              context,
+            );
+            return formatNamespaceDeviceId({ ...parsed, udid: booted });
+          }
+          const { devices: simulators } = yield* connection.hub.list;
+          const simulator = pickSimulator(simulators);
+          if (!simulator) {
+            return yield* new DeviceBootError({
+              hostId,
+              deviceId: device.id,
+              reason: "launch_failed",
+              diagnostics: `${macName(parsed.instanceId)} has no iOS Simulators. Create one there with Xcode or xcrun simctl create.`,
+              cause: new Error("No iOS Simulators"),
+            });
+          }
+          // A running simulator, such as the one an ios-verify run drives, is attached as it is.
+          if (simulator.booted) {
+            yield* connection.hub.attach(simulator);
+            return formatNamespaceDeviceId({
+              kind: "simulator",
+              instanceId: parsed.instanceId,
+              udid: simulator.id,
+            });
+          }
+          const udid = yield* connection.hub.boot(simulator, context);
+          return formatNamespaceDeviceId({
+            kind: "simulator",
+            instanceId: parsed.instanceId,
+            udid,
+          });
+        }),
+      );
     }),
     attach: (device) => {
       const simulator = simulatorOf(device.id);
@@ -802,13 +862,14 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
           new DeviceHost.DeviceHostError({ hostId, step: "listing Namespace instances", cause }),
       ),
     );
+    const activeConnection = [...connections.values()].at(-1);
     ready = {
-      nodePath: "node",
+      nodePath: activeConnection?.nodePath ?? "node",
       hub: { origin: "https://namespace.so" },
       devices,
       upstream,
       run,
-      helpers: { serveSimAxSettings: null, serveSimCli: null },
+      helpers: activeConnection?.helpers ?? { serveSimAxSettings: null, serveSimCli: null },
     };
     return ready;
   });
@@ -816,7 +877,8 @@ export const make = Effect.fn("NamespaceDeviceHost.make")(function* (
   const stop = Effect.gen(function* () {
     epoch++;
     ready = null;
-    const opened = [...connections.keys()];
+    const opened = [...new Set([...connections.keys(), ...startedHubs])];
+    startedHubs.clear();
     yield* Effect.forEach([...new Set([...opened, ...listed.keys()])], disconnect, {
       discard: true,
     });

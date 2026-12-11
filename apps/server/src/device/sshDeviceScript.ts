@@ -20,7 +20,7 @@ if [ -n "$JAVA_HOME" ]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
 
 /**
  * Runs on the host and returns host-local paths. `hubHost` is where the hub listens; the hub
- * requires its token on every request wherever it listens.
+ * requires its session token on all non-health/readiness/CORS-preflight requests wherever it listens.
  */
 export const remoteDeviceScript = (
   owner: string,
