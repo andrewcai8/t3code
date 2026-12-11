@@ -15,6 +15,7 @@ import {
   ClipboardCopyIcon,
   GaugeIcon,
   HourglassIcon,
+  LayoutGridIcon,
 } from "lucide-react";
 
 import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
@@ -84,6 +85,28 @@ export function useCommandPaletteStatusBoardItem(
   const targets = quickPromptBroadcastTargets(threads, new Date(nowMs).toISOString());
   const children = childrenByParent(threads);
   const rows = targets.map((thread) => ({ thread, digest: statusOf(thread, children, nowMs) }));
+  const hanging = rows.filter(({ digest }) => digest.stalled).length;
+
+  const openBoard: CommandPaletteActionItem = {
+    kind: "action",
+    value: "action:status-board-open-board",
+    searchTerms: ["fleet", "board", "kanban", "hanging", "boxes"],
+    title: gt`Open fleet board`,
+    description:
+      hanging === 0
+        ? gt`Every active thread on every connected box`
+        : gt`${plural(
+            { count: hanging },
+            {
+              one: part`${{ count: hanging }} working chat may be hanging`,
+              other: part`${{ count: hanging }} working chats may be hanging`,
+            },
+          )}`,
+    icon: <LayoutGridIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/board" });
+    },
+  };
 
   const copyAll: CommandPaletteActionItem = {
     kind: "action",
@@ -120,6 +143,7 @@ export function useCommandPaletteStatusBoardItem(
     icon: <GaugeIcon className={ITEM_ICON_CLASS} />,
     addonIcon: <GaugeIcon className={ADDON_ICON_CLASS} />,
     groups: [
+      { value: "status-board-fleet", label: gt`Fleet board`, items: [openBoard] },
       {
         value: "status-board",
         label: gt`Working chats`,
