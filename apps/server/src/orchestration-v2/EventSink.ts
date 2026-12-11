@@ -38,6 +38,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import * as TurnBlobStore from "./TurnBlobStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -300,6 +301,7 @@ const layerBase: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const turnBlobs = yield* TurnBlobStore.TurnBlobStore;
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
@@ -754,7 +756,8 @@ const layerBase: Layer.Layer<
         "orchestration_v2.event_count": input.events.length,
         "orchestration_v2.turn_item_id": input.expected.id,
       });
-      const expectedJson = yield* ProjectionStore.encodeTurnItemPayload(input.expected);
+      const expectedJson = (yield* ProjectionStore.storedTurnItem(input.expected, turnBlobs))
+        .payloadJson;
       return yield* writeIfStoredPayloadMatches(
         sql<{ readonly payload_json: string }>`
           SELECT payload_json
