@@ -42,6 +42,13 @@ committed, not that provider, checkpoint, or follow-up work finished. Never put 
 command decisions or the database transaction. Effects tied to a lost provider process are retired
 on recovery rather than replayed.
 
+Turn blob files are the one exception to keeping I/O out of the transaction. Large turn item bodies
+live in content-addressed files under `turn-blobs/`, written inside the projection transaction.
+Blob cleanup unlinks a file only under the same write lock once no reference row names it, so a new
+reference never races an unlink. SQL on `payload_json` sees only a preview of those bodies. Read
+items through [ProjectionStore](../../apps/server/src/orchestration-v2/ProjectionStore.ts), which
+restores them.
+
 The event log retains only a bounded replay window, so projections cannot be rebuilt from scratch
 from the log. Retained events must remain decodable across upgrades: schema changes affect stored
 history at startup, not just live RPC traffic.
