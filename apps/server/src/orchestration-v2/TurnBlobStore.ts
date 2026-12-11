@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import { NonNegativeInt, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -22,12 +23,18 @@ export interface TurnBlobPolicy {
   readonly ttlMs: number;
   /** The head of an offloaded field that stays in payload_json. */
   readonly previewChars: number;
+  /**
+   * How long a file stays after the last row naming it changes, so a reader or a copy that read
+   * the old row still finds its body.
+   */
+  readonly orphanGraceMs: number;
 }
 
 export const defaultTurnBlobPolicy: TurnBlobPolicy = {
   thresholdBytes: 8_192,
   ttlMs: 7 * DAY_MS,
   previewChars: 1_024,
+  orphanGraceMs: 5 * 60 * 1000,
 };
 
 // Only bodies move; the envelope stays so json_extract queries and indexes keep working.
@@ -44,6 +51,7 @@ const OFFLOADABLE_FIELDS: {
 
 // A blob's key is the SHA-256 of its bytes, which is also its file name.
 const BLOB_KEY = /^[0-9a-f]{64}$/;
+const ORPHAN_CHECK_BATCH_SIZE = 500;
 const digestOf = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const blobFile = (path: Path.Path, directory: string, blobKey: string) =>
   path.join(directory, blobKey.slice(0, 2), `${blobKey}.blob`);
@@ -63,6 +71,12 @@ const decodeTurnBlobRefs = Schema.decodeUnknownEffect(Schema.fromJsonString(Turn
 export interface TurnBlob {
   readonly blobKey: string;
   readonly content: string;
+}
+
+export interface HydratedTurnItem {
+  readonly item: OrchestrationV2TurnItem;
+  /** Whether a blob was missing or corrupted, so a field reads back as its expiry notice. */
+  readonly lost: boolean;
 }
 
 export interface OffloadedTurnItem {
@@ -143,23 +157,26 @@ function hydrateTurnItem(
   refs: TurnBlobRefs,
   contents: ReadonlyMap<string, string>,
   policy: TurnBlobPolicy,
-): OrchestrationV2TurnItem {
+): HydratedTurnItem {
   const hydrated: Record<string, unknown> = { ...item };
+  let lost = false;
   for (const [field, ref] of Object.entries(refs)) {
     const preview = previewIn(hydrated, field);
     const content = contents.get(ref.blobKey);
-    hydrated[field] =
+    const value =
       content === undefined
-        ? expiredValue(ref, preview, policy)
+        ? undefined
         : ref.kind === "string"
           ? content
-          : parseJsonOr(content, () => expiredValue(ref, preview, policy));
+          : parseJsonOr(content, () => undefined);
+    lost ||= value === undefined;
+    hydrated[field] = value === undefined ? expiredValue(ref, preview, policy) : value;
   }
-  return hydrated as OrchestrationV2TurnItem;
+  return { item: hydrated as OrchestrationV2TurnItem, lost };
 }
 
 /** Replaces `fields` with their expiry notice, as hydration shows a lost body, and drops their refs. */
-function expireTurnItem(
+export function expireTurnItem(
   item: OrchestrationV2TurnItem,
   refs: TurnBlobRefs,
   fields: ReadonlySet<string>,
@@ -203,7 +220,7 @@ export interface TurnBlobStoreShape {
   readonly hydrate: (
     item: OrchestrationV2TurnItem,
     refsJson: string,
-  ) => Effect.Effect<OrchestrationV2TurnItem, TurnBlobStoreError>;
+  ) => Effect.Effect<HydratedTurnItem, TurnBlobStoreError>;
   /** Replaces `fields` with their expiry notice and drops their refs. */
   readonly expire: (
     item: OrchestrationV2TurnItem,
@@ -213,16 +230,26 @@ export interface TurnBlobStoreShape {
     { readonly item: OrchestrationV2TurnItem; readonly refsJson: string | null },
     TurnBlobStoreError
   >;
-  /** Whether a blob file of this size exists, for size checks that must not read bodies. */
+  /** Whether this blob reads back whole, as hydration would. */
   readonly contains: (blobKey: string, byteSize: number) => Effect.Effect<boolean>;
-  /** Queues blobs whose last reference row may be gone. Only `sweep` unlinks them. */
+  /**
+   * Queues blobs whose last reference row may be gone, and starts their grace window. Call it in
+   * the transaction that deletes the rows: a sweep that waits for that writer then sees the new
+   * window, and a rollback only queues a file the sweep finds still referenced.
+   */
   readonly release: (blobKeys: ReadonlyArray<string>) => Effect.Effect<void>;
   /**
-   * Unlinks queued blobs no committed reference row names, inside a write transaction of its own,
-   * so no writer can take a reference between the check and the unlink. Inside a transaction it
-   * leaves the queue alone: that transaction's uncommitted deletes would pass the check.
+   * Unlinks queued blobs past their grace window that no committed reference row names, inside a
+   * write transaction of its own, so no writer can take a reference between the check and the
+   * unlink. Inside a transaction it leaves the queue alone: that transaction's uncommitted deletes
+   * would pass the check. A key leaves the queue only once it is referenced again or unlinked.
    */
   readonly sweep: (sql: SqlClient.SqlClient) => Effect.Effect<void>;
+  /**
+   * Unlinks files no committed row names whose last write or release is older than the grace
+   * window, including those a crash or a rolled back write left. Returns how many it removed.
+   */
+  readonly collectOrphans: (sql: SqlClient.SqlClient) => Effect.Effect<number>;
 }
 
 const noStore = (item: OrchestrationV2TurnItem) =>
@@ -244,6 +271,7 @@ export class TurnBlobStore extends Context.Reference<TurnBlobStoreShape>(
       contains: () => Effect.succeed(false),
       release: () => Effect.void,
       sweep: () => Effect.void,
+      collectOrphans: () => Effect.succeed(0),
     }),
   },
 ) {}
@@ -263,9 +291,11 @@ const make = Effect.fn("TurnBlobStore.make")(function* (
     ),
     ttlMs: ttlDays * DAY_MS,
     previewChars: defaultTurnBlobPolicy.previewChars,
+    orphanGraceMs: defaultTurnBlobPolicy.orphanGraceMs,
     ...overrides,
   };
-  const released = new Set<string>();
+  // When each queued key was last released.
+  const released = new Map<string, number>();
   const decodeRefs = (refsJson: string) =>
     decodeTurnBlobRefs(refsJson).pipe(
       Effect.mapError((cause) => new TurnBlobStoreError({ operation: "decode refs", cause })),
@@ -329,19 +359,36 @@ const make = Effect.fn("TurnBlobStore.make")(function* (
       ),
     );
 
-  const removeOne = (blobKey: string) =>
-    blobPath("remove", blobKey).pipe(
-      Effect.flatMap((target) =>
-        fs.remove(target).pipe(
-          Effect.catchIf(
-            (error) => error.reason._tag === "NotFound",
-            () => Effect.void,
-          ),
-          Effect.mapError(failWith("remove", blobKey)),
-        ),
+  const removeFile = (target: string) =>
+    fs.remove(target).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.void,
       ),
-      Effect.catch((error) => Effect.logWarning("Turn blob not removed", { blobKey, error })),
+      Effect.as(true),
+      Effect.catch((error) =>
+        Effect.logWarning("Turn blob not removed", { target, error }).pipe(Effect.as(false)),
+      ),
     );
+
+  /** Unlinks the files of `blobKeys` no committed row names. Run it inside a write transaction. */
+  const removeUnreferenced = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    blobKeys: ReadonlyArray<string>,
+  ) {
+    const referenced = yield* sql<{ readonly blob_key: string }>`
+      SELECT DISTINCT blob_key FROM orchestration_v2_turn_item_blobs
+      WHERE blob_key IN ${sql.in(blobKeys)}
+    `;
+    const stillReferenced = new Set(referenced.map((row) => row.blob_key));
+    const removed = new Set<string>();
+    for (const blobKey of blobKeys) {
+      if (stillReferenced.has(blobKey)) continue;
+      const target = yield* blobPath("remove", blobKey).pipe(Effect.option);
+      if (Option.isSome(target) && (yield* removeFile(target.value))) removed.add(blobKey);
+    }
+    return { stillReferenced, removed };
+  });
 
   return TurnBlobStore.of({
     policy,
@@ -365,35 +412,93 @@ const make = Effect.fn("TurnBlobStore.make")(function* (
     }),
     contains: Effect.fn("TurnBlobStore.contains")(function* (blobKey, byteSize) {
       return yield* blobPath("stat", blobKey).pipe(
-        Effect.flatMap((target) => fs.stat(target)),
-        Effect.map((info) => Number(info.size) === byteSize),
+        Effect.flatMap((target) =>
+          fs
+            .stat(target)
+            .pipe(
+              Effect.flatMap((info) =>
+                Number(info.size) === byteSize ? intact(target, blobKey) : Effect.succeed(false),
+              ),
+            ),
+        ),
         Effect.orElseSucceed(() => false),
       );
     }),
-    release: Effect.fn("TurnBlobStore.release")((blobKeys) =>
-      Effect.sync(() => {
-        for (const blobKey of blobKeys) released.add(blobKey);
-      }),
-    ),
+    release: Effect.fn("TurnBlobStore.release")(function* (blobKeys) {
+      const now = yield* Clock.currentTimeMillis;
+      const nowSeconds = now / 1000;
+      for (const blobKey of blobKeys) {
+        released.set(blobKey, now);
+        // The file's time is the window `collectOrphans` reads, which outlives a restart.
+        yield* blobPath("touch", blobKey).pipe(
+          Effect.flatMap((target) => fs.utimes(target, nowSeconds, nowSeconds)),
+          Effect.ignore,
+        );
+      }
+    }),
     sweep: Effect.fn("TurnBlobStore.sweep")(function* (sql) {
       if (released.size === 0) return;
       if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) return;
-      const blobKeys = [...released];
-      released.clear();
+      const dueKeys = (now: number) =>
+        [...released]
+          .filter(([, releasedAt]) => now - releasedAt >= policy.orphanGraceMs)
+          .map(([blobKey]) => blobKey);
+      if (dueKeys(yield* Clock.currentTimeMillis).length === 0) return;
       yield* sql
         .withTransaction(
           Effect.gen(function* () {
-            const referenced = yield* sql<{ readonly blob_key: string }>`
-              SELECT DISTINCT blob_key FROM orchestration_v2_turn_item_blobs
-              WHERE blob_key IN ${sql.in(blobKeys)}
-            `;
-            const stillReferenced = new Set(referenced.map((row) => row.blob_key));
+            // Read under the write lock: a writer that released a key again has committed by now.
+            const now = yield* Clock.currentTimeMillis;
+            const blobKeys = dueKeys(now);
+            if (blobKeys.length === 0) return;
+            const { stillReferenced, removed } = yield* removeUnreferenced(sql, blobKeys);
             for (const blobKey of blobKeys) {
-              if (!stillReferenced.has(blobKey)) yield* removeOne(blobKey);
+              if (stillReferenced.has(blobKey) || removed.has(blobKey)) released.delete(blobKey);
+              // A failed unlink waits out another window, so a stuck file is not retried each write.
+              else released.set(blobKey, now);
             }
           }),
         )
         .pipe(Effect.catchCause((cause) => Effect.logWarning("Turn blob sweep failed", { cause })));
+    }),
+    collectOrphans: Effect.fn("TurnBlobStore.collectOrphans")(function* (sql) {
+      const cutoff = (yield* Clock.currentTimeMillis) - policy.orphanGraceMs;
+      const entries = yield* fs
+        .readDirectory(directory, { recursive: true })
+        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+      const settled = (target: string) =>
+        fs.stat(target).pipe(
+          Effect.map((info) =>
+            Option.match(info.mtime, {
+              onNone: () => false,
+              onSome: (mtime) => mtime.getTime() <= cutoff,
+            }),
+          ),
+          Effect.orElseSucceed(() => false),
+        );
+      let removed = 0;
+      const candidates: Array<string> = [];
+      for (const entry of entries) {
+        const name = path.basename(entry);
+        const target = path.join(directory, entry);
+        if (name.includes(".blob.tmp.")) {
+          // A temporary file older than the window belongs to a write that never finished.
+          if ((yield* settled(target)) && (yield* removeFile(target))) removed++;
+        } else if (name.endsWith(".blob")) {
+          const blobKey = name.slice(0, -".blob".length);
+          if (BLOB_KEY.test(blobKey) && (yield* settled(target))) candidates.push(blobKey);
+        }
+      }
+      for (let start = 0; start < candidates.length; start += ORPHAN_CHECK_BATCH_SIZE) {
+        const batch = candidates.slice(start, start + ORPHAN_CHECK_BATCH_SIZE);
+        removed += yield* sql.withTransaction(removeUnreferenced(sql, batch)).pipe(
+          Effect.map((result) => result.removed.size),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Turn blob orphan check failed", { cause }).pipe(Effect.as(0)),
+          ),
+        );
+      }
+      return removed;
     }),
   });
 });
@@ -408,6 +513,37 @@ export const layer = Layer.unwrap(
     return layerAt(path.join(config.stateDir, "turn-blobs"));
   }),
 );
+
+/**
+ * Links blob files into another directory, copying where a link cannot cross file systems. A link
+ * keeps the body even after the source store unlinks its own name. A missing source is skipped.
+ */
+export const linkTurnBlobs = Effect.fn("TurnBlobStore.link")(function* (
+  fromDirectory: string,
+  toDirectory: string,
+  blobKeys: ReadonlyArray<string>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  for (const blobKey of blobKeys) {
+    if (!BLOB_KEY.test(blobKey)) continue;
+    const source = blobFile(path, fromDirectory, blobKey);
+    const target = blobFile(path, toDirectory, blobKey);
+    yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+    yield* fs.link(source, target).pipe(
+      Effect.catch((error) =>
+        // Never copy onto an existing name: it may be a link to the source's own file.
+        error.reason._tag === "NotFound" || error.reason._tag === "AlreadyExists"
+          ? Effect.void
+          : fs.copyFile(source, target),
+      ),
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.void,
+      ),
+    );
+  }
+});
 
 /** Copies blob files into another store's directory. A missing or corrupted source is skipped. */
 export const copyTurnBlobs = Effect.fn("TurnBlobStore.copy")(function* (
@@ -438,13 +574,6 @@ export const hasTurnBlobSchema = (sql: SqlClient.SqlClient) =>
       WHERE type = 'table' AND name = 'orchestration_v2_turn_item_blobs'
     ) AS present
   `.pipe(Effect.map((rows) => rows[0]?.present === 1));
-
-/** Hands blobs to `sweep` once the enclosing transaction commits; a rollback keeps them. */
-export const releaseTurnBlobs = (
-  sql: SqlClient.SqlClient,
-  store: TurnBlobStoreShape,
-  blobKeys: ReadonlyArray<string>,
-) => (blobKeys.length === 0 ? Effect.void : sql.afterCommit(store.release(blobKeys)));
 
 /**
  * Points the reference rows of one item at its current blobs, and releases blobs it no longer
@@ -488,9 +617,5 @@ export const recordTurnItemBlobs = Effect.fnUntraced(function* (
         updated_at = excluded.updated_at
     `;
   }
-  yield* releaseTurnBlobs(
-    sql,
-    store,
-    stale.map((row) => row.blob_key),
-  );
+  if (stale.length > 0) yield* store.release(stale.map((row) => row.blob_key));
 });

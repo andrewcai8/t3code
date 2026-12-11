@@ -111,6 +111,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
+import type * as SqlError from "effect/sql/SqlError";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import { isSameOrInsideProjectPath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
@@ -2656,17 +2657,22 @@ export const storedTurnItem = Effect.fnUntraced(function* (
   };
 });
 
-/** Whether a turn item row stores exactly `item`. */
+/** Whether a turn item row reads back as exactly `item`. */
 export const storedTurnItemMatches = Effect.fnUntraced(function* (
   row: TurnItemRow,
   item: OrchestrationV2TurnItem,
   turnBlobs: TurnBlobStore.TurnBlobStoreShape,
 ) {
+  const expectedJson = yield* encodeTurnItemPayload(item);
+  const refsJson = row.blob_refs_json;
   // Rows from before turn blobs, and rows whose bodies expired, hold the whole item inline.
-  if (row.blob_refs_json === null) return row.payload_json === (yield* encodeTurnItemPayload(item));
-  // Blob keys are digests of the bodies, so equal refs mean equal bodies.
-  const stored = yield* storedTurnItem(item, turnBlobs);
-  return row.payload_json === stored.payloadJson && row.blob_refs_json === stored.refsJson;
+  if (refsJson === null) return row.payload_json === expectedJson;
+  // Compare what the row reads back as, not how this policy would store `item`: the threshold,
+  // the ref format, or a lost file can differ between the read and this write.
+  const stored = yield* decodeTurnItemPayload(row.payload_json).pipe(
+    Effect.flatMap((compact) => turnBlobs.hydrate(compact, refsJson)),
+  );
+  return (yield* encodeTurnItemPayload(stored.item)) === expectedJson;
 });
 
 type ProjectionStoreServices = SqlClient.SqlClient | Digest.Digest;
@@ -2677,20 +2683,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const sql = yield* SqlClient.SqlClient;
     const digests = yield* Digest.Digest;
     const turnBlobs = yield* TurnBlobStore.TurnBlobStore;
+    const hydrateTurnItemRow = (row: TurnItemRow) =>
+      Effect.flatMap(decodeTurnItemPayload(row.payload_json), (item) =>
+        row.blob_refs_json === null
+          ? Effect.succeed({ item, lost: false })
+          : turnBlobs.hydrate(item, row.blob_refs_json),
+      );
     // Every stored item decodes here, so no reader sees a preview where a body was offloaded.
     const decodeTurnItem = (
       row: TurnItemRow,
     ): Effect.Effect<
       OrchestrationV2TurnItem,
-      Schema.SchemaError | TurnBlobStore.TurnBlobStoreError
-    > => {
-      const refsJson = row.blob_refs_json;
-      return refsJson === null
-        ? decodeTurnItemPayload(row.payload_json)
-        : Effect.flatMap(decodeTurnItemPayload(row.payload_json), (item) =>
-            turnBlobs.hydrate(item, refsJson),
-          );
-    };
+      Schema.SchemaError | SqlError.SqlError | TurnBlobStore.TurnBlobStoreError
+    > =>
+      Effect.flatMap(hydrateTurnItemRow(row), (read) => {
+        if (!read.lost) return Effect.succeed(read.item);
+        // A write or expiry that committed after this row was read may have released its file.
+        return sql<TurnItemRow>`
+          SELECT payload_json, blob_refs_json FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = ${read.item.id}
+        `.pipe(
+          Effect.flatMap(([current]) =>
+            current === undefined ||
+            (current.payload_json === row.payload_json &&
+              current.blob_refs_json === row.blob_refs_json)
+              ? Effect.succeed(read.item)
+              : Effect.map(hydrateTurnItemRow(current), (reread) => reread.item),
+          ),
+        );
+      });
     const decodeTurnItemRows = (threadId: ThreadId) => (rows: ReadonlyArray<TurnItemRow>) =>
       Effect.forEach(rows, decodeTurnItem).pipe(
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
@@ -8280,17 +8301,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             END
           FROM measured WHERE output_ref IS NOT NULL
         `;
-        const counted = yield* Effect.forEach(
-          rows,
-          (row) =>
-            row.blob_key === null
-              ? Effect.succeed(row.text_bytes)
-              : turnBlobs
-                  .contains(row.blob_key, row.byte_size)
-                  .pipe(Effect.map((present) => (present ? row.blob_text_bytes : row.text_bytes))),
-          { concurrency: 8 },
+        // Rows often share a body, and each check reads the whole file to verify its digest.
+        const blobs = new Map(
+          rows.flatMap((row) =>
+            row.blob_key === null ? [] : [[row.blob_key, row.byte_size] as const],
+          ),
         );
-        return counted.reduce((sum, bytes) => sum + bytes, 0);
+        const readable = new Set(
+          (yield* Effect.forEach(
+            blobs,
+            ([blobKey, byteSize]) =>
+              Effect.map(turnBlobs.contains(blobKey, byteSize), (whole) =>
+                whole ? blobKey : null,
+              ),
+            { concurrency: 8 },
+          )).filter((blobKey) => blobKey !== null),
+        );
+        return rows.reduce(
+          (sum, row) =>
+            sum +
+            (row.blob_key !== null && readable.has(row.blob_key)
+              ? row.blob_text_bytes
+              : row.text_bytes),
+          0,
+        );
       },
       (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
     );

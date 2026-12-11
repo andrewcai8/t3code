@@ -145,7 +145,7 @@ it.effect("moves every heavy body out and reads each item type back whole", () =
         assert.strictEqual(compact.type, item.type);
         assert.strictEqual(compact.status, item.status);
         yield* store.write(offloaded.blobs);
-        assert.deepEqual(yield* store.hydrate(compact, offloaded.refsJson!), item);
+        assert.deepEqual(yield* store.hydrate(compact, offloaded.refsJson!), { item, lost: false });
       }
     }),
   ),
@@ -222,17 +222,18 @@ it.effect(
         for (const file of yield* blobFiles(directory)) {
           if (!tornFiles.includes(file)) yield* corruptInPlace(path.join(directory, file));
         }
-        const corrupted = yield* store.hydrate(
+        const { item: corrupted, lost } = yield* store.hydrate(
           roundTrip(encode(subagentStored.item)),
           subagentStored.refsJson!,
         );
+        assert.isTrue(lost);
         assert.strictEqual(corrupted.type, "subagent");
         if (corrupted.type !== "subagent") return;
         for (const value of [corrupted.prompt, corrupted.result]) {
           assert.match(String(value), /\[Output expired after 7 days \(\d+ bytes\)\]$/);
         }
 
-        const expiredCommand = yield* store.hydrate(
+        const { item: expiredCommand } = yield* store.hydrate(
           roundTrip(encode(commandStored.item)),
           commandStored.refsJson!,
         );
@@ -243,7 +244,7 @@ it.effect(
           `${heavy("output").slice(0, policy.previewChars)}\n\n[Output expired after 7 days (${Buffer.byteLength(heavy("output"))} bytes)]`,
         );
 
-        const expiredTool = yield* store.hydrate(
+        const { item: expiredTool } = yield* store.hydrate(
           roundTrip(encode(toolStored.item)),
           toolStored.refsJson!,
         );
@@ -289,7 +290,7 @@ it.effect("unlinks a released blob only after no committed row names it", () =>
       yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* sql`DELETE FROM orchestration_v2_turn_item_blobs`;
-          yield* TurnBlobStore.releaseTurnBlobs(sql, store, [blobKey]);
+          yield* store.release([blobKey]);
         }),
       );
       yield* TestClock.adjust(policy.orphanGraceMs);

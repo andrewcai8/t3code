@@ -244,8 +244,12 @@ const memberIsVisible = (sql: SqlClient.SqlClient) => sql`
 // One read transaction keeps the copy, and its legacy-thread guard, consistent with concurrent
 // server writes. The server imports V1 threads at boot, and the copy keeps only threads with V2
 // rows, so unimported ones would vanish silently (see LegacyV1ThreadImporter.pendingThreadCount).
-const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (sourcePath: string) {
+const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
+  sourcePath: string,
+  blobStaging: string,
+) {
   const sql = yield* SqlClient.SqlClient;
+  const path = yield* Path.Path;
   yield* sql`ATTACH DATABASE ${`${NodeURL.pathToFileURL(sourcePath).href}?mode=ro`} AS src`;
 
   yield* sql.withTransaction(
@@ -317,6 +321,26 @@ const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (sourcePath:
             SELECT COALESCE(json_extract(member.payload_json, '$.lineage.rootThreadId'), member.thread_id)
             FROM src.orchestration_v2_projection_threads member
             WHERE ${memberIsVisible(sql)})`;
+      }
+      // A server unlinks a body shortly after the last row naming it changes, and the copy below
+      // can take longer than that, so link the files this snapshot names first.
+      if (tables.some((table) => table.name === "orchestration_v2_turn_item_blobs")) {
+        const blobs = filtered
+          ? yield* sql<{ readonly blob_key: string }>`
+              SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs
+              WHERE thread_id IN (SELECT thread_id FROM copied_threads)`
+          : yield* sql<{ readonly blob_key: string }>`
+              SELECT DISTINCT blob_key FROM src.orchestration_v2_turn_item_blobs`;
+        yield* TurnBlobStore.linkTurnBlobs(
+          path.join(path.dirname(sourcePath), "turn-blobs"),
+          blobStaging,
+          blobs.map((row) => row.blob_key),
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new MigrateDevDbPhaseError({ phase: "blobs", databasePath: blobStaging, cause }),
+          ),
+        );
       }
       for (const { name } of tables) {
         if (cleared.has(name) || virtualTables.includes(name)) continue;
@@ -647,6 +671,7 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   const stateDir = path.join(baseDir, "userdata");
   const databasePath = path.join(stateDir, "statev2.sqlite");
   const snapshotPath = `${databasePath}.migrate-dev-db-tmp`;
+  const blobStaging = path.join(stateDir, "turn-blobs.migrate-dev-db-tmp");
   const lockPath = path.join(stateDir, "migrate-dev-db-lock.sqlite");
 
   if (!(yield* fs.exists(sourcePath))) {
@@ -699,9 +724,12 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
       );
 
   yield* removeDatabaseFiles(snapshotPath);
+  const removeBlobStaging = fs.remove(blobStaging, { recursive: true }).pipe(Effect.ignore);
+  yield* removeBlobStaging;
+  yield* Effect.addFinalizer(() => removeBlobStaging);
   const { executedMigrations, pruned } = yield* Effect.gen(function* () {
     yield* Console.log(`Copying visible threads from ${sourcePath} (read-only)...`);
-    yield* copySourceSlice(sourcePath).pipe(
+    yield* copySourceSlice(sourcePath, blobStaging).pipe(
       Effect.provide(NodeSqliteClient.layer({ filename: snapshotPath })),
       Effect.catchTags({
         SqlError: (cause) =>
@@ -767,7 +795,7 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
     const rows = yield* sql<{ blob_key: string }>`
       SELECT DISTINCT blob_key FROM orchestration_v2_turn_item_blobs`;
     const copied = yield* TurnBlobStore.copyTurnBlobs(
-      path.join(path.dirname(sourcePath), "turn-blobs"),
+      blobStaging,
       path.join(stateDir, "turn-blobs"),
       rows.map((row) => row.blob_key),
     );

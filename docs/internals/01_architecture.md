@@ -44,10 +44,13 @@ on recovery rather than replayed.
 
 Turn blob files are the one exception to keeping I/O out of the transaction. Large turn item bodies
 live in content-addressed files under `turn-blobs/`, written inside the projection transaction before
-the row that names them. Unlinking waits for the commit, since a rollback restores the reference: the
-transaction queues the file with `afterCommit`, and a sweep unlinks it in a write transaction of its
-own once no committed reference row names it. That write lock keeps a new reference from racing the
-unlink. Expiry writes the expiry notice into `payload_json`, so an expired item never reads a file
+the row that names them. A file outlives the last row naming it by a grace window, because a WAL reader
+or a `migrate-dev-db` snapshot can still hold the old row. The transaction that drops a reference
+queues the file and refreshes its modification time. A sweep unlinks it after the window, in a write
+transaction of its own, only if no committed reference row names it. That write lock keeps a new
+reference from racing the unlink, and a rollback leaves the file referenced. Each maintenance pass
+also unlinks unreferenced files older than the window, which catches what a crash or a failed write
+left. Expiry writes the expiry notice into `payload_json`, so an expired item never reads a file
 another item still holds. SQL on `payload_json` sees only a preview of offloaded bodies. Read items
 through [ProjectionStore](../../apps/server/src/orchestration-v2/ProjectionStore.ts), which restores
 them.

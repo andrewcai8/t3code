@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import type * as Statement from "effect/sql/Statement";
 
 import {
   EVENT_LOG_PRUNE_MARK,
@@ -36,6 +37,8 @@ export interface ProjectionMaintenanceV2Shape {
       readonly purgedRowCount: number;
       readonly offloadedTurnItemCount: number;
       readonly expiredTurnBlobCount: number;
+      /** Blob files no row named, which a crash, a failed write, or a lost sweep left behind. */
+      readonly orphanTurnBlobCount: number;
       readonly reclaimableBytes: number;
     },
     ProjectionMaintenanceError
@@ -495,11 +498,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                       AND ${stillDeleted}
                     RETURNING blob_key
                   `;
-                  yield* TurnBlobStore.releaseTurnBlobs(
-                    sql,
-                    turnBlobs,
-                    released.map((row) => row.blob_key),
-                  );
+                  yield* turnBlobs.release(released.map((row) => row.blob_key));
                   return released;
                 }),
               )
@@ -666,28 +665,45 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     });
 
     // A pinned thread or a live run keeps every body it shows, including what it shows from the
-    // sources of its run forks and pending merge-backs, as purgeableThreads walks them.
-    const retainedThreadIds = sql`
-      WITH RECURSIVE retained(thread_id) AS (
-        SELECT thread_id FROM orchestration_v2_projection_threads
+    // sources of its run forks and pending merge-backs, as purgeableThreads walks them. A run fork
+    // shows its source only through the run it forked at, so that source is kept through that
+    // run's ordinal; a NULL bound keeps the whole thread.
+    const retainedThreads = sql`
+      retained(thread_id, through_ordinal) AS (
+        SELECT thread_id, NULL FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL AND json_extract(payload_json, '$.pinnedAt') IS NOT NULL
         UNION
-        SELECT thread_id FROM orchestration_v2_projection_runs
+        SELECT thread_id, NULL FROM orchestration_v2_projection_runs
         WHERE status IN ('preparing', 'starting', 'running', 'waiting')
         UNION
-        SELECT transfer.source_thread_id
+        SELECT transfer.source_thread_id, NULL
         FROM retained
         JOIN orchestration_v2_projection_context_transfers AS transfer
           ON transfer.target_thread_id = retained.thread_id
         WHERE transfer.type = 'merge_back' AND transfer.status = 'pending'
         UNION
-        SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId')
+        SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId'), fork_run.ordinal
         FROM retained
         JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = retained.thread_id
+        LEFT JOIN orchestration_v2_projection_runs AS fork_run
+          ON fork_run.run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')
         WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
       )
-      SELECT thread_id FROM retained WHERE thread_id IS NOT NULL
     `;
+    // Rows without a run, or whose run is gone, stay with any retained thread.
+    const isExpirable = (blob: Statement.Fragment) => sql`NOT EXISTS (
+      SELECT 1 FROM retained
+      WHERE retained.thread_id = ${blob}.thread_id
+        AND (
+          retained.through_ordinal IS NULL
+          OR COALESCE((
+            SELECT run.ordinal
+            FROM orchestration_v2_projection_turn_items AS item
+            JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+            WHERE item.turn_item_id = ${blob}.turn_item_id
+          ), 0) <= retained.through_ordinal
+        )
+    )`;
     // An expired field becomes its expiry notice inside payload_json, so no read reaches a file
     // that another item may still hold under the same content key.
     const expireTurnBlobs = Effect.fnUntraced(function* (
@@ -707,8 +723,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           readonly updated_at: string;
           readonly expirable: number;
         }>`
-          SELECT blob.rowid AS row_id, blob.updated_at,
-            blob.thread_id NOT IN (${retainedThreadIds}) AS expirable
+          WITH RECURSIVE ${retainedThreads}
+          SELECT blob.rowid AS row_id, blob.updated_at, ${isExpirable(sql`blob`)} AS expirable
           FROM orchestration_v2_turn_item_blobs AS blob
             INDEXED BY orchestration_v2_turn_item_blobs_updated_at_idx
           WHERE blob.updated_at < ${cutoff}
@@ -728,10 +744,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   readonly field_name: string;
                   readonly blob_key: string;
                 }>`
+                  WITH RECURSIVE ${retainedThreads}
                   DELETE FROM orchestration_v2_turn_item_blobs AS blob
                   WHERE blob.rowid IN ${sql.in(candidates)}
                     AND blob.updated_at < ${cutoff}
-                    AND blob.thread_id NOT IN (${retainedThreadIds})
+                    AND ${isExpirable(sql`blob`)}
                   RETURNING turn_item_id, field_name, blob_key
                 `;
                 const fieldsByItem = Map.groupBy(released, (row) => row.turn_item_id);
@@ -771,11 +788,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                     WHERE turn_item_id = ${row.turn_item_id}
                   `;
                 }
-                yield* TurnBlobStore.releaseTurnBlobs(
-                  sql,
-                  turnBlobs,
-                  released.map((row) => row.blob_key),
-                );
+                yield* turnBlobs.release(released.map((row) => row.blob_key));
                 return released.length;
               }),
             )
@@ -843,6 +856,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           blobPolicy === undefined ? 0 : yield* backfillTurnBlobs(blobPolicy, now, betweenPages);
         const expiredTurnBlobCount =
           blobPolicy === undefined ? 0 : yield* expireTurnBlobs(blobPolicy, now, betweenPages);
+        const orphanTurnBlobCount =
+          blobPolicy === undefined ? 0 : yield* turnBlobs.collectOrphans(sql);
 
         const receiptRowId = bounds[0]?.receipt_row_id ?? 0;
         const legacyReceiptsThrough = read(LEGACY_RECEIPTS_THROUGH)?.last_sequence;
@@ -867,6 +882,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           purgedRowCount,
           offloadedTurnItemCount,
           expiredTurnBlobCount,
+          orphanTurnBlobCount,
           reclaimableBytes,
         };
       },
