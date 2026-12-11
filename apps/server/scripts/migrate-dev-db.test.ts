@@ -752,7 +752,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
           (entry) => entry.endsWith(".blob"),
         );
         const subdirA = path.dirname(fileA!);
-        const stagingRoot = path.join(destDir, "userdata", "turn-blobs.migrating");
+        const stagingRoot = path.join(destDir, "userdata", "turn-blobs.migrate-dev-db-tmp");
         const stagingSubdirA = path.join(stagingRoot, subdirA);
 
         // Case 1: Undeletable stale file left in staging before startup fails with blobs error.
