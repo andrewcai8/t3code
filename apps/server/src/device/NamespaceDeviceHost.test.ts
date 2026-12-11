@@ -170,6 +170,7 @@ const startHub = Effect.acquireRelease(
           simulators: ReadonlyArray<HubSimulator>;
           onReadyz?: (() => Promise<void>) | undefined;
           onBoot?: (() => Promise<void>) | undefined;
+          onShutdown?: (() => Promise<void>) | undefined;
           onDevices?:
             | (() => Promise<{
                 readonly status?: number;
@@ -184,6 +185,7 @@ const startHub = Effect.acquireRelease(
           simulators: ReadonlyArray<HubSimulator>;
           onReadyz?: (() => Promise<void>) | undefined;
           onBoot?: (() => Promise<void>) | undefined;
+          onShutdown?: (() => Promise<void>) | undefined;
           onDevices?:
             | (() => Promise<{
                 readonly status?: number;
@@ -245,6 +247,7 @@ const startHub = Effect.acquireRelease(
             state.simulators = state.simulators.map((simulator) =>
               simulator.id === udid ? { ...simulator, booted: false } : simulator,
             );
+            if (state.onShutdown) await state.onShutdown();
             return json({ ok: true });
           }
           if (url.pathname.startsWith("/vendor/serve-sim/grid/api/")) return json({ ok: true });
@@ -1577,5 +1580,138 @@ describe("Namespace device host", () => {
         Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
       ),
     ),
+  );
+
+  it.live(
+    "ignores a late shutdown response after the simulator was reopened and confirmed running",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        hub.state.simulators = [
+          { id: RUNNING, name: "iPhone 17", version: "iOS 27.2", booted: true },
+        ];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        yield* service.open({
+          threadId: ThreadId.make("thread-x-initial"),
+          hostId: host.id,
+          deviceId: "ns:tkbgdh6fp4seo",
+          platform: "ios",
+        });
+
+        const shutdownApplied = Promise.withResolvers<void>();
+        const releaseShutdown = Promise.withResolvers<void>();
+        hub.state.onShutdown = async () => {
+          shutdownApplied.resolve();
+          await releaseShutdown.promise;
+        };
+
+        const shutdownFiber = yield* Effect.forkChild(
+          service.shutdown({
+            hostId: host.id,
+            deviceId: `ns:tkbgdh6fp4seo:${RUNNING}`,
+            platform: "ios",
+          }),
+        );
+        yield* Effect.promise(() => shutdownApplied.promise);
+        hub.state.onShutdown = undefined;
+
+        // Healthy GET observes X stopped; second thread reopens X; healthy GET confirms X running.
+        const stoppedState = yield* service.list;
+        expect(
+          stoppedState.devices.find((device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`)
+            ?.booted,
+        ).toBe(false);
+
+        const reopened = yield* service.open({
+          threadId: ThreadId.make("thread-x-reopened"),
+          hostId: host.id,
+          deviceId: `ns:tkbgdh6fp4seo:${RUNNING}`,
+          platform: "ios",
+        });
+        expect(reopened.deviceId).toBe(`ns:tkbgdh6fp4seo:${RUNNING}`);
+
+        const runningState = yield* service.list;
+        expect(
+          runningState.devices.find((device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`)
+            ?.booted,
+        ).toBe(true);
+
+        // Switch hub listings to HTTP 503 and release the stale shutdown response.
+        hub.state.onDevices = async () => ({ status: 503 });
+        releaseShutdown.resolve();
+        yield* Fiber.join(shutdownFiber);
+
+        const during503 = yield* service.list;
+        expect(
+          during503.devices.find((device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`)?.booted,
+        ).toBe(true);
+        expect(during503.sessions.map((session) => session.threadId)).toContain(
+          ThreadId.make("thread-x-reopened"),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
+  );
+
+  it.live(
+    "keeps a confirmed shutdown acknowledgement even if nsc list transiently fails mid-shutdown",
+    () =>
+      Effect.gen(function* () {
+        const { hub, world, host } = yield* namespaceFixture();
+        world.macs = [{ ...verifyMac }];
+        hub.state.simulators = [
+          { id: RUNNING, name: "iPhone 17", version: "iOS 27.2", booted: true },
+        ];
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+
+        yield* service.open({
+          threadId: ThreadId.make("thread-x-nsc-fail"),
+          hostId: host.id,
+          deviceId: "ns:tkbgdh6fp4seo",
+          platform: "ios",
+        });
+
+        const shutdownApplied = Promise.withResolvers<void>();
+        const releaseShutdown = Promise.withResolvers<void>();
+        hub.state.onShutdown = async () => {
+          shutdownApplied.resolve();
+          await releaseShutdown.promise;
+        };
+
+        const shutdownFiber = yield* Effect.forkChild(
+          service.shutdown({
+            hostId: host.id,
+            deviceId: `ns:tkbgdh6fp4seo:${RUNNING}`,
+            platform: "ios",
+          }),
+        );
+        yield* Effect.promise(() => shutdownApplied.promise);
+        hub.state.onShutdown = undefined;
+
+        // Fail one `nsc list` (clears `ready`), restore discovery, switch hub GETs to 503,
+        // and release the successful shutdown response.
+        world.signedIn = false;
+        yield* service.list;
+        world.signedIn = true;
+        hub.state.onDevices = async () => ({ status: 503 });
+
+        releaseShutdown.resolve();
+        yield* Fiber.join(shutdownFiber);
+
+        const during503 = yield* service.list;
+        expect(
+          during503.devices.find((device) => device.id === `ns:tkbgdh6fp4seo:${RUNNING}`)?.booted,
+        ).toBe(false);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(services, ServerSettings.layerTest({ enableDeviceSupport: true })),
+        ),
+      ),
   );
 });
