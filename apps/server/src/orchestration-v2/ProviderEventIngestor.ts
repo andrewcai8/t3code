@@ -628,32 +628,51 @@ export const layer: Layer.Layer<
               ];
             }
             case "thread_model_selection.updated": {
-              const { instanceId, changes } = input.event;
+              const { instanceId, model, changes } = input.event;
               const thread = yield* projections.getThread(input.event.threadId).pipe(
                 Effect.catchTags({
                   ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
                 }),
               );
               const current = thread?.modelSelection;
-              if (thread === null || current?.instanceId !== instanceId || !current.options) {
+              if (
+                thread === null ||
+                current?.instanceId !== instanceId ||
+                (model !== undefined && current.model !== model)
+              ) {
                 return [];
               }
+              const held = current.options ?? [];
               let changed = false;
-              const options = current.options.map((option) => {
+              const options = held.map((option) => {
                 const change = changes.find(
-                  (candidate) => candidate.id === option.id && candidate.from === option.value,
+                  (candidate) =>
+                    candidate.from !== undefined &&
+                    candidate.id === option.id &&
+                    candidate.from === option.value,
                 );
                 if (change === undefined) return option;
                 changed = true;
                 return { ...option, value: change.to };
               });
-              if (!changed) return [];
+              const seenIds = new Set(held.map((option) => option.id));
+              const added: Array<{ readonly id: string; readonly value: string }> = [];
+              for (const change of changes) {
+                if (change.from !== undefined || seenIds.has(change.id)) continue;
+                seenIds.add(change.id);
+                added.push({ id: change.id, value: change.to });
+              }
+              if (!changed && added.length === 0) return [];
               const now = yield* DateTime.now;
               return [
                 yield* makeDomainEvent(input, {
                   type: "thread.model-selection-updated",
                   threadId: thread.id,
-                  payload: { ...thread, modelSelection: { ...current, options }, updatedAt: now },
+                  payload: {
+                    ...thread,
+                    modelSelection: { ...current, options: [...options, ...added] },
+                    updatedAt: now,
+                  },
                   occurredAt: now,
                 }),
               ];

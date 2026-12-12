@@ -675,7 +675,7 @@ function codexReplayPreamble(input: {
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
   readonly prompt: string;
-  readonly sentPrompt?: string;
+  readonly sentPrompt?: string | null;
   readonly effort?: string;
   readonly interactionMode?: "plan" | "default";
   readonly turnPolicy?: Pick<
@@ -781,7 +781,10 @@ function codexReplayPreamble(input: {
         method: "turn/start",
         params: {
           threadId: input.nativeThreadId,
-          input: [{ type: "text", text: input.sentPrompt ?? input.prompt }],
+          input:
+            input.sentPrompt === null
+              ? []
+              : [{ type: "text", text: input.sentPrompt ?? input.prompt }],
           cwd: "/workspace",
           model: "gpt-5.4",
           approvalPolicy: "never",
@@ -1453,7 +1456,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   });
 
   const makeCodexReplayHarness = (
-    transcript: CodexReplay.CodexAppServerReplayTranscript,
+    transcript: CodexReplay.CodexAppServerReplayTranscript & {
+      readonly includesConfigReads?: boolean;
+    },
     onEvent: (event: ProviderAdapter.ProviderAdapterV2Event) => Effect.Effect<unknown> = () =>
       Effect.void,
     onRequest: (method: string, params: unknown) => Effect.Effect<void> = () => Effect.void,
@@ -1476,7 +1481,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         [];
       const commandStopWatchers: Array<PortScanner.AgentCommandStopWatcher> = [];
       const driver = yield* CodexReplay.makeReplayDriver(
-        withConfigReads(transcript),
+        transcript.includesConfigReads ? transcript : withConfigReads(transcript),
         beforeEmitInbound === undefined ? {} : { beforeEmitInbound },
       );
       const clientFactory: CodexAdapterV2.CodexAppServerClientFactoryShape = {
@@ -1559,7 +1564,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       });
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const firstTerminal = yield* Deferred.make<void>();
-      yield* runtime.events.pipe(
+      const eventsFiber = yield* runtime.events.pipe(
         Stream.runForEach((event) =>
           Effect.sync(() => {
             events.push(event);
@@ -1607,6 +1612,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         subagentUpdates,
         hasPendingBackgroundWork,
         firstTerminal: Deferred.await(firstTerminal),
+        eventsExit: Fiber.await(eventsFiber),
         until: changes.until,
         awaitTerminal: (count: number) => changes.until(() => terminalEvents().length >= count),
       };
@@ -4773,20 +4779,21 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  const exchange = (
+    id: number,
+    method: string,
+    params: unknown,
+    result: unknown,
+  ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+    { type: "expect_outbound", label: method, frame: { id, method, params } },
+    { type: "emit_inbound", label: method, frame: { id, result } },
+  ];
+
   // regression: a thread loaded without its effort ignored a higher turn/start effort
   it.effect("resumes and forks a thread at the selected reasoning effort", () =>
     Effect.gen(function* () {
       const nativeThreadId = "effort-source";
       const config = { ...CodexAdapterV2.CODEX_THREAD_CONFIG, model_reasoning_effort: "high" };
-      const exchange = (
-        id: number,
-        method: string,
-        params: unknown,
-        result: unknown,
-      ): Array<CodexReplay.CodexAppServerReplayEntry> => [
-        { type: "expect_outbound", label: method, frame: { id, method, params } },
-        { type: "emit_inbound", label: method, frame: { id, result } },
-      ];
       const transcript = makeCodexReplayTranscript({
         scenario: "codex-load-effort",
         entries: [
@@ -4842,6 +4849,772 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection,
       });
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  const unsupportedEffort =
+    "Unsupported value: 'disabled' is not supported with the 'gpt-5.4' model. Supported values are: 'none', 'low', 'medium', 'high', 'xhigh', and 'max'.";
+  const effortError = {
+    message: `unexpected status 400 Bad Request: ${encodeUnknownJson({
+      error: {
+        message: unsupportedEffort,
+        type: "invalid_request_error",
+        param: "reasoning.effort",
+        code: "unsupported_value",
+      },
+    })}, url: https://api.openai.com/v1/responses`,
+    codexErrorInfo: "badRequest",
+  };
+
+  it("recognizes an unsupported reasoning effort and picks the nearest supported one", () => {
+    const rejected = {
+      rejectedValue: "disabled",
+      supportedValues: ["none", "low", "medium", "high", "xhigh", "max"],
+    };
+    const parse = CodexAdapterV2.parseCodexUnsupportedReasoningEffort;
+    assert.deepEqual(parse(effortError.message), rejected);
+    assert.deepEqual(
+      parse(`${unsupportedEffort} (param: reasoning.effort, code: unsupported_value)`),
+      rejected,
+    );
+    assert.isUndefined(parse(effortError.message.replace("reasoning.effort", "service_tier")));
+    assert.isUndefined(parse(effortError.message.replace("unsupported_value", "invalid_value")));
+    const select = CodexAdapterV2.selectCodexFallbackReasoningEffort;
+    const model = {
+      slug: "gpt-test",
+      name: "Test",
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning",
+            type: "select",
+            options: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+        ],
+      },
+    } satisfies ServerProviderModel;
+    const stepDown = (targetEffort: string, from: string | undefined) => ({
+      kind: "stepDown" as const,
+      targetEffort,
+      from,
+    });
+    assert.deepEqual(
+      select({ selectedEffort: "persistent", rejected, model }),
+      stepDown("xhigh", "persistent"),
+    );
+    assert.deepEqual(
+      select({
+        selectedEffort: "persistent",
+        rejected: { rejectedValue: "disabled", supportedValues: ["low", "medium"] },
+        model,
+      }),
+      stepDown("medium", "persistent"),
+    );
+    assert.deepEqual(
+      select({ selectedEffort: undefined, rejected, model: undefined }),
+      stepDown("max", undefined),
+    );
+    const onlyRejected = (selectedEffort: string, supportedValues: ReadonlyArray<string>) =>
+      select({
+        selectedEffort,
+        rejected: { rejectedValue: selectedEffort, supportedValues },
+        model: undefined,
+      });
+    assert.deepEqual(onlyRejected("max", ["high", "xhigh"]), stepDown("xhigh", "max"));
+    assert.deepEqual(onlyRejected("low", ["medium", "high"]), stepDown("medium", "low"));
+    assert.deepEqual(onlyRejected("max", ["turbo"]), stepDown("turbo", "max"));
+    assert.deepEqual(select({ selectedEffort: "max", rejected, model: undefined }), {
+      kind: "stalePin",
+      targetEffort: "max",
+    });
+    assert.isUndefined(select({ selectedEffort: "ultra", rejected, model }));
+  });
+
+  it.effect.each([
+    "step down",
+    "inherited effort",
+    "additionalDetails",
+    "rerouted",
+    "stale pin",
+    "unrecorded prompt",
+    "capacity after fallback",
+    "second rejection",
+    "resume error",
+    "mcp resume after reload error",
+    "disabled mcp config error",
+    "unsubscribe timeout",
+    "stop before retry",
+    "stop timeout",
+  ] as const)(
+    "reloads the thread and retries once when Codex rejects its reasoning effort (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "effort-thread";
+        const prompt = "Continue the task.";
+        const effort =
+          scenario === "stale pin"
+            ? "max"
+            : scenario === "inherited effort"
+              ? undefined
+              : "persistent";
+        const firstTurnError =
+          scenario === "additionalDetails"
+            ? {
+                message:
+                  '{"error":{"message":"Unsupported value: \'disabled\' is not supported.","param":"reasoning.effort","code":"unsupported_value"}}',
+                additionalDetails: effortError.message,
+              }
+            : effortError;
+        const entries = withConfigReadBeforeTurnStart(
+          codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: "first",
+            prompt,
+            ...(effort === undefined ? {} : { effort }),
+          }),
+        );
+        const complete = (
+          id: string,
+          status: "failed" | "completed" | "interrupted",
+          errorOverride?: Record<string, unknown>,
+        ): CodexReplay.CodexAppServerReplayEntry => ({
+          type: "emit_inbound",
+          frame: {
+            method: "turn/completed",
+            params: {
+              threadId: nativeThreadId,
+              turn: {
+                ...makeCodexReplayTurn({ id, status }),
+                ...(status === "failed" && scenario !== "stale pin"
+                  ? { error: errorOverride ?? (id === "first" ? firstTurnError : effortError) }
+                  : {}),
+              },
+            },
+          },
+        });
+        if (
+          scenario !== "unrecorded prompt" &&
+          scenario !== "capacity after fallback" &&
+          scenario !== "second rejection" &&
+          scenario !== "stop before retry" &&
+          scenario !== "stop timeout"
+        ) {
+          entries.push({
+            type: "emit_inbound",
+            frame: {
+              method: "item/completed",
+              params: {
+                threadId: nativeThreadId,
+                turnId: "first",
+                item: {
+                  type: "userMessage",
+                  id: "prompt",
+                  content: [{ type: "text", text: prompt, text_elements: [] }],
+                },
+              },
+            },
+          });
+        }
+        if (scenario === "stale pin") {
+          entries.push({
+            type: "emit_inbound",
+            frame: {
+              method: "error",
+              params: {
+                threadId: nativeThreadId,
+                turnId: "first",
+                willRetry: false,
+                error: effortError,
+              },
+            },
+          });
+        }
+        if (scenario === "rerouted") {
+          entries.push({
+            type: "emit_inbound",
+            frame: {
+              method: "model/rerouted",
+              params: {
+                threadId: nativeThreadId,
+                turnId: "first",
+                fromModel: CODEX_TEST_MODEL_SELECTION.model,
+                toModel: "gpt-6-luna",
+                reason: "highRiskCyberActivity",
+              },
+            },
+          });
+        }
+        entries.push(complete("first", "failed"));
+        const reload = (
+          id: number,
+          nativeTurnId: string,
+          sentPrompt: string | null,
+          options: { readonly failResume?: boolean; readonly alreadyUnloaded?: boolean } = {},
+        ) => {
+          entries.push(
+            ...exchange(
+              id,
+              "config/read",
+              { cwd: "/workspace", includeLayers: false },
+              { config: {}, origins: {} },
+            ),
+            ...exchange(
+              id + 1,
+              "thread/unsubscribe",
+              { threadId: nativeThreadId },
+              { status: options.alreadyUnloaded ? "notLoaded" : "unsubscribed" },
+            ),
+            ...(options.alreadyUnloaded
+              ? []
+              : ([
+                  {
+                    type: "emit_inbound",
+                    label: "closed",
+                    frame: { method: "thread/closed", params: { threadId: nativeThreadId } },
+                  },
+                ] satisfies Array<CodexReplay.CodexAppServerReplayEntry>)),
+            {
+              type: "expect_outbound",
+              frame: {
+                id: id + 2,
+                method: "thread/resume",
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  cwd: "/workspace",
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: { ...CodexAdapterV2.CODEX_THREAD_CONFIG, model_reasoning_effort: "max" },
+                  approvalsReviewer: "user",
+                  approvalPolicy: {
+                    granular: {
+                      mcp_elicitations: true,
+                      request_permissions: false,
+                      rules: false,
+                      sandbox_approval: false,
+                      skill_approval: false,
+                    },
+                  },
+                  sandbox: "danger-full-access",
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: options.failResume
+                ? { id: id + 2, error: { code: -32603, message: "Cannot resume" } }
+                : { id: id + 2, result: { thread: { id: nativeThreadId } } },
+            },
+          );
+          if (options.failResume) return;
+          entries.push(
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId,
+              prompt,
+              effort: "max",
+              sentPrompt,
+            })
+              .slice(-3)
+              .map((entry) =>
+                scenario === "stop timeout" &&
+                entry.type === "emit_inbound" &&
+                entry.label === "turn/start"
+                  ? {
+                      ...entry,
+                      label: "late-start",
+                      frame: {
+                        id: id + 3,
+                        result: {
+                          turn: {
+                            ...makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                            startedAt: null,
+                          },
+                        },
+                      },
+                    }
+                  : scenario === "stop timeout" &&
+                      entry.type === "emit_inbound" &&
+                      entry.label === "turn/started"
+                    ? { ...entry, label: "late-turn-started" }
+                    : entry.type !== "runtime_exit" && entry.label === "turn/start"
+                      ? withReplayRequestId(entry, id + 3)
+                      : entry,
+              ),
+            ...(scenario === "stop timeout"
+              ? [
+                  ...exchange(
+                    id + 4,
+                    "turn/interrupt",
+                    { threadId: nativeThreadId, turnId: nativeTurnId },
+                    {},
+                  ),
+                  complete(nativeTurnId, "interrupted"),
+                ]
+              : [
+                  complete(
+                    nativeTurnId,
+                    nativeTurnId === "retry" &&
+                      (scenario === "second rejection" || scenario === "capacity after fallback")
+                      ? "failed"
+                      : "completed",
+                    nativeTurnId === "retry" && scenario === "capacity after fallback"
+                      ? {
+                          message: "Selected model is at capacity.",
+                          codexErrorInfo: "serverOverloaded",
+                        }
+                      : undefined,
+                  ),
+                ]),
+          );
+        };
+        if (scenario === "disabled mcp config error") {
+          entries.push(
+            {
+              type: "expect_outbound",
+              label: "config/read",
+              frame: {
+                id: 7,
+                method: "config/read",
+                params: { cwd: "/workspace", includeLayers: false },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "config/read",
+              frame: { id: 7, error: { code: -32603, message: "config read failed" } },
+            },
+          );
+        } else if (scenario === "unsubscribe timeout") {
+          entries.push(
+            ...exchange(
+              7,
+              "config/read",
+              { cwd: "/workspace", includeLayers: false },
+              { config: {}, origins: {} },
+            ),
+            {
+              type: "expect_outbound",
+              label: "unsubscribe-stalled",
+              frame: { id: 8, method: "thread/unsubscribe", params: { threadId: nativeThreadId } },
+            },
+          );
+        } else if (scenario === "stop before retry") {
+          entries.push(
+            {
+              type: "expect_outbound",
+              label: "config/read",
+              frame: {
+                id: 7,
+                method: "config/read",
+                params: { cwd: "/workspace", includeLayers: false },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "late-start",
+              frame: { id: 7, result: { config: {}, origins: {} } },
+            },
+            ...exchange(
+              8,
+              "thread/unsubscribe",
+              { threadId: nativeThreadId },
+              { status: "unsubscribed" },
+            ),
+            {
+              type: "emit_inbound",
+              label: "closed",
+              frame: { method: "thread/closed", params: { threadId: nativeThreadId } },
+            },
+          );
+        } else {
+          const failsFirstResume =
+            scenario === "resume error" || scenario === "mcp resume after reload error";
+          reload(
+            7,
+            "retry",
+            scenario === "unrecorded prompt" ||
+              scenario === "capacity after fallback" ||
+              scenario === "second rejection" ||
+              scenario === "stop timeout"
+              ? prompt
+              : null,
+            { failResume: failsFirstResume },
+          );
+          if (scenario === "capacity after fallback") {
+            entries.push(
+              ...exchange(
+                11,
+                "config/read",
+                { cwd: "/workspace", includeLayers: false },
+                { config: {}, origins: {} },
+              ),
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: "capacity-retry",
+                prompt,
+                effort: "max",
+                sentPrompt: prompt,
+              })
+                .slice(-3)
+                .map((entry) =>
+                  entry.type !== "runtime_exit" && entry.label === "turn/start"
+                    ? withReplayRequestId(entry, 12)
+                    : entry,
+                ),
+              complete("capacity-retry", "completed"),
+            );
+          }
+          if (scenario === "second rejection") reload(11, "manual", prompt);
+          if (scenario === "resume error") {
+            entries.push({
+              type: "emit_inbound",
+              label: "late-closed",
+              frame: { method: "thread/closed", params: { threadId: nativeThreadId } },
+            });
+            reload(10, "manual", prompt, { alreadyUnloaded: true });
+          }
+          if (scenario === "mcp resume after reload error") {
+            entries.push(
+              {
+                type: "expect_outbound",
+                frame: {
+                  id: 10,
+                  method: "mcpServerStatus/list",
+                  params: {
+                    threadId: nativeThreadId,
+                    serverName: "app",
+                    detail: "toolsAndAuthOnly",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 10,
+                  error: { code: -32600, message: `thread not found: ${nativeThreadId}` },
+                },
+              },
+              ...exchange(
+                11,
+                "thread/read",
+                { threadId: nativeThreadId, includeTurns: false },
+                { thread: { cwd: "/workspace", status: { type: "notLoaded" } } },
+              ),
+              ...exchange(
+                12,
+                "config/read",
+                { cwd: "/workspace", includeLayers: false },
+                { config: {}, origins: {} },
+              ),
+              ...exchange(
+                13,
+                "thread/resume",
+                {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                },
+                { thread: { id: nativeThreadId } },
+              ),
+              ...exchange(
+                14,
+                "mcpServerStatus/list",
+                { threadId: nativeThreadId, serverName: "app", detail: "toolsAndAuthOnly" },
+                {
+                  data: [
+                    {
+                      name: "app",
+                      runtimeStatus: "connected",
+                      authStatus: "unsupported",
+                      tools: {},
+                      resources: [],
+                      resourceTemplates: [],
+                    },
+                  ],
+                },
+              ),
+            );
+            reload(15, "manual", prompt);
+          }
+        }
+
+        const closing = yield* Deferred.make<void>();
+        const closed = yield* Deferred.make<void>();
+        const unsubscribeSent = yield* Deferred.make<void>();
+        const lateStartHolding = yield* Deferred.make<void>();
+        const releaseLateStart = yield* Deferred.make<void>();
+        const lateTurnStartedHolding = yield* Deferred.make<void>();
+        const releaseLateTurnStarted = yield* Deferred.make<void>();
+        const retryScheduled = yield* Deferred.make<void>();
+        const requests: Array<string> = [];
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const harness = yield* makeCodexReplayHarness(
+          { ...makeCodexReplayTranscript({ scenario, entries }), includesConfigReads: true },
+          (event) =>
+            scenario === "disabled mcp config error" &&
+            event.type === "thread_model_selection.updated"
+              ? mcpSessions.set({
+                  environmentId: EnvironmentId.make("environment-codex-effort"),
+                  threadId: event.threadId,
+                  providerSessionId: `provider-session-${scenario}`,
+                  providerInstanceId: CODEX_TEST_MODEL_SELECTION.instanceId,
+                  endpoint: "http://127.0.0.1:43123/mcp",
+                  authorizationHeader: "Bearer test-token",
+                  browserToolsAvailable: false,
+                  tools: {
+                    servers: [],
+                    disabledSkills: [],
+                    disabledAgentMcpServers: ["blocked"],
+                    fingerprint: "disabled-mcp",
+                  },
+                })
+              : scenario === "capacity after fallback" &&
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "error" &&
+                  event.turnItem.status === "running"
+                ? Deferred.succeed(retryScheduled, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+          (method) =>
+            Effect.sync(() => {
+              requests.push(method);
+            }).pipe(
+              Effect.andThen(
+                method === "thread/unsubscribe"
+                  ? Deferred.succeed(unsubscribeSent, undefined)
+                  : Effect.void,
+              ),
+            ),
+          undefined,
+          (entry) =>
+            entry.label === "closed"
+              ? Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(closed)))
+              : entry.label === "late-start"
+                ? Deferred.succeed(lateStartHolding, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseLateStart)),
+                  )
+                : entry.label === "late-turn-started"
+                  ? Deferred.succeed(lateTurnStartedHolding, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseLateTurnStarted)),
+                    )
+                  : Effect.void,
+        );
+        const now = yield* DateTime.now;
+        const start = (id: string, value: string | undefined) =>
+          harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make(id),
+              text: prompt,
+            }),
+            modelSelection:
+              value === undefined
+                ? CODEX_TEST_MODEL_SELECTION
+                : { ...CODEX_TEST_MODEL_SELECTION, options: [{ id: "reasoningEffort", value }] },
+          });
+        yield* start("first", effort);
+        if (scenario === "disabled mcp config error") {
+          yield* harness.firstTerminal;
+          assert.isFalse(requests.includes("thread/unsubscribe"));
+          assert.deepEqual(
+            harness.terminalEvents().map((event) => event.status),
+            ["failed"],
+          );
+          return;
+        }
+        if (scenario === "unsubscribe timeout") {
+          yield* Deferred.await(unsubscribeSent);
+          yield* TestClock.adjust("2 minutes");
+          const eventsExit = yield* harness.eventsExit;
+          assert.isTrue(Exit.isFailure(eventsExit));
+          if (Exit.isFailure(eventsExit)) {
+            const error = Cause.squash(eventsExit.cause);
+            assert.isTrue(
+              Predicate.hasProperty(error, "cause") &&
+                Predicate.isTagged(error.cause, "CodexAppServerUnresponsiveError"),
+            );
+          }
+          return;
+        }
+        if (scenario === "stop before retry") {
+          yield* Deferred.await(lateStartHolding);
+          const firstProviderTurn = harness.events.find(
+            (event) => event.type === "provider_turn.updated",
+          );
+          assert.isDefined(firstProviderTurn);
+          if (firstProviderTurn?.type !== "provider_turn.updated") return;
+          const stopFiber = yield* harness.runtime
+            .interruptTurn({
+              providerThread: harness.providerThread,
+              providerTurnId: firstProviderTurn.providerTurn.id,
+            })
+            .pipe(Effect.exit, Effect.forkScoped);
+          yield* TestClock.adjust(0);
+          yield* TestClock.adjust("10 seconds");
+          const stopExit = yield* Fiber.join(stopFiber);
+          assert.isTrue(Exit.isFailure(stopExit));
+          yield* Deferred.succeed(releaseLateStart, undefined);
+          yield* Deferred.succeed(closed, undefined);
+          yield* harness.firstTerminal;
+          assert.isFalse(requests.includes("thread/resume"));
+          assert.deepEqual(
+            harness.terminalEvents().map((event) => ({
+              status: event.status,
+              promptDropped: event.promptDropped,
+            })),
+            [{ status: "interrupted", promptDropped: true }],
+          );
+          assert.isTrue(
+            harness.events
+              .filter(
+                (event) =>
+                  event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+              )
+              .every(
+                (event) =>
+                  event.type === "provider_turn.updated" &&
+                  event.providerTurn.promptDropped === true,
+              ),
+          );
+          return;
+        }
+        yield* Effect.raceFirst(Deferred.await(closing), harness.firstTerminal);
+        yield* TestClock.adjust(0);
+        assert.equal(requests.at(-1), "thread/unsubscribe");
+        yield* Deferred.succeed(closed, undefined);
+        if (scenario === "stop timeout") {
+          yield* Deferred.await(lateStartHolding);
+          const firstProviderTurn = harness.events.find(
+            (event) => event.type === "provider_turn.updated",
+          );
+          assert.isDefined(firstProviderTurn);
+          if (firstProviderTurn?.type !== "provider_turn.updated") return;
+          const stopFiber = yield* harness.runtime
+            .interruptTurn({
+              providerThread: harness.providerThread,
+              providerTurnId: firstProviderTurn.providerTurn.id,
+            })
+            .pipe(Effect.exit, Effect.forkScoped);
+          yield* TestClock.adjust(0);
+          yield* TestClock.adjust("10 seconds");
+          const stopExit = yield* Fiber.join(stopFiber);
+          assert.isTrue(Exit.isFailure(stopExit));
+          yield* Deferred.succeed(releaseLateStart, undefined);
+          yield* Deferred.await(lateTurnStartedHolding);
+          yield* TestClock.adjust("11 seconds");
+          assert.isFalse(requests.includes("turn/interrupt"));
+          yield* Deferred.succeed(releaseLateTurnStarted, undefined);
+          yield* harness.firstTerminal;
+          assert.include(requests, "turn/interrupt");
+          assert.deepEqual(
+            harness.terminalEvents().map((event) => ({
+              status: event.status,
+              promptDropped: event.promptDropped,
+            })),
+            [{ status: "interrupted", promptDropped: true }],
+          );
+          assert.isTrue(
+            harness.events
+              .filter(
+                (event) =>
+                  event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+              )
+              .every(
+                (event) =>
+                  event.type === "provider_turn.updated" &&
+                  event.providerTurn.promptDropped === true,
+              ),
+          );
+          return;
+        }
+        if (scenario === "capacity after fallback") {
+          yield* Deferred.await(retryScheduled);
+          yield* TestClock.adjust(0);
+          yield* TestClock.adjust("2 seconds");
+        }
+        yield* harness.firstTerminal;
+        const statuses = () => harness.terminalEvents().map((event) => event.status);
+        const runFails =
+          scenario === "second rejection" ||
+          scenario === "resume error" ||
+          scenario === "mcp resume after reload error";
+        assert.deepEqual(statuses(), [runFails ? "failed" : "completed"]);
+        assert.lengthOf(
+          requests.filter((method) => method === "turn/start"),
+          scenario === "resume error" || scenario === "mcp resume after reload error"
+            ? 1
+            : scenario === "capacity after fallback"
+              ? 3
+              : 2,
+        );
+        if (scenario === "mcp resume after reload error") {
+          assert.isDefined(harness.runtime.mcpApps);
+          if (harness.runtime.mcpApps !== undefined) {
+            yield* harness.runtime.mcpApps.listTools({
+              providerThread: harness.providerThread,
+              server: "app",
+            });
+          }
+        }
+        if (scenario === "second rejection") {
+          assert.equal(harness.terminalEvents()[0]?.promptDropped, true);
+          assert.isTrue(
+            harness.events
+              .filter(
+                (event) =>
+                  event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+              )
+              .every(
+                (event) =>
+                  event.type === "provider_turn.updated" &&
+                  event.providerTurn.promptDropped === true,
+              ),
+          );
+        }
+        if (runFails) {
+          yield* start("manual", "max");
+          yield* harness.awaitTerminal(2);
+          assert.deepEqual(statuses(), ["failed", "completed"]);
+        }
+        assert.deepEqual(
+          harness.events.filter((event) => event.type === "thread_model_selection.updated"),
+          scenario === "stale pin" || scenario === "rerouted"
+            ? []
+            : [
+                {
+                  type: "thread_model_selection.updated",
+                  driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+                  threadId: harness.threadId,
+                  instanceId: CODEX_TEST_MODEL_SELECTION.instanceId,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  changes: [
+                    {
+                      id: "reasoningEffort",
+                      ...(effort === undefined ? {} : { from: effort }),
+                      to: "max",
+                    },
+                  ],
+                },
+              ],
+        );
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "system_notice"
+              ? [event.turnItem.message]
+              : [],
+          ),
+          scenario === "stale pin"
+            ? []
+            : [
+                `Codex rejected Persistent for ${scenario === "rerouted" ? "gpt-6-luna" : "gpt-5.4"}. Retrying with Max.`,
+              ],
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // regression: #15389 archived native Codex sessions resume via thread/unarchive
