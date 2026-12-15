@@ -6448,7 +6448,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       return { driver, packCount, repackStarted, releaseRepack, repackExits };
     });
 
-    it.effect("consolidates a partial clone's fetched packs after a background fetch", () =>
+    it.effect("consolidates a partial clone's fetched packs without running repository hooks", () =>
       Effect.gen(function* () {
         const remote = yield* makeTmpDir("git-vcs-driver-remote-");
         const cwd = yield* makeTmpDir();
@@ -6469,6 +6469,11 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           ["cat-file", "--batch"],
           files.map((file) => `HEAD:${file}\n`).join(""),
         );
+        const hooks = yield* makeTmpDir();
+        NodeFS.writeFileSync(NodePath.join(hooks, "pre-auto-gc"), "#!/bin/sh\nexit 1\n", {
+          mode: 0o755,
+        });
+        yield* git(cwd, ["config", "core.hooksPath", hooks]);
         const { driver, packCount, repackStarted, releaseRepack, repackExits } =
           yield* makeRepackDriver(cwd);
         const before = yield* packCount;

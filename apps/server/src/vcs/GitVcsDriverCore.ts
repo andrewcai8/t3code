@@ -2302,11 +2302,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ]
       : ["repack", "-d", "-l", "-q", "--geometric=2"];
     yield* executeGitWithStableDiagnostics(operation, cwd, ["--git-dir", gitCommonDir, ...args], {
+      env: { ...STATUS_UPSTREAM_REFRESH_ENV, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
       timeoutMs: Duration.toMillis(
         useAutoGc ? FETCHED_OBJECTS_GC_TIMEOUT : FETCHED_OBJECTS_REPACK_TIMEOUT,
       ),
       fallbackErrorDetail: repackFailureDetail,
-    });
+    }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
   });
 
   // Runs apart from the status that schedules it, which only needs the fetched refs. A repack
