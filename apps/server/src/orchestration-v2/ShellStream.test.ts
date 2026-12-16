@@ -36,6 +36,7 @@ import {
   omitIdleSubagentShells,
   omitOlderSettledShells,
   type ShellDelta,
+  type ShellActivity,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
@@ -94,7 +95,7 @@ describe("subagent shell events", () => {
 
   it("limits regular transcript reads to new items, state changes and activity heartbeats", () => {
     const subagents = new Set<string>();
-    const activity = new Map();
+    const activity = new Map<string, ShellActivity>();
     const publish = (type: string, payload: object, ms = 0) =>
       shouldPublishShellApplicationEvent(
         {
@@ -110,7 +111,7 @@ describe("subagent shell events", () => {
       if (publish("turn-item.updated", item, i)) repeats++;
       if (publish("message.updated", { role: "assistant", streaming: true }, i)) repeats++;
       if (publish("provider-turn.updated", {}, i)) repeats++;
-      if (publish("node.updated", { kind: "tool" }, i)) repeats++;
+      if (publish("node.updated", { kind: "tool_call" }, i)) repeats++;
     }
     expect(repeats).toBe(0);
     expect(publish("turn-item.updated", item, 5_000)).toBe(true);
@@ -118,6 +119,13 @@ describe("subagent shell events", () => {
     expect(publish("message.updated", { role: "user" }, 5_002)).toBe(true);
     expect(publish("node.updated", { kind: "root_turn", runId: null }, 5_003)).toBe(true);
     expect(publish("turn-item.updated", { ...item, status: "completed" }, 5_004)).toBe(true);
+    expect(publish("run.updated", { id: "run", status: "running" }, 5_005)).toBe(true);
+    for (const type of ["command_execution", "dynamic_tool"]) {
+      const tool = { ...item, type, toolName: "search" };
+      expect(publish("turn-item.updated", tool, 5_006)).toBe(true);
+      expect(publish("turn-item.updated", tool, 5_007)).toBe(false);
+      expect(publish("turn-item.updated", { ...tool, status: "completed" }, 5_008)).toBe(true);
+    }
     for (const type of ["secret_request", "link_request", "run_interrupt_request", "error"]) {
       expect(publish("turn-item.updated", { ...item, type }, 5_005)).toBe(true);
     }
@@ -145,7 +153,7 @@ describe("subagent shell events", () => {
   it("forwards a throttled liveness heartbeat for healthy long-running subagents", () => {
     const baseMs = Date.parse("2026-12-02T12:00:00.000Z");
     const subagents = new Set(["child"]);
-    const heartbeats = new Map<string, number>([["child", baseMs]]);
+    const heartbeats = new Map<string, ShellActivity>([["child", { at: baseMs }]]);
     let published = 0;
     for (let minute = 1; minute <= 21; minute++) {
       const event = {
@@ -169,7 +177,7 @@ describe("subagent shell events", () => {
     }
     // At 2-minute intervals across minutes 1..21: minutes 2,4,6,8,10,12,14,16,18,20 (10 updates, not 0 or 21).
     expect(published).toBe(10);
-    expect(heartbeats.get("child")).toBe(baseMs + 20 * 60_000);
+    expect(heartbeats.get("child")?.at).toBe(baseMs + 20 * 60_000);
   });
 });
 
