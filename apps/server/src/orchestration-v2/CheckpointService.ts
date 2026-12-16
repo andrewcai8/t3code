@@ -537,7 +537,7 @@ export const layer: Layer.Layer<
       readonly ordinalWithinScope: number;
     }) {
       if (yield* FiberMap.has(preparations, input.scope.cwd)) return true;
-      const timeouts = yield* DetachedCache.getOption(captureTimeouts, input.scope.cwd);
+      const timeouts = yield* Cache.getOption(captureTimeouts, input.scope.cwd);
       if (Option.isNone(timeouts) || timeouts.value < 2) return false;
       yield* Effect.logWarning(
         "orchestration V2 checkpoint baseline skipped after repeated capture timeouts",

@@ -10,6 +10,3 @@ export const get = <K, A, E, R>(cache: Cache.Cache<K, A, E, R>, key: K) =>
   Effect.flatMap(Cache.getSuccess(cache, key), (hit) =>
     Option.isSome(hit) ? Effect.succeed(hit.value) : detachStackFrame(Cache.get(cache, key)),
   );
-
-export const getOption = <K, A, E, R>(cache: Cache.Cache<K, A, E, R>, key: K) =>
-  detachStackFrame(Cache.getOption(cache, key));

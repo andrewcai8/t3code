@@ -425,7 +425,29 @@ interface RememberedThreadTimeline {
 
 let rememberedTimelineBytes = 0;
 const rememberedThreadTimelines = new Map<string, RememberedThreadTimeline>();
+const timelineEntryBytes = new WeakMap<object, number>();
 let rememberedTimelineSweepTimer: ReturnType<typeof setTimeout> | undefined;
+
+function estimateTimelineEntriesBytes(entries: readonly unknown[]): number {
+  const seen = new Set<object>([entries]);
+  let bytes = 32 + 8 * entries.length;
+  for (const entry of entries) {
+    if (bytes > MAX_REMEMBERED_TIMELINE_BYTES) return bytes;
+    if (typeof entry === "string") {
+      bytes += 2 * entry.length;
+    } else if (typeof entry === "object" && entry !== null) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      let entryBytes = timelineEntryBytes.get(entry);
+      if (entryBytes === undefined) {
+        entryBytes = estimateRetainedBytes(entry, MAX_REMEMBERED_TIMELINE_BYTES);
+        timelineEntryBytes.set(entry, entryBytes);
+      }
+      bytes += entryBytes;
+    }
+  }
+  return bytes;
+}
 
 function scheduleRememberedTimelineSweep(now: number): void {
   if (rememberedTimelineSweepTimer !== undefined) {
@@ -470,9 +492,7 @@ export function rememberReadyThreadTimeline<T extends readonly unknown[]>(
   const now = Date.now();
   const previous = rememberedThreadTimelines.get(threadKey);
   const bytes =
-    previous?.held.entries === entries
-      ? previous.bytes
-      : estimateRetainedBytes(entries, MAX_REMEMBERED_TIMELINE_BYTES);
+    previous?.held.entries === entries ? previous.bytes : estimateTimelineEntriesBytes(entries);
   forgetThreadTimeline(threadKey);
   if (bytes <= MAX_REMEMBERED_TIMELINE_BYTES) {
     rememberedThreadTimelines.set(threadKey, { held, rememberedAt: now, bytes });

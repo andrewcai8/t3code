@@ -1911,7 +1911,7 @@ export const make = Effect.gen(function* () {
     const branchKey = `${cwd}\u0000${details.branch}`;
     const cacheKey = prLookupCacheKey(cwd, details);
     if (refreshMissingPullRequest) {
-      const cached = yield* DetachedCache.getOption(prLookupCache, cacheKey).pipe(
+      const cached = yield* Cache.getOption(prLookupCache, cacheKey).pipe(
         Effect.orElseSucceed(() => Option.none()),
       );
       if (Option.isSome(cached) && cached.value.latest === null) {
@@ -4101,7 +4101,7 @@ export const make = Effect.gen(function* () {
       ...(localBranchExists ? {} : { remoteName }),
     });
     if (options.refresh) {
-      const cached = yield* Effect.exit(DetachedCache.getOption(prLookupCache, cacheKey));
+      const cached = yield* Effect.exit(Cache.getOption(prLookupCache, cacheKey));
       if (Exit.isSuccess(cached) ? Option.isSome(cached.value) : options.retryFailure === true)
         yield* Cache.invalidate(prLookupCache, cacheKey);
     }

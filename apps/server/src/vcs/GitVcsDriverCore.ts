@@ -3928,7 +3928,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const key = { cwd: normalizeRepositoryPathsCacheKey(cwd), refName };
       const allowRemoteOfCurrent = options?.allowRemoteOfCurrent === true;
       const cacheKey = new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent });
-      const cached = yield* DetachedCache.getOption(baseBranchCache, cacheKey);
+      const cached = yield* Cache.getOption(baseBranchCache, cacheKey);
       if (Option.isSome(cached)) {
         const inputsStamp = yield* readCurrentBaseBranchInputsStamp(cwd);
         if (inputsStamp !== null && inputsStamp === cached.value.inputsStamp) {
@@ -8949,7 +8949,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const currentEpoch = listRefsEpochByCommonDir.get(gitCommonDir);
       if (refresh || currentEpoch === undefined) {
         const key = new GitRefsRefreshCacheKey({ gitCommonDir, generation });
-        const cached = yield* DetachedCache.getOption(listRefsRefreshSnapshotCache, key);
+        const cached = yield* Cache.getOption(listRefsRefreshSnapshotCache, key);
         if (Option.isNone(cached)) {
           const snapshot = yield* DetachedCache.get(listRefsRefreshSnapshotCache, key);
           if (currentListRefsGeneration(gitCommonDir) === generation) return snapshot;
@@ -11038,7 +11038,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catchTags({ GitCommandError: () => Effect.succeed(null) }),
     );
     if (gitCommonDir === null) {
-      gitCommonDir = yield* DetachedCache.getOption(
+      gitCommonDir = yield* Cache.getOption(
         repositoryPathsCache,
         normalizeRepositoryPathsCacheKey(cwd),
       ).pipe(

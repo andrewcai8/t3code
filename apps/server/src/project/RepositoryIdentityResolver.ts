@@ -533,7 +533,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
       if (cacheKey === null) return null;
       if (options?.refresh) yield* Cache.invalidate(repositoryIdentityCache, cacheKey);
       const cached = Option.getOrUndefined(
-        yield* DetachedCache.getOption(repositoryIdentityCache, cacheKey),
+        yield* Cache.getOption(repositoryIdentityCache, cacheKey),
       );
       if (cached instanceof Unresolved && cached.stamp !== undefined) {
         if (cached.stamp === (yield* configStamp(cacheKey))) return null;
