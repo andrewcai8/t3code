@@ -69,6 +69,7 @@ import {
   usePullRequestList,
   useSharedPullRequestSummary,
   useSharedThreadPullRequestBadge,
+  useLinkedOpenCount,
 } from "./pullRequests";
 
 function summary(overrides: Partial<PullRequestSummary> = {}): PullRequestSummary {
@@ -320,7 +321,7 @@ describe("pull request list answers across a reload", () => {
               baseBranch: entry.baseBranch,
               updatedAt: entry.updatedAt,
               isDraft: false,
-              state: i === 0 ? ("closed" as const) : ("merged" as const),
+              state: i % 2 === 0 ? ("closed" as const) : ("merged" as const),
               syncedAt: entry.updatedAt,
               get title() {
                 titleReads++;
@@ -336,6 +337,7 @@ describe("pull request list answers across a reload", () => {
             useSharedThreadPullRequestBadge(environmentId, reopened.projectId, links);
           const before = registry.getNodes().size;
           expect(read()).toEqual({ kind: "pull-request", others: 99, state: "closed" });
+          expect(useLinkedOpenCount(environmentId, reopened.projectId, links)).toBe(0);
           expect.soft(registry.getNodes().size - before).toBeLessThan(links.length);
           expect.soft(getItem.mock.calls.length).toBe(0);
           expect.soft(titleReads).toBe(0);
@@ -345,6 +347,17 @@ describe("pull request list answers across a reload", () => {
             registry,
           );
           expect(read()?.state).toBe("open");
+          expect(useLinkedOpenCount(environmentId, reopened.projectId, links)).toBe(1);
+          expect(
+            useSharedThreadPullRequestBadge(environmentId, reopened.projectId, links, false)?.state,
+          ).toBe("closed");
+          yield* observations.handlers!.detail!(
+            { environmentId, input: reopened },
+            { ...mergedMergeRequest, ...reopened, state: "merged", updatedAt: mergedAt },
+            registry,
+          );
+          expect(read()?.state).toBe("closed");
+          expect(useLinkedOpenCount(environmentId, reopened.projectId, links)).toBe(0);
         } finally {
           vi.unstubAllGlobals();
         }

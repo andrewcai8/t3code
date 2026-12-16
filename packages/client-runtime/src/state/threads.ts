@@ -32,6 +32,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
+import { estimateRetainedBytes } from "../retainedBytes.ts";
 import { observeServerTime } from "../clock.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
@@ -235,24 +236,7 @@ const MAX_RETAINED_IDLE_THREAD_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 
 function estimateThreadResumeSnapshotBytes(snapshot: ThreadResumeSnapshot): number {
   if (Option.isNone(snapshot.state.data)) return 0;
-  const { messages, turnItems, visibleTurnItems, plans, runs, subagents } =
-    snapshot.state.data.value;
-  // Visible rows can share a turn item or carry a separate inherited one.
-  const pending: object[] = [messages, turnItems, visibleTurnItems, plans, runs, subagents];
-  const seen = new Set<object>();
-  let bytes = 0;
-  while (pending.length > 0 && bytes <= MAX_RETAINED_IDLE_THREAD_SNAPSHOT_BYTES) {
-    const row = pending.pop()!;
-    if (seen.has(row)) continue;
-    seen.add(row);
-    const fields: readonly unknown[] = Array.isArray(row) ? row : Object.values(row);
-    bytes += 32 + 8 * fields.length;
-    for (const field of fields) {
-      if (typeof field === "string") bytes += 2 * field.length;
-      else if (typeof field === "object" && field !== null) pending.push(field);
-    }
-  }
-  return bytes;
+  return estimateRetainedBytes(snapshot.state.data.value, MAX_RETAINED_IDLE_THREAD_SNAPSHOT_BYTES);
 }
 
 class IdleThreadSnapshots {

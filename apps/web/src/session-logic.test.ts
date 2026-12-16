@@ -1023,6 +1023,16 @@ describe("V2 session presentation", () => {
     const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState(input, prefix);
     expect(previous.entries).toEqual(entries);
     expect(nodeReads).toBe(readsBeforeAppend);
+    const extended = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      { ...input, nodes: [...nodes, node(NodeId.make("unrelated"), activeRootNodeId, null)] },
+      previous,
+    );
+    expect(extended.entries).toBe(previous.entries);
+    const moved = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      { ...input, nodes: [node(supersededChildNodeId, activeRootNodeId, null)] },
+      extended,
+    );
+    expect(moved.entries[0]?.attempt?.id).toBe(activeAttemptId);
     const nextInput = {
       ...input,
       attempts: attempts.map((attempt) =>
