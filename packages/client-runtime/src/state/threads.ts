@@ -224,11 +224,23 @@ interface ThreadResumeCache {
   snapshot: ThreadResumeSnapshot | undefined;
   owner: object | undefined;
   readonly onClear?: () => void;
+  readonly onUpdate?: () => void;
 }
 
 function clearResumeSnapshot(cache: ThreadResumeCache) {
   cache.snapshot = undefined;
   cache.onClear?.();
+}
+
+function setResumeSnapshot(
+  cache: ThreadResumeCache | undefined,
+  owner: object,
+  snapshot: ThreadResumeSnapshot | undefined,
+) {
+  if (cache?.owner !== owner) return;
+  cache.snapshot = snapshot;
+  if (snapshot === undefined) cache.onClear?.();
+  else cache.onUpdate?.();
 }
 
 const MAX_RETAINED_IDLE_THREAD_SNAPSHOTS = 12;
@@ -422,7 +434,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     persisted: retained?.persisted ?? Option.isSome(cached),
     acceptsBoundedSnapshots: canLoadHistory,
   };
-  if (resumeCache?.owner === owner) resumeCache.snapshot = committed;
+  setResumeSnapshot(resumeCache, owner, committed);
   const awaitingCompletion = yield* Ref.make(false);
   const applyLock = yield* Semaphore.make(1);
   // Save only completed data/cursor updates. A canceled scope must not cache
@@ -451,9 +463,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         (matchesThreadSnapshot(committed, projection, sequence, current.history) ||
           (resumedFromMemory && onlyOpenStatsChanged(committed.state, items))),
     };
-    if (resumeCache?.owner === owner) {
-      resumeCache.snapshot = (yield* isEnvironmentRegistered) ? committed : undefined;
-    }
+    setResumeSnapshot(resumeCache, owner, (yield* isEnvironmentRegistered) ? committed : undefined);
   });
   const persistence = yield* Queue.sliding<OrchestrationV2ThreadDetailSnapshot>(1);
   let queuedSnapshot = Option.getOrUndefined(cached);
@@ -1687,7 +1697,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               if (recheckDeletion) return yield* Effect.never;
               if (current.status !== "deleted") yield* setDeleted();
               // A 404 also means "not created yet". Only a delete event may outlive this mount.
-              if (resumeCache?.owner === owner) resumeCache.snapshot = undefined;
+              setResumeSnapshot(resumeCache, owner, undefined);
               yield* Effect.sleep(
                 subscriptionRetryDelay(THREAD_SUBSCRIPTION_RETRY_DELAY, httpMisses++),
               );
@@ -1850,16 +1860,23 @@ export function createEnvironmentThreadStateAtoms<R, E>(
         idle = new IdleThreadSnapshots();
         idleByRegistry.set(get.registry, idle);
       }
-      const resume: ThreadResumeCache = {
-        snapshot: undefined,
-        owner: undefined,
-        onClear: () => idle.remove(resume),
+      const entry = {
+        resume: {
+          snapshot: undefined,
+          owner: undefined,
+          onClear: () => idle.remove(entry.resume),
+          onUpdate: () => {
+            if (entry.mounts === 0) idle.retain(entry.resume);
+          },
+        } as ThreadResumeCache,
+        idle,
+        mounts: 0,
       };
       get.addFinalizer(() => {
-        idle.remove(resume);
-        resume.snapshot = undefined;
+        idle.remove(entry.resume);
+        entry.resume.snapshot = undefined;
       });
-      return { resume, idle, mounts: 0 };
+      return entry;
     }).pipe(
       Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
       Atom.withLabel(`environment-thread-resume:${key}`),

@@ -709,8 +709,12 @@ describe("Spec: Thread Detail State, History Paging, and Deferred Turn Resolutio
       Thread.await(box, THREAD_ID, { status: "live" }),
       Thread.unmount(box, THREAD_ID),
       Thread.awaitSubClosed(box),
+      // Let AtomRegistry.dispose finish running the idle-retention finalizer after stream cancel.
+      Thread.flushMicrotasks(),
       Thread.mount(box, THREAD_ID),
-      Thread.acceptSub(box, { without: ["afterSequence"] }),
+      Thread.acceptSub(box),
+      // Evicted idle snapshots must fall back to storage instead of resuming from memory.
+      Thread.expectHost(box, { threadLoads: 2 }),
       Thread.unmount(box, THREAD_ID),
       Thread.awaitSubClosed(box),
     );
