@@ -68,6 +68,7 @@ import {
   restorePullRequestList,
   usePullRequestList,
   useSharedPullRequestSummary,
+  useSharedThreadPullRequestBadge,
 } from "./pullRequests";
 
 function summary(overrides: Partial<PullRequestSummary> = {}): PullRequestSummary {
@@ -296,6 +297,59 @@ describe("pull request list answers across a reload", () => {
     createdAt: openMergeRequest.createdAt,
     updatedAt: openMergeRequest.updatedAt,
   };
+
+  effectIt.effect(
+    "tracks reopened links without restoring or serializing an entire PR history",
+    () =>
+      Effect.gen(function* () {
+        const environmentId = EnvironmentId.make("badge-history");
+        const reopened = listEntry(1);
+        let titleReads = 0;
+        const links = Array.from({ length: 100 }, (_, i) => {
+          const entry = listEntry(i + 1);
+          return {
+            host: entry.host,
+            repository: entry.repository,
+            number: entry.number,
+            url: entry.url,
+            source: "manual" as const,
+            linkedAt: entry.createdAt,
+            stack: null,
+            snapshot: {
+              headBranch: entry.headBranch,
+              baseBranch: entry.baseBranch,
+              updatedAt: entry.updatedAt,
+              isDraft: false,
+              state: i === 0 ? ("closed" as const) : ("merged" as const),
+              syncedAt: entry.updatedAt,
+              get title() {
+                titleReads++;
+                return entry.title;
+              },
+            },
+          };
+        });
+        const getItem = vi.fn(() => null);
+        vi.stubGlobal("window", { localStorage: { getItem } });
+        try {
+          const read = () =>
+            useSharedThreadPullRequestBadge(environmentId, reopened.projectId, links);
+          const before = registry.getNodes().size;
+          expect(read()).toEqual({ kind: "pull-request", others: 99, state: "closed" });
+          expect.soft(registry.getNodes().size - before).toBeLessThan(links.length);
+          expect.soft(getItem.mock.calls.length).toBe(0);
+          expect.soft(titleReads).toBe(0);
+          yield* observations.handlers!.detail!(
+            { environmentId, input: reopened },
+            { ...openMergeRequest, ...reopened, updatedAt: mergedAt },
+            registry,
+          );
+          expect(read()?.state).toBe("open");
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      }),
+  );
 
   effectIt.effect("held rows follow newer conflict verdicts for the same PR and branches", () =>
     Effect.gen(function* () {

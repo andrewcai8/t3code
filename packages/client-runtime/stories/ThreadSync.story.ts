@@ -1,6 +1,7 @@
 import { RunId, ThreadId } from "@t3tools/contracts";
 import { describe, it } from "@effect/vitest";
 
+import { v2ExecutionNode } from "../src/state/orchestrationV2TestFixtures.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const { Thread } = Story;
@@ -690,4 +691,28 @@ describe("Spec: Thread Detail State, History Paging, and Deferred Turn Resolutio
       );
     },
   );
+
+  it.effect("does not retain an idle snapshot with oversized execution nodes", () => {
+    const box = Thread.box("env-thread-oversized-nodes", {
+      serverConfig: paginatedServerConfig,
+    });
+    const payload = "x".repeat(1024);
+    const nodes = Array.from({ length: 8192 }, (_, i) => v2ExecutionNode(i, payload + i));
+    const oversized = { ...THREAD, nodes };
+
+    return Story.make({ name: "thread-oversized-nodes-not-retained", hosts: [box] })(
+      Thread.open(box, {
+        initialItems: () => [Thread.snapshot(7, oversized), Thread.synced()],
+      }),
+      Thread.mount(box, THREAD_ID),
+      Thread.acceptSub(box, { without: ["afterSequence"] }),
+      Thread.await(box, THREAD_ID, { status: "live" }),
+      Thread.unmount(box, THREAD_ID),
+      Thread.awaitSubClosed(box),
+      Thread.mount(box, THREAD_ID),
+      Thread.acceptSub(box, { without: ["afterSequence"] }),
+      Thread.unmount(box, THREAD_ID),
+      Thread.awaitSubClosed(box),
+    );
+  });
 });

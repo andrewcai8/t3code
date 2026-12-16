@@ -945,8 +945,15 @@ describe("V2 session presentation", () => {
       startedAt: now,
       completedAt: null,
     });
+    let nodeReads = 0;
     const nodes = [
-      node(supersededRootNodeId, supersededRootNodeId, null),
+      {
+        ...node(supersededRootNodeId, supersededRootNodeId, null),
+        get id() {
+          nodeReads++;
+          return supersededRootNodeId;
+        },
+      },
       node(supersededChildNodeId, supersededRootNodeId, supersededRootNodeId),
       node(activeRootNodeId, activeRootNodeId, null),
     ];
@@ -1008,7 +1015,14 @@ describe("V2 session presentation", () => {
       [activeAttemptId, "running"],
     ]);
     const input = { visibleTurnItems, optimisticMessages: [], attempts, nodes };
-    const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState(input);
+    const prefix = deriveTimelineEntriesFromVisibleTurnItemsWithState({
+      ...input,
+      visibleTurnItems: visibleTurnItems.slice(0, 1),
+    });
+    const readsBeforeAppend = nodeReads;
+    const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState(input, prefix);
+    expect(previous.entries).toEqual(entries);
+    expect(nodeReads).toBe(readsBeforeAppend);
     const nextInput = {
       ...input,
       attempts: attempts.map((attempt) =>
