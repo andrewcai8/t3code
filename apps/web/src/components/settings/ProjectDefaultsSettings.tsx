@@ -291,17 +291,35 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     if (moved) next.splice(index + offset, 0, moved);
     setFallbacks(next);
   };
-  const unusedFallback = entries
-    .flatMap((entry) =>
-      entry.models.map((model) => createModelSelection(entry.instanceId, model.slug)),
-    )
-    .find(
-      (candidate) =>
-        !fallbacks.some(
-          (listed) =>
-            listed.instanceId === candidate.instanceId && listed.model === candidate.model,
-        ) && modelDisabledReason(candidate.instanceId, candidate.model) === null,
-    );
+  const fallbackCandidates = entries.flatMap((entry) =>
+    entry.models
+      .map((model) => ({
+        driverKind: entry.driverKind,
+        selection: createModelSelection(entry.instanceId, model.slug),
+      }))
+      .filter(
+        ({ selection: candidate }) =>
+          !fallbacks.some(
+            (listed) =>
+              listed.instanceId === candidate.instanceId && listed.model === candidate.model,
+          ) && modelDisabledReason(candidate.instanceId, candidate.model) === null,
+      ),
+  );
+  const usedDrivers = new Set<string>(
+    [selection, ...fallbacks]
+      .filter((item): item is ModelSelection => item !== null)
+      .map((item) => entries.find((entry) => entry.instanceId === item.instanceId)?.driverKind)
+      .filter((driver): driver is NonNullable<typeof driver> => driver !== undefined),
+  );
+  const unusedFallback =
+    fallbackCandidates.find(({ driverKind }) => !usedDrivers.has(driverKind))?.selection ??
+    fallbackCandidates.find(
+      ({ selection: candidate }) =>
+        selection === null ||
+        candidate.instanceId !== selection.instanceId ||
+        candidate.model !== selection.model,
+    )?.selection ??
+    fallbackCandidates[0]?.selection;
   // Empty or mixed, one picker stands in for the list and saves the first entry.
   const fallbackPicker = (fallback: ModelSelection | null, index: number) => {
     const shown = fallback ?? selection;
@@ -309,9 +327,12 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     const entry = entries.find((candidate) => candidate.instanceId === shown.instanceId);
     return (
       <div
-        key={fallback ? JSON.stringify(fallback) : "empty"}
+        key={fallback ? `${fallback.instanceId}:${fallback.model}:${index}` : "empty"}
         className="flex min-w-0 flex-wrap items-center justify-end gap-1.5"
       >
+        {fallback && fallbacks.length > 1 ? (
+          <span className="text-xs tabular-nums text-muted-foreground">{index + 1}.</span>
+        ) : null}
         <ProviderModelPicker
           environmentId={representative?.environmentId ?? null}
           activeInstanceId={shown.instanceId}
@@ -356,26 +377,30 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
         ) : null}
         {fallback ? (
           <span className="flex items-center gap-0.5">
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost-muted"
-              disabled={index === 0}
-              aria-label={gt`Move fallback model up`}
-              onClick={() => moveFallback(index, -1)}
-            >
-              <ArrowUpIcon />
-            </Button>
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost-muted"
-              disabled={index === fallbacks.length - 1}
-              aria-label={gt`Move fallback model down`}
-              onClick={() => moveFallback(index, 1)}
-            >
-              <ArrowDownIcon />
-            </Button>
+            {fallbacks.length > 1 ? (
+              <>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  disabled={index === 0}
+                  aria-label={gt`Move fallback model up`}
+                  onClick={() => moveFallback(index, -1)}
+                >
+                  <ArrowUpIcon />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  disabled={index === fallbacks.length - 1}
+                  aria-label={gt`Move fallback model down`}
+                  onClick={() => moveFallback(index, 1)}
+                >
+                  <ArrowDownIcon />
+                </Button>
+              </>
+            ) : null}
             <Button
               type="button"
               size="icon-xs"
