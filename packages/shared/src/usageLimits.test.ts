@@ -186,6 +186,26 @@ describe("new thread model fallback", () => {
         providers: [limited, spentClaude, spareClaude],
       }).selection,
     ).toEqual(fallback);
+    // A disabled default instance still falls back when every enabled account of its driver is exhausted.
+    const disabledDefault = provider({ enabled: false, usageLimits: undefined });
+    const spentSpare = { ...spare, usageLimits: limited.usageLimits };
+    const routedWithDisabledDefault = {
+      ...routed,
+      providerInstances: {
+        ...routed.providerInstances,
+        codex: { driver: ProviderDriverKind.make("codex"), enabled: false, config: {} },
+      },
+    };
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        settings: routedWithDisabledDefault,
+        providers: [disabledDefault, spentSpare, available],
+      }),
+    ).toEqual({
+      selection: fallback,
+      fallback: { provider: spentSpare, resetsAt: window.resetsAt },
+    });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(

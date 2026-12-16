@@ -12,9 +12,11 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { makeAccountRouting } from "./accountRouting.ts";
@@ -43,6 +45,7 @@ function limitSwitchCommand(
   },
   prompt: string,
   routed: ModelSelection,
+  modelChanged: boolean,
 ): OrchestrationV2Command {
   const { runId, resetAt } = arm.limitRecovery;
   const id = `limit-switch:${thread.id}:${runId}:${Date.parse(resetAt)}`;
@@ -52,9 +55,7 @@ function limitSwitchCommand(
       runId,
       arm.rearmed === true ? `${id}:${arm.commandId}` : id,
       arm.commandId,
-      accountSwitchContinuation(prompt, {
-        modelChanged: routed.model !== thread.modelSelection.model,
-      }),
+      accountSwitchContinuation(prompt, { modelChanged }),
     ),
     modelSelection: routed,
   };
@@ -95,7 +96,23 @@ export const makeSweep = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const routeAccount = yield* makeAccountRouting;
+  const modelChangedFor = Effect.fnUntraced(function* (
+    current: ModelSelection,
+    routed: ModelSelection,
+  ) {
+    if (routed.model !== current.model) return true;
+    if (routed.instanceId === current.instanceId || Option.isNone(registry)) return false;
+    const providers = yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => []));
+    const currentDriver = providers.find(
+      (entry) => entry.instanceId === current.instanceId,
+    )?.driver;
+    const routedDriver = providers.find((entry) => entry.instanceId === routed.instanceId)?.driver;
+    return (
+      currentDriver !== undefined && routedDriver !== undefined && currentDriver !== routedDriver
+    );
+  });
   const due = DueHint.make();
   yield* forkParked(
     Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
@@ -165,6 +182,7 @@ export const makeSweep = Effect.gen(function* () {
       { commandId: requestId, limitRecovery: recovery, rearmed: true },
       prompt,
       routed,
+      yield* modelChangedFor(thread.modelSelection, routed),
     );
     if (yield* threads.hasReceipt(command.commandId)) return false;
     yield* threads.dispatch(command);
@@ -227,6 +245,7 @@ export const makeSweep = Effect.gen(function* () {
                 { commandId: command.commandId, limitRecovery: command.limitRecovery },
                 preferences.continuationPrompt,
                 routed,
+                yield* modelChangedFor(thread.modelSelection, routed),
               ),
             );
         } else {
