@@ -92,6 +92,37 @@ describe("subagent shell events", () => {
     );
   });
 
+  it("limits regular transcript reads to new items, state changes and activity heartbeats", () => {
+    const subagents = new Set<string>();
+    const activity = new Map();
+    const publish = (type: string, payload: object, ms = 0) =>
+      shouldPublishShellApplicationEvent(
+        {
+          event: { threadId: "parent", type, payload, occurredAt: DateTime.makeUnsafe(ms) },
+        } as ApplicationStoredEvent,
+        subagents,
+        activity,
+      );
+    const item = { id: "answer", type: "assistant_message", status: "running", runId: "run" };
+    expect(publish("turn-item.updated", item)).toBe(true);
+    let repeats = 0;
+    for (let i = 1; i <= 100; i++) {
+      if (publish("turn-item.updated", item, i)) repeats++;
+      if (publish("message.updated", { role: "assistant", streaming: true }, i)) repeats++;
+      if (publish("provider-turn.updated", {}, i)) repeats++;
+      if (publish("node.updated", { kind: "tool" }, i)) repeats++;
+    }
+    expect(repeats).toBe(0);
+    expect(publish("turn-item.updated", item, 5_000)).toBe(true);
+    expect(publish("turn-item.updated", { ...item, id: "new" }, 5_001)).toBe(true);
+    expect(publish("message.updated", { role: "user" }, 5_002)).toBe(true);
+    expect(publish("node.updated", { kind: "root_turn", runId: null }, 5_003)).toBe(true);
+    expect(publish("turn-item.updated", { ...item, status: "completed" }, 5_004)).toBe(true);
+    for (const type of ["secret_request", "link_request", "run_interrupt_request", "error"]) {
+      expect(publish("turn-item.updated", { ...item, type }, 5_005)).toBe(true);
+    }
+  });
+
   it("tracks subagents created after the subscription starts", () => {
     const subagents = new Set<string>();
     const created = {
@@ -849,6 +880,16 @@ describe("skipUnchangedThreadShells", () => {
       Stream.runCollect,
       Effect.map((items) => Array.from(items, (item) => ("sequence" in item ? item.sequence : -1))),
     );
+
+  it.effect("resends a shell after a large subscription evicts its old row", () =>
+    Effect.gen(function* () {
+      const rows = Array.from({ length: 2_049 }, (_, index) =>
+        updated(index, shell(String(index))),
+      );
+      const sent = yield* run([...rows, updated(2_049, shell("0"))]);
+      expect(sent.at(-1)).toBe(2_049);
+    }),
+  );
 
   it.effect("sends the next update after a removal or an authoritative snapshot", () =>
     Effect.gen(function* () {
