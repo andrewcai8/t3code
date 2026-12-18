@@ -495,17 +495,20 @@ const failPrepare = (fake: ReturnType<typeof makeFakeSandboxes>, count: number) 
   });
 };
 
-it.effect(
-  "a refresh whose prepare fails on its old base rebuilds once from the platform image, keeping the old base meanwhile",
-  () =>
+it.effect.each(["create", "checkout", "prepare"] as const)(
+  "a refresh that fails at %s on its old base rebuilds once from the platform image",
+  (step) =>
     Effect.gen(function* () {
-      const { upstream, host, checkout, fake } = setup();
+      const { upstream, host, checkout, fake, workDir } = setup();
       const bases = yield* makeBases(host, host.platforms[0], fake.port, "host-1", new Set());
       const first = yield* bases.current(checkout, true);
 
       const moved = commit(upstream, "b.txt", "two\n");
       const prerequisites = bundlePrerequisites(fake);
-      failPrepare(fake, 1);
+      if (step === "create")
+        fake.failNext("create", new Error("sandbox files for 'abc' not found"));
+      else if (step === "checkout") NodeFS.rmSync(workDir, { recursive: true });
+      else failPrepare(fake, 1);
       yield* TestClock.adjust("1 hour");
       expect(yield* bases.current(checkout, false)).toEqual(first);
       yield* bases.idle;
@@ -515,7 +518,7 @@ it.effect(
         first.imageId,
         "im-template",
       ]);
-      expect(prerequisites).toEqual([[first.sha], []]);
+      expect(prerequisites).toEqual(step === "create" ? [[]] : [[first.sha], []]);
       const rebuilt = yield* bases.current(checkout, false);
       expect(rebuilt.sha).toBe(moved);
       expect(rebuilt.imageId).not.toBe(first.imageId);
@@ -526,6 +529,28 @@ it.effect(
       });
       expect(fake.running().size).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(layer())),
+);
+
+it.effect("a failed fetch backs off without retrying from the platform image", () =>
+  Effect.gen(function* () {
+    const { host, checkout, fake } = setup();
+    const bases = yield* makeBases(host, host.platforms[0], fake.port, "host-1", new Set());
+    const first = yield* bases.current(checkout, true);
+    const attempts = NodePath.join(checkout.root, "fetches");
+    git(checkout.root, "config", "remote.origin.uploadpack", `echo fetch >> '${attempts}'; false`);
+
+    yield* TestClock.adjust("1 hour");
+    yield* bases.current(checkout, false);
+    yield* bases.idle;
+
+    expect(yield* bases.current(checkout, false)).toEqual(first);
+    yield* bases.idle;
+    expect(NodeFS.readFileSync(attempts, "utf8")).toBe("fetch\n");
+    expect(creates(fake)).toHaveLength(1);
+    const { stateDir } = yield* ServerConfig;
+    const record = readRecord(stateDir);
+    expect(record.failure).toMatchObject({ key: record.key });
+  }).pipe(Effect.scoped, Effect.provide(layer())),
 );
 
 it.effect("a build that started from the platform image does not retry when prepare fails", () =>
