@@ -388,9 +388,13 @@ const decodeUpload = Schema.decodeUnknownSync(
  * E2B could not take a new sandbox for now and nothing was created: no capacity to place it (5xx),
  * or the account at its running-sandbox limit or its request rate (429).
  */
-export const e2bBusy = (cause: unknown) =>
-  cause instanceof ServiceBusyError ||
-  (cause instanceof SandboxError && (cause.statusCode === 429 || (cause.statusCode ?? 0) >= 500));
+export const e2bBusy = (cause: unknown) => {
+  if (cause instanceof ServiceBusyError) return true;
+  if (!(cause instanceof SandboxError)) return false;
+  if (cause.statusCode === 500 && /sandbox files for .* not found/i.test(cause.message))
+    return false;
+  return cause.statusCode === 429 || (cause.statusCode ?? 0) >= 500;
+};
 
 /** Running sandboxes on the account, from their metadata, that are not `host`'s copies made for `purpose`. */
 export const othersOf = (

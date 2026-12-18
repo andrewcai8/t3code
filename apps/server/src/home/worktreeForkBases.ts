@@ -117,7 +117,7 @@ export class BaseUnavailable extends Schema.TaggedError<BaseUnavailable>()("Base
 class BaseBuildFailed extends Schema.TaggedError<BaseBuildFailed>()("BaseBuildFailed", {
   step: Schema.Literals(["fetch", "pack", "create", "checkout", "prepare", "snapshot", "record"]),
   cause: Schema.Defect(),
-  /** A prepare failure on an image built from an older base, which the platform image may not share. */
+  /** This step depended on an older base. */
   layered: Schema.optional(Schema.Boolean),
 }) {
   override get message(): string {
@@ -294,36 +294,13 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
       });
   });
 
-  /** A `fresh` build starts from the platform image, never from an older base. */
-  const build = Effect.fn("WorktreeForks.buildBase")(function* (
+  const buildImage = Effect.fnUntraced(function* (
     checkout: Checkout,
-    fresh: boolean,
+    from: ForkBase | null,
+    branch: string,
+    tip: string,
   ) {
     const { repository, root } = checkout;
-    const record = yield* readRecord(repository);
-    const from = fresh ? null : pickBase(record, keyOf(repository), yield* Clock.currentTimeMillis);
-    const originHead = yield* runner
-      .run({
-        command: "git",
-        args: ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-        cwd: root,
-      })
-      .pipe(Effect.option);
-    const branch =
-      originHead._tag === "Some" && Number(originHead.value.code) === 0
-        ? originHead.value.stdout.trim().replace(/^origin\//, "")
-        : "main";
-    yield* onHost("fetch", root, "git", ["fetch", "-q", "origin", branch]);
-    const tip = (yield* onHost("fetch", root, "git", [
-      "rev-parse",
-      `refs/remotes/origin/${branch}`,
-    ])).trim();
-    const now = yield* Clock.currentTimeMillis;
-    if (!fresh && from !== null && record !== null && !rebuildDue(from, tip, now)) {
-      yield* writeRecord(repository, { ...record, checkedAt: now });
-      return from;
-    }
-
     const dir = NodePath.join(stateDir, "worktree-forks", "tmp", NodeCrypto.randomUUID());
     yield* Effect.acquireRelease(
       Effect.sync(() => NodeFS.mkdirSync(dir, { recursive: true })),
@@ -403,12 +380,7 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
       yield* inSandbox("prepare", sandboxId, ["bash", "-lc", command], {
         env: prepareEnvironment,
         workdir: repository.workDir,
-      }).pipe(
-        Effect.mapError(
-          (error) =>
-            new BaseBuildFailed({ step: error.step, cause: error.cause, layered: from !== null }),
-        ),
-      );
+      });
     yield* inSandbox("snapshot", sandboxId, [
       "sh",
       "-c",
@@ -417,10 +389,47 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
       repository.workDir,
       ...repository.ship,
     ]);
-    const imageId = yield* Effect.tryPromise({
+    return yield* Effect.tryPromise({
       try: () => sandboxes.saveDisk(sandboxId, IMAGE_TTL_MS, SNAPSHOT_TIMEOUT_MS),
       catch: (cause) => new BaseBuildFailed({ step: "snapshot", cause }),
     });
+  });
+
+  /** A `fresh` build starts from the platform image, never from an older base. */
+  const build = Effect.fn("WorktreeForks.buildBase")(function* (
+    checkout: Checkout,
+    fresh: boolean,
+  ) {
+    const { repository, root } = checkout;
+    const record = yield* readRecord(repository);
+    const from = fresh ? null : pickBase(record, keyOf(repository), yield* Clock.currentTimeMillis);
+    const originHead = yield* runner
+      .run({
+        command: "git",
+        args: ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        cwd: root,
+      })
+      .pipe(Effect.option);
+    const branch =
+      originHead._tag === "Some" && Number(originHead.value.code) === 0
+        ? originHead.value.stdout.trim().replace(/^origin\//, "")
+        : "main";
+    yield* onHost("fetch", root, "git", ["fetch", "-q", "origin", branch]);
+    const tip = (yield* onHost("fetch", root, "git", [
+      "rev-parse",
+      `refs/remotes/origin/${branch}`,
+    ])).trim();
+    const now = yield* Clock.currentTimeMillis;
+    if (from !== null && record !== null && !rebuildDue(from, tip, now)) {
+      yield* writeRecord(repository, { ...record, checkedAt: now });
+      return from;
+    }
+
+    const imageId = yield* buildImage(checkout, from, branch, tip).pipe(
+      Effect.mapError(
+        ({ step, cause }) => new BaseBuildFailed({ step, cause, layered: from !== null }),
+      ),
+    );
     const built = { imageId, sha: tip, builtAt: yield* Clock.currentTimeMillis };
     const next = afterBuild(
       yield* readRecord(repository),
@@ -447,23 +456,18 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
     return built;
   }, Effect.scoped);
 
-  /**
-   * Bases layer on each other, so one keeps the toolchain of the template it first came from. A
-   * prepare that fails on such a base is retried once from the platform image, which may have moved on.
-   */
+  /** A refresh can inherit a broken checkout or a stale toolchain from an older base. */
   const buildHealing = (checkout: Checkout) =>
     build(checkout, false).pipe(
       Effect.catchIf(
-        (error) => error.step === "prepare" && error.layered === true,
+        (error) => error.layered === true,
         (error) =>
-          Effect.logInfo(
-            "worktree fork base prepare failed on its base; rebuilding from the platform image",
-            {
-              repository: checkout.repository.repository,
-              platform: platform.kind,
-              cause: error.cause,
-            },
-          ).pipe(Effect.andThen(build(checkout, true))),
+          Effect.logInfo("rebuilding failed layered worktree fork base from the platform image", {
+            repository: checkout.repository.repository,
+            platform: platform.kind,
+            step: error.step,
+            cause: error.cause,
+          }).pipe(Effect.andThen(build(checkout, true))),
       ),
     );
 
