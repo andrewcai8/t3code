@@ -39,7 +39,9 @@ jobs:
           release="$(git -C "$RUNNER_TEMP/t3-pstack" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1)"
           built="$(scripts/pstack/build.sh "$RUNNER_TEMP/t3-pstack" "$release" "$RUNNER_TEMP/build")"
           read -r version commit <<<"$built"
+          python3 scripts/pstack/test-shared-host-defaults.py "$RUNNER_TEMP/build/skills"
           mkdir -p "$RUNNER_TEMP/assets"
+          cp scripts/pstack/apply-shared-host-defaults.py "$RUNNER_TEMP/assets/"
           # Byte-identical archives for identical skills, so hosts swap only on a real change.
           pack() { tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - -C "$1" . | gzip -n > "$2"; }
           pack "$RUNNER_TEMP/build/skills" "$RUNNER_TEMP/assets/pstack-skills.tgz"
