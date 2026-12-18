@@ -1660,6 +1660,7 @@ it.effect(
         ),
       );
       const rebuild = e2bFake.hold("create");
+      const deleted = e2bFake.next("deleteImage");
       const forks = yield* start;
       const outcome = yield* forks.exec(request(root, { platform: "e2b" }), watcher().observer);
 
@@ -1671,7 +1672,10 @@ it.effect(
         ),
       );
       expect(record.bases).toEqual([]);
-      expect(e2bFake.calls).toContainEqual({ op: "deleteImage", imageId: "e2b-base" });
+      expect(yield* Effect.promise(() => deleted)).toEqual({
+        op: "deleteImage",
+        imageId: "e2b-base",
+      });
       yield* Effect.promise(() => rebuild.reached);
       expect(e2bFake.calls.at(-1)).toMatchObject({
         op: "create",

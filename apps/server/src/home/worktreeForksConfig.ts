@@ -234,7 +234,7 @@ export interface WorktreeForksHost {
   readonly localFirst: LocalFirstSettings | null;
   readonly maxJobMs: number;
   readonly maxCopyBackBytes: number;
-  /** Also how long a failed base build waits before the next. */
+  /** Also how long a failed base build first waits before the next. */
   readonly baseRefreshMs: number;
   /** By canonical owner/name. */
   readonly repositories: ReadonlyMap<string, ForkRepository>;

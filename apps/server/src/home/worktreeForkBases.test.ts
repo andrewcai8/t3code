@@ -219,7 +219,7 @@ it("keeps the two newest bases of the current key and drops every other image", 
     failure: { key: "k", at: 2, message: "an earlier failure" },
   };
   const built = { imageId: "im-3", sha: "c", builtAt: 3 };
-  expect(afterBuild(record, "acme/widgets", "k", built)).toEqual({
+  expect(afterBuild(record, "acme/widgets", "k", built, [])).toEqual({
     record: {
       repository: "acme/widgets",
       key: "k",
@@ -229,7 +229,7 @@ it("keeps the two newest bases of the current key and drops every other image", 
     },
     drop: ["im-1"],
   });
-  expect(afterBuild(record, "acme/widgets", "new-key", built)).toEqual({
+  expect(afterBuild(record, "acme/widgets", "new-key", built, [])).toEqual({
     record: expect.objectContaining({ key: "new-key", bases: [built] }),
     drop: ["im-2", "im-1"],
   });
@@ -532,7 +532,7 @@ it.effect(
         NodeFS.readdirSync(records)
           .filter((name) => name.endsWith(".json"))
           .sort(),
-      ).toEqual(["acme__widgets.json", "acme__widgets.modal.json"]);
+      ).toEqual(["acme__widgets.e2b.json", "acme__widgets.json", "acme__widgets.modal.json"]);
     }).pipe(Effect.scoped, Effect.provide(layer())),
 );
 
@@ -867,9 +867,13 @@ it.effect(
       expect(broken.sha).toBe(moved);
 
       const held = fake.hold("create");
+      const deleted = fake.next("deleteImage");
       yield* bases.invalidate(checkout, broken.imageId);
       expect(yield* bases.current(checkout, false)).toEqual(first);
-      expect(fake.calls).toContainEqual({ op: "deleteImage", imageId: broken.imageId });
+      expect(yield* Effect.promise(() => deleted)).toEqual({
+        op: "deleteImage",
+        imageId: broken.imageId,
+      });
       yield* Effect.promise(() => held.reached);
       held.open();
       yield* bases.idle;
