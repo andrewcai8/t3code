@@ -6,7 +6,13 @@ import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
 import { RateLimitError, SandboxError, ServiceBusyError } from "e2b";
 
-import { captureBatch, e2bBusy, forkRunScript, othersOf } from "./ForkMachines.ts";
+import {
+  captureBatch,
+  e2bBusy,
+  e2bMissingSnapshotFiles,
+  forkRunScript,
+  othersOf,
+} from "./ForkMachines.ts";
 
 it("retries an E2B start refused for room or rate, and fails one refused for anything else", () => {
   const withStatus = (statusCode: number, message = "refused") =>
@@ -15,11 +21,19 @@ it("retries an E2B start refused for room or rate, and fails one refused for any
   expect(e2bBusy(new ServiceBusyError("no capacity"))).toBe(true);
   expect(e2bBusy(withStatus(502))).toBe(true);
   expect(e2bBusy(withStatus(500, "sandbox creation failed on 3 node(s)"))).toBe(true);
-  expect(
-    e2bBusy(withStatus(500, "Failed to place sandbox: sandbox files for 'abc' not found")),
-  ).toBe(false);
+  const missingFiles = withStatus(
+    500,
+    "Failed to place sandbox: sandbox files for 'abc' not found",
+  );
+  expect(e2bBusy(missingFiles)).toBe(false);
   expect(e2bBusy(withStatus(400))).toBe(false);
   expect(e2bBusy(new Error("socket hang up"))).toBe(false);
+
+  expect(e2bMissingSnapshotFiles(missingFiles)).toBe(true);
+  expect(e2bMissingSnapshotFiles(withStatus(500, "sandbox creation failed on 3 node(s)"))).toBe(
+    false,
+  );
+  expect(e2bMissingSnapshotFiles(new Error("sandbox files for 'abc' not found"))).toBe(false);
 });
 
 it("counts every running sandbox on the account except this host's copies", () => {
