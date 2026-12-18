@@ -169,6 +169,18 @@ it.effect(
     }),
 );
 
+it.effect("the Bun launcher can require a configured fork platform", () =>
+  Effect.gen(function* () {
+    const bunShim = { requiredPlatform: "e2b" };
+    const host = yield* readWorktreeForksConfig(stateDirWith({ e2b, repositories: [], bunShim }));
+    expect(host?.bunShim).toMatchObject(bunShim);
+    const unsupported = stateDirWith({ modal, repositories: [], bunShim });
+    expect((yield* Effect.flip(readWorktreeForksConfig(unsupported))).cause).toEqual(
+      new Error("bunShim.requiredPlatform names an unconfigured platform: e2b"),
+    );
+  }),
+);
+
 it.effect(
   "bunShim false turns the shim off, and minTestFiles sets its size floor, 1 under localFirst",
   () =>

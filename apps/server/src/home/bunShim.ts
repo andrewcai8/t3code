@@ -24,6 +24,7 @@ const ownerLine = (owner: string) => `# t3-home ${owner}`;
 export interface BunShimSettings {
   readonly skipWhenSet: ReadonlyArray<string>;
   readonly minTestFiles: number;
+  readonly requiredPlatform?: "modal" | "e2b";
 }
 
 /**
@@ -42,6 +43,7 @@ real=${shellQuote(NodePath.join(binDir, REAL))}
 t3=${shellQuote(NodePath.join(binDir, "t3"))}
 skip_vars=${shellQuote(settings.skipWhenSet.join(" "))}
 min_test_files=${settings.minTestFiles}
+required_platform=${shellQuote(settings.requiredPlatform ?? "")}
 local_first_max_files=${LOCAL_FIRST_MAX_FILES}
 if ! [ -x "$real" ]; then
   real=
@@ -79,6 +81,7 @@ routable() {
   [ "\${1-}" = test ] || return 1
   [ -n "\${T3CODE_HOME-}" ] && [ -S "$T3CODE_HOME/fork.sock" ] || return 1
   for name in $skip_vars; do
+    [ -z "$required_platform" ] || break
     eval "[ -z \\"\\\${$name-}\\" ]" || return 1
   done
   [ -x "$t3" ] || return 1
@@ -106,7 +109,7 @@ routable() {
           found=$((found + 1))
         elif [ -d "$1" ]; then
           dirs=1
-          if [ "$found" -lt "$min_test_files" ]; then
+          if [ -z "$required_platform" ] && [ "$found" -lt "$min_test_files" ]; then
             found=$((found + $(test_files "$1" $((min_test_files - found)))))
           fi
         else
@@ -116,8 +119,37 @@ routable() {
     esac
     shift
   done
-  [ "$paths" -eq 0 ] || [ "$found" -ge "$min_test_files" ]
+  [ -n "$required_platform" ] || [ "$paths" -eq 0 ] || [ "$found" -ge "$min_test_files" ]
 }
+# A fork drops the host identity. Run the actual command there, including nested tests.
+if [ "\${T3_FORK_COPY-}" = 1 ]; then exec "$real" "$@"; fi
+if [ -n "$required_platform" ] && [ -n "\${T3CODE_THREAD_ID-}\${T3CODE_HOME-}" ]; then
+  case \${1-} in
+    test)
+      if [ -z "\${T3CODE_HOME-}" ] || [ ! -S "$T3CODE_HOME/fork.sock" ] || [ ! -x "$t3" ]; then
+        echo "bun: the required $required_platform runner is unavailable" >&2
+        exit 75
+      fi
+      if routable "$@"; then
+        # Automatic dispatch carries no ambient credentials. Explicit launchers can supply their inputs.
+        exec env -i HOME="$HOME" PATH="$PATH" T3CODE_HOME="$T3CODE_HOME" "$t3" fork-exec --platform "$required_platform" -- bun "$@"
+      fi
+      ;;
+    --version|-v|--revision|--help|-h|help) exec "$real" "$@" ;;
+    --no-env-file)
+      case \${2-} in
+        */*) if [ -f "$2" ]; then exec "$real" "$@"; fi ;;
+      esac
+      ;;
+    -*|run) ;;
+    */*)
+      # A project launcher invoked by path can dispatch its own work.
+      if [ -f "$1" ]; then exec "$real" "$@"; fi
+      ;;
+  esac
+  echo "bun: run this command with your project's $required_platform launcher; declare any files to bring back" >&2
+  exit 78
+fi
 if routable "$@"; then
   # Only a few named files stay local-first; a suite, a directory or a long list always gets a copy.
   if [ "$paths" -eq 1 ] && [ "$dirs" -eq 0 ] && [ "$found" -le "$local_first_max_files" ]; then
