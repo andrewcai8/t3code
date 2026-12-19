@@ -2,6 +2,10 @@ import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { expect, it, vi } from "vite-plus/test";
 import { RunId, ThreadId } from "@t3tools/contracts";
 import { resolveProfileBadges } from "./components/sidebar/SidebarProfileBar";
+import {
+  resolveSidebarRouteReveal,
+  type SidebarRouteReveal,
+} from "./components/sidebar/routeReveal";
 import { resolveThreadStatusPill } from "./components/Sidebar.logic";
 import { makeThreadFixture } from "./test-fixtures";
 import {
@@ -171,4 +175,47 @@ it("rolls up listed, awake threads and gives Needs you priority over failures, r
   });
   expect(result.get(null)).toEqual(result.get("work"));
   expect(result.has("other")).toBe(false);
+});
+
+it("settles a pending route reveal when the user switches profiles explicitly", () => {
+  const thread = makeThreadFixture();
+  const routeKey = threadKey({ environmentId: thread.environmentId, threadId: thread.id });
+  const other = makeThreadFixture({ id: ThreadId.make("other-thread") });
+  const otherKey = threadKey({ environmentId: other.environmentId, threadId: other.id });
+  const reveal: SidebarRouteReveal = { observedKey: null, pendingKey: null };
+  const narrowScope = new Set(["local:other-project"]);
+  const base = {
+    reveal,
+    routeKeyInPlace: false,
+    isSearching: false,
+    delegatedUnderParent: new Set<string>(),
+    findThread: (key: string) => (key === routeKey ? thread : key === otherKey ? other : undefined),
+  };
+
+  expect(
+    resolveSidebarRouteReveal({
+      ...base,
+      routeKey,
+      scopedProjectKeys: null,
+      profileSelectionVersion: 0,
+    }),
+  ).toEqual({ pendingKey: routeKey, widensScope: false });
+
+  expect(
+    resolveSidebarRouteReveal({
+      ...base,
+      routeKey,
+      scopedProjectKeys: narrowScope,
+      profileSelectionVersion: 1,
+    }),
+  ).toEqual({ pendingKey: null, widensScope: false });
+
+  expect(
+    resolveSidebarRouteReveal({
+      ...base,
+      routeKey: otherKey,
+      scopedProjectKeys: narrowScope,
+      profileSelectionVersion: 1,
+    }),
+  ).toEqual({ pendingKey: otherKey, widensScope: true });
 });

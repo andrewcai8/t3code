@@ -23,6 +23,15 @@ export function dealProfile(sidebar: HTMLElement, direction: number) {
   );
 }
 
+function hasHorizontalScroller(path: readonly EventTarget[], view: Window): boolean {
+  for (const element of path) {
+    if (!(element instanceof Element) || element.scrollWidth <= element.clientWidth) continue;
+    const { overflowX } = view.getComputedStyle(element);
+    if (overflowX === "auto" || overflowX === "scroll") return true;
+  }
+  return false;
+}
+
 export function listenForProfileSwipes(sidebar: HTMLElement, step: (direction: number) => void) {
   const view = sidebar.ownerDocument.defaultView!;
   const reducedMotion = view.matchMedia("(prefers-reduced-motion: reduce)");
@@ -48,6 +57,9 @@ export function listenForProfileSwipes(sidebar: HTMLElement, step: (direction: n
   };
   const wheel = (event: WheelEvent) => {
     if (event.ctrlKey || event.shiftKey || event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) return;
+    if (x === 0 && y === 0 && hasHorizontalScroller(event.composedPath(), view)) {
+      locked = true;
+    }
     view.clearTimeout(timer);
     timer = view.setTimeout(reset, GESTURE_GAP_MS);
     if (locked) return;

@@ -1164,6 +1164,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const projectGroupsRef = useRef(projectGroups);
   const sidebarProfiles = useSidebarProfilesStore((state) => state.profiles);
   const activeProfile = useSidebarProfilesStore(activeSidebarProfile);
+  const profileSelectionVersion = useSidebarProfilesStore((state) => state.selectionVersion);
   const requestEditProfile = useSidebarProfilesStore((state) => state.requestEditProfile);
   const threadLastVisitedAtById = useUiStateStore((state) =>
     sidebarProfiles.length > 0 ? state.threadLastVisitedAtById : null,
@@ -1255,9 +1256,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scrollSidebarToTop(sidebarContentRef.current);
   };
   const setProjectScopeKeys = useStableCallback((keys: readonly string[]) => {
-    if (!activeProfile) applyProjectScopeKeys(keys);
-    else if (keys.length === 0) selectSidebarProfile(null);
-    else useSidebarProfilesStore.getState().updateProfile(activeProfile.id, { projectKeys: keys });
+    if (useSidebarProfilesStore.getState().activeProfileId !== null) {
+      useSidebarProfilesStore.getState().setActiveProfileId(null);
+    }
+    applyProjectScopeKeys(keys);
   });
   const effectiveProjectScopeKeys = activeProfile
     ? activeProfile.projectKeys
@@ -1327,6 +1329,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     isSearching: !showThreadList,
     scopedProjectKeys: chosenScopeProjectKeys,
     delegatedUnderParent,
+    profileSelectionVersion,
     // An unsent draft's key names no thread, so it never scans the list.
     findThread: (key) =>
       key === routeRowThreadKey
@@ -1343,6 +1346,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const changeEnvironmentFilter = useStableCallback((next: ReadonlySet<EnvironmentId>) => {
     const leavesProfile =
       activeProfile !== null &&
+      next.size < environments.length &&
       chosenProjectGroups.length > 0 &&
       chosenProjectGroups.every((group) =>
         group.memberProjectRefs.every((ref) => next.has(ref.environmentId)),

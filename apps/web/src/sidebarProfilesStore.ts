@@ -23,6 +23,7 @@ interface PersistedProfiles {
 
 interface SidebarProfilesStore extends PersistedProfiles {
   readonly pendingEditProfileId: string | null;
+  readonly selectionVersion: number;
   readonly createProfile: (
     projectKeys: readonly string[],
     resolve?: MessageResolver,
@@ -135,8 +136,9 @@ function resetSidebarScopeViewport(resetScroll = true) {
 export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) => ({
   ...readProfiles(),
   pendingEditProfileId: null,
+  selectionVersion: 0,
   createProfile(projectKeys, resolve = mSource) {
-    const { profiles } = get();
+    const { profiles, selectionVersion } = get();
     let number = profiles.length + 1;
     let name: string;
     do {
@@ -149,12 +151,16 @@ export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) =
       color: NEW_COLORS[profiles.length % NEW_COLORS.length]?.value ?? "blue",
       projectKeys: cleanKeys(projectKeys),
     };
-    set({ profiles: [...profiles, profile], activeProfileId: profile.id });
+    set({
+      profiles: [...profiles, profile],
+      activeProfileId: profile.id,
+      selectionVersion: selectionVersion + 1,
+    });
     resetSidebarScopeViewport();
     return profile;
   },
   updateProfile(id, patch) {
-    const { profiles, activeProfileId } = get();
+    const { profiles, activeProfileId, selectionVersion } = get();
     const profile = profiles.find((candidate) => candidate.id === id);
     if (!profile) return;
     const updated = {
@@ -163,34 +169,66 @@ export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) =
       color: patch.color ?? profile.color,
       projectKeys: patch.projectKeys ? cleanKeys(patch.projectKeys) : profile.projectKeys,
     };
-    set({ profiles: profiles.map((candidate) => (candidate === profile ? updated : candidate)) });
-    if (id === activeProfileId && patch.projectKeys) resetSidebarScopeViewport();
+    const activeScopeChanged = id === activeProfileId && patch.projectKeys !== undefined;
+    set({
+      profiles: profiles.map((candidate) => (candidate === profile ? updated : candidate)),
+      ...(activeScopeChanged ? { selectionVersion: selectionVersion + 1 } : {}),
+    });
+    if (activeScopeChanged) resetSidebarScopeViewport();
   },
   deleteProfile(id) {
-    const { profiles, activeProfileId, pendingEditProfileId } = get();
+    const { profiles, activeProfileId, pendingEditProfileId, selectionVersion } = get();
+    const wasActive = activeProfileId === id;
     set({
       profiles: profiles.filter((profile) => profile.id !== id),
-      activeProfileId: activeProfileId === id ? null : activeProfileId,
+      activeProfileId: wasActive ? null : activeProfileId,
       pendingEditProfileId: pendingEditProfileId === id ? null : pendingEditProfileId,
+      ...(wasActive ? { selectionVersion: selectionVersion + 1 } : {}),
     });
-    if (activeProfileId === id) {
+    if (wasActive) {
       useUiStateStore.getState().setSidebarProjectScopeKeys([]);
       resetSidebarScopeViewport();
     }
   },
   setActiveProfileId(id) {
-    set({ activeProfileId: get().profiles.some((profile) => profile.id === id) ? id : null });
+    const { profiles, activeProfileId, selectionVersion } = get();
+    const nextId = profiles.some((profile) => profile.id === id) ? id : null;
+    if (nextId === activeProfileId) return;
+    set({ activeProfileId: nextId, selectionVersion: selectionVersion + 1 });
   },
   requestEditProfile: (id) => set({ pendingEditProfileId: id }),
   clearPendingEditProfile: () => set({ pendingEditProfileId: null }),
 }));
 
+let syncingFromStorage = false;
+
 useSidebarProfilesStore.subscribe(({ profiles, activeProfileId }, previous) => {
+  if (syncingFromStorage) return;
   if (profiles === previous.profiles && activeProfileId === previous.activeProfileId) return;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ profiles, activeProfileId }));
   } catch {}
 });
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== STORAGE_KEY) return;
+    const next = decodeSidebarProfiles(event.newValue);
+    syncingFromStorage = true;
+    try {
+      const { pendingEditProfileId, selectionVersion } = useSidebarProfilesStore.getState();
+      useSidebarProfilesStore.setState({
+        ...next,
+        pendingEditProfileId: next.profiles.some((profile) => profile.id === pendingEditProfileId)
+          ? pendingEditProfileId
+          : null,
+        selectionVersion: selectionVersion + 1,
+      });
+    } finally {
+      syncingFromStorage = false;
+    }
+  });
+}
 
 export function selectSidebarProfile(
   id: string | null,

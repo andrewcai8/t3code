@@ -64,7 +64,11 @@ export function resolveProfileBadges(
     }
   }
   const badges = new Map<string | null, BadgeTally>();
-  function add(id: string | null, kind: ThreadStatusBadgeKind, pill: ThreadStatusPill) {
+  function add(
+    id: string | null,
+    pill: ThreadStatusPill & { readonly badgeKind: ThreadStatusBadgeKind },
+  ) {
+    const kind = pill.badgeKind;
     let badge = badges.get(id);
     if (!badge) {
       badge = {
@@ -91,10 +95,11 @@ export function resolveProfileBadges(
       thread: lastVisitedAt === thread.lastVisitedAt ? thread : { ...thread, lastVisitedAt },
     });
     if (!pill?.badgeKind) continue;
-    add(null, pill.badgeKind, pill);
+    const badgedPill = { ...pill, badgeKind: pill.badgeKind };
+    add(null, badgedPill);
     const group = input.projectGroupByKey.get(`${thread.environmentId}:${thread.projectId}`);
     if (!group) continue;
-    for (const id of profileIds.get(group.projectKey) ?? []) add(id, pill.badgeKind, pill);
+    for (const id of profileIds.get(group.projectKey) ?? []) add(id, badgedPill);
   }
   return badges;
 }
@@ -370,9 +375,14 @@ function ProfileEditor(props: {
   const { profile } = props;
   const [name, setName] = useState(profile.name);
 
-  const commitName = () => {
-    const trimmed = name.trim();
+  const handleNameChange = (next: string) => {
+    setName(next);
+    const trimmed = next.trim();
     if (trimmed && trimmed !== profile.name) updateProfile(profile.id, { name: trimmed });
+  };
+
+  const restoreBlankName = () => {
+    const trimmed = name.trim();
     setName(trimmed || profile.name);
   };
 
@@ -391,12 +401,12 @@ function ProfileEditor(props: {
         value={name}
         autoFocus
         onFocus={(event) => event.currentTarget.select()}
-        onChange={(event) => setName(event.currentTarget.value)}
-        onBlur={commitName}
+        onChange={(event) => handleNameChange(event.currentTarget.value)}
+        onBlur={restoreBlankName}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.nativeEvent.isComposing) {
             event.preventDefault();
-            commitName();
+            restoreBlankName();
             props.onDone();
           }
         }}

@@ -263,7 +263,7 @@ it("switches sidebar profiles and preserves membership when an environment hides
 
   await button("New profile").click();
   await name.fill("Personal");
-  await userEvent.keyboard("{Enter}");
+  await userEvent.keyboard("{Escape}");
   await expect.element(screen.getByText("No projects in Personal yet")).toBeVisible();
   await expect.element(api).not.toBeInTheDocument();
   await expect.element(web).not.toBeInTheDocument();
@@ -287,6 +287,15 @@ it("switches sidebar profiles and preserves membership when an environment hides
   await button("Work").click();
   await expect.element(web).not.toBeInTheDocument();
   await button("Show all environments").click();
+  await expect.element(api).toBeInTheDocument();
+  await expect.element(web).not.toBeInTheDocument();
+
+  await screen.getByRole("combobox", { name: "Projects: api" }).click();
+  await page.getByRole("option", { name: /web/ }).click();
+  await expect.element(button("All projects")).toHaveAttribute("aria-pressed", "true");
+  await expect.element(web).toBeInTheDocument();
+  await expect.element(api).not.toBeInTheDocument();
+  await button("Work").click();
   await expect.element(api).toBeInTheDocument();
   await expect.element(web).not.toBeInTheDocument();
 
