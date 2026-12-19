@@ -6,6 +6,7 @@ import { resolveThreadStatusPill } from "./components/Sidebar.logic";
 import { makeThreadFixture } from "./test-fixtures";
 import {
   decodeSidebarProfiles,
+  effectiveSidebarProjectScopeKeys,
   resolveSidebarProfileScopeMode,
   selectSidebarProfile,
   useSidebarProfilesStore,
@@ -43,6 +44,7 @@ it("persists membership and selection together, leaving edit requests in memory"
   stack.defer(() => useSidebarProfilesStore.setState(profiles, true));
   const ui = useUiStateStore.getState();
   stack.defer(() => useUiStateStore.setState(ui, true));
+  useUiStateStore.setState({ sidebarProjectScopeKeys: ["legacy"] });
   const profile = profiles.createProfile(["api"]);
   profiles.requestEditProfile(profile.id);
   profiles.updateProfile(profile.id, {
@@ -50,7 +52,13 @@ it("persists membership and selection together, leaving edit requests in memory"
     color: "blue",
     projectKeys: ["api", "web"],
   });
-  expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual(["api", "web"]);
+  expect(
+    effectiveSidebarProjectScopeKeys(
+      useSidebarProfilesStore.getState(),
+      useUiStateStore.getState().sidebarProjectScopeKeys,
+    ),
+  ).toEqual(["api", "web"]);
+  expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual(["legacy"]);
   const raw = storage.get("t3code:sidebar-profiles:v1")!;
   expect(JSON.parse(raw)).not.toHaveProperty("pendingEditProfileId");
   expect(decodeSidebarProfiles(raw)).toEqual({
@@ -59,8 +67,19 @@ it("persists membership and selection together, leaving edit requests in memory"
   });
   selectSidebarProfile(null);
   expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([]);
+  expect(
+    effectiveSidebarProjectScopeKeys(
+      useSidebarProfilesStore.getState(),
+      useUiStateStore.getState().sidebarProjectScopeKeys,
+    ),
+  ).toEqual([]);
   selectSidebarProfile(profile.id);
-  expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual(["api", "web"]);
+  expect(
+    effectiveSidebarProjectScopeKeys(
+      useSidebarProfilesStore.getState(),
+      useUiStateStore.getState().sidebarProjectScopeKeys,
+    ),
+  ).toEqual(["api", "web"]);
   profiles.deleteProfile(profile.id);
   expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([]);
   expect(useSidebarProfilesStore.getState().activeProfileId).toBeNull();

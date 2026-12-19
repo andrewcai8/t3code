@@ -115,19 +115,25 @@ export function activeSidebarProfile(state: PersistedProfiles) {
   return state.profiles.find((profile) => profile.id === state.activeProfileId) ?? null;
 }
 
-function applyProfileScope(profile: SidebarProfile | null) {
-  useThreadSelectionStore.getState().clearSelection();
-  // Both All projects and an empty profile have no keys. Publish the switch even then.
-  useUiStateStore.setState({ sidebarProjectScopeKeys: [...(profile?.projectKeys ?? [])] });
+export function effectiveSidebarProjectScopeKeys(
+  profileState: PersistedProfiles,
+  uiProjectScopeKeys: readonly string[],
+): readonly string[] {
+  const profile = activeSidebarProfile(profileState);
+  return profile ? profile.projectKeys : uiProjectScopeKeys;
 }
 
-const initial = readProfiles();
-const restored = activeSidebarProfile(initial);
-// UI preferences are debounced and may still reflect the previous profile after a reload.
-if (restored) useUiStateStore.getState().setSidebarProjectScopeKeys(restored.projectKeys);
+function resetSidebarScopeViewport(resetScroll = true) {
+  useThreadSelectionStore.getState().clearSelection();
+  if (resetScroll && typeof document !== "undefined") {
+    document
+      .querySelector<HTMLElement>('[data-slot="sidebar"] [data-slot="scroll-area-viewport"]')
+      ?.scrollTo({ top: 0 });
+  }
+}
 
 export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) => ({
-  ...initial,
+  ...readProfiles(),
   pendingEditProfileId: null,
   createProfile(projectKeys, resolve = mSource) {
     const { profiles } = get();
@@ -144,7 +150,7 @@ export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) =
       projectKeys: cleanKeys(projectKeys),
     };
     set({ profiles: [...profiles, profile], activeProfileId: profile.id });
-    applyProfileScope(profile);
+    resetSidebarScopeViewport();
     return profile;
   },
   updateProfile(id, patch) {
@@ -158,7 +164,7 @@ export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) =
       projectKeys: patch.projectKeys ? cleanKeys(patch.projectKeys) : profile.projectKeys,
     };
     set({ profiles: profiles.map((candidate) => (candidate === profile ? updated : candidate)) });
-    if (id === activeProfileId && patch.projectKeys) applyProfileScope(updated);
+    if (id === activeProfileId && patch.projectKeys) resetSidebarScopeViewport();
   },
   deleteProfile(id) {
     const { profiles, activeProfileId, pendingEditProfileId } = get();
@@ -167,7 +173,10 @@ export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) =
       activeProfileId: activeProfileId === id ? null : activeProfileId,
       pendingEditProfileId: pendingEditProfileId === id ? null : pendingEditProfileId,
     });
-    if (activeProfileId === id) applyProfileScope(null);
+    if (activeProfileId === id) {
+      useUiStateStore.getState().setSidebarProjectScopeKeys([]);
+      resetSidebarScopeViewport();
+    }
   },
   setActiveProfileId(id) {
     set({ activeProfileId: get().profiles.some((profile) => profile.id === id) ? id : null });
@@ -180,12 +189,14 @@ useSidebarProfilesStore.subscribe(({ profiles, activeProfileId }, previous) => {
   if (profiles === previous.profiles && activeProfileId === previous.activeProfileId) return;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ profiles, activeProfileId }));
-  } catch {
-    // Private browsing and quota limits can make storage unavailable.
-  }
+  } catch {}
 });
 
-export function selectSidebarProfile(id: string | null) {
+export function selectSidebarProfile(
+  id: string | null,
+  options?: { readonly resetScroll?: boolean },
+) {
   useSidebarProfilesStore.getState().setActiveProfileId(id);
-  applyProfileScope(activeSidebarProfile(useSidebarProfilesStore.getState()));
+  if (id === null) useUiStateStore.getState().setSidebarProjectScopeKeys([]);
+  resetSidebarScopeViewport(options?.resetScroll ?? true);
 }

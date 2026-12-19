@@ -57,7 +57,11 @@ import {
   buildSidebarProjectSnapshots,
   resolveSidebarProjectScope,
 } from "../sidebarProjectGrouping";
-import { useSidebarProfilesStore } from "../sidebarProfilesStore";
+import {
+  activeSidebarProfile,
+  effectiveSidebarProjectScopeKeys,
+  useSidebarProfilesStore,
+} from "../sidebarProfilesStore";
 import { useUiStateStore } from "../uiStateStore";
 import { environmentProjects } from "../state/projects";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -513,7 +517,8 @@ export function startThreadNotifications(
 
   const syncProjectScope = () => {
     const settings = selectProjectGroupingSettings(getClientSettings());
-    const hasActiveProfile = useSidebarProfilesStore.getState().activeProfileId !== null;
+    const profileState = useSidebarProfilesStore.getState();
+    const hasActiveProfile = activeSidebarProfile(profileState) !== null;
     const { sidebarProjectScopeKeys, sidebarExcludedEnvironmentIds } = useUiStateStore.getState();
     const groups = buildSidebarProjectSnapshots(
       {
@@ -530,7 +535,7 @@ export function startThreadNotifications(
     );
     const scope = resolveSidebarProjectScope({
       groups,
-      keys: sidebarProjectScopeKeys,
+      keys: effectiveSidebarProjectScopeKeys(profileState, sidebarProjectScopeKeys),
       hasActiveProfile,
       settings,
     });
@@ -538,7 +543,20 @@ export function startThreadNotifications(
     closeHiddenPending();
   };
   const unsubscribeProjectScope = useUiStateStore.subscribe((state, previous) => {
-    if (state.sidebarProjectScopeKeys !== previous.sidebarProjectScopeKeys) syncProjectScope();
+    if (
+      state.sidebarProjectScopeKeys !== previous.sidebarProjectScopeKeys ||
+      state.sidebarExcludedEnvironmentIds !== previous.sidebarExcludedEnvironmentIds
+    ) {
+      syncProjectScope();
+    }
+  });
+  const unsubscribeProfileScope = useSidebarProfilesStore.subscribe((state, previous) => {
+    if (
+      state.profiles !== previous.profiles ||
+      state.activeProfileId !== previous.activeProfileId
+    ) {
+      syncProjectScope();
+    }
   });
   const unsubscribeProjects = [
     registry.subscribe(environmentProjects.projectsAtom, syncProjectScope),
@@ -568,6 +586,7 @@ export function startThreadNotifications(
   return () => {
     unsubscribeSettings();
     unsubscribeProjectScope();
+    unsubscribeProfileScope();
     for (const unsubscribe of unsubscribeProjects) unsubscribe();
     unsubscribeEnvironmentIds();
     for (const unsubscribe of unsubscribeHidden) unsubscribe();

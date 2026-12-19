@@ -1259,18 +1259,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     else if (keys.length === 0) selectSidebarProfile(null);
     else useSidebarProfilesStore.getState().updateProfile(activeProfile.id, { projectKeys: keys });
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- palette and editor switches also reset the sidebar viewport
-  useEffect(
-    () =>
-      useSidebarProfilesStore.subscribe((state, previous) => {
-        if (
-          activeSidebarProfile(state)?.projectKeys !== activeSidebarProfile(previous)?.projectKeys
-        ) {
-          scrollSidebarToTop(sidebarContentRef.current);
-        }
-      }),
-    [],
-  );
+  const effectiveProjectScopeKeys = activeProfile
+    ? activeProfile.projectKeys
+    : persistedProjectScopeKeys;
   // A scope whose project is gone reads as all projects once every snapshot has
   // loaded. The stored keys are left alone, so the scope returns with its project.
   // An archived project's scope reads as all projects, matching the menu.
@@ -1285,7 +1276,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopedProjectKeys: chosenScopeProjectKeys,
   } = resolveSidebarProjectScope({
     groups: projectGroups,
-    keys: persistedProjectScopeKeys,
+    keys: effectiveProjectScopeKeys,
     hasActiveProfile: activeProfile !== null,
     settings: projectGroupingSettings,
     canClearMissingScope: allProjectSnapshotsReady && allProjectConfigsReady,
@@ -1357,19 +1348,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         group.memberProjectRefs.every((ref) => next.has(ref.environmentId)),
       );
     if (leavesProfile) useSidebarProfilesStore.getState().setActiveProfileId(null);
+    clearSelection();
+    setSearchHighlightKey(null);
+    scrollSidebarToTop(sidebarContentRef.current);
+    if (activeProfile !== null && !leavesProfile) {
+      useUiStateStore.setState({ sidebarExcludedEnvironmentIds: [...next] });
+      return;
+    }
     const keys = leavesProfile
       ? []
-      : (activeProfile?.projectKeys ??
-        filterSidebarProjectScopeKeysByEnvironment({
+      : filterSidebarProjectScopeKeysByEnvironment({
           groups: projectGroups,
           environmentIds: environments.map((environment) => environment.environmentId),
           keys: persistedProjectScopeKeys,
           settings: projectGroupingSettings,
           excludedEnvironmentIds: next,
-        }));
-    clearSelection();
-    setSearchHighlightKey(null);
-    scrollSidebarToTop(sidebarContentRef.current);
+        });
     useUiStateStore.setState({
       sidebarExcludedEnvironmentIds: [...next],
       sidebarProjectScopeKeys: [...keys],
@@ -1378,7 +1372,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const toggleProjectScopeKey = useStableCallback((key: string) =>
     setProjectScopeKeys(
       projectScopeKeys.includes(key)
-        ? persistedProjectScopeKeys.filter(
+        ? effectiveProjectScopeKeys.filter(
             (candidate) =>
               resolveSidebarProjectScopeKey({
                 groups: projectGroups,
@@ -1386,7 +1380,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 settings: projectGroupingSettings,
               }) !== key,
           )
-        : [...persistedProjectScopeKeys, key],
+        : [...effectiveProjectScopeKeys, key],
     ),
   );
   // The widened scope outlives the reveal, so it is written back to the persisted
@@ -1396,7 +1390,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes a route reveal's widened project scope back to the persisted sidebar scope and clears selection
   useEffect(() => {
     if (!revealWidensScope) return;
-    selectSidebarProfile(null);
+    selectSidebarProfile(null, { resetScroll: false });
   }, [revealWidensScope]);
   const revealActiveRow = useActiveRowReveal(routeReveal, routeRevealKey, routeKeyInPlace);
   const [departingThreadKey, setDepartingThreadKey] = useState<string | null>(null);
