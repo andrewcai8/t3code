@@ -84,6 +84,10 @@ it("persists membership and selection together, leaving edit requests in memory"
       useUiStateStore.getState().sidebarProjectScopeKeys,
     ),
   ).toEqual(["api", "web"]);
+  const versionBeforeWidening = useSidebarProfilesStore.getState().selectionVersion;
+  selectSidebarProfile(null, { resetScroll: false, settleRouteReveal: false });
+  expect(useSidebarProfilesStore.getState().selectionVersion).toBe(versionBeforeWidening);
+  selectSidebarProfile(profile.id);
   profiles.deleteProfile(profile.id);
   expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([]);
   expect(useSidebarProfilesStore.getState().activeProfileId).toBeNull();

@@ -30,7 +30,10 @@ interface SidebarProfilesStore extends PersistedProfiles {
   ) => SidebarProfile;
   readonly updateProfile: (id: string, patch: Partial<Omit<SidebarProfile, "id">>) => void;
   readonly deleteProfile: (id: string) => void;
-  readonly setActiveProfileId: (id: string | null) => void;
+  readonly setActiveProfileId: (
+    id: string | null,
+    options?: { readonly settleRouteReveal?: boolean },
+  ) => void;
   readonly requestEditProfile: (id: string) => void;
   readonly clearPendingEditProfile: () => void;
 }
@@ -190,11 +193,14 @@ export const useSidebarProfilesStore = create<SidebarProfilesStore>((set, get) =
       resetSidebarScopeViewport();
     }
   },
-  setActiveProfileId(id) {
+  setActiveProfileId(id, options) {
     const { profiles, activeProfileId, selectionVersion } = get();
     const nextId = profiles.some((profile) => profile.id === id) ? id : null;
     if (nextId === activeProfileId) return;
-    set({ activeProfileId: nextId, selectionVersion: selectionVersion + 1 });
+    set({
+      activeProfileId: nextId,
+      ...(options?.settleRouteReveal === false ? {} : { selectionVersion: selectionVersion + 1 }),
+    });
   },
   requestEditProfile: (id) => set({ pendingEditProfileId: id }),
   clearPendingEditProfile: () => set({ pendingEditProfileId: null }),
@@ -216,14 +222,20 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     const next = decodeSidebarProfiles(event.newValue);
     syncingFromStorage = true;
     try {
-      const { pendingEditProfileId, selectionVersion } = useSidebarProfilesStore.getState();
+      const { activeProfileId, pendingEditProfileId, selectionVersion } =
+        useSidebarProfilesStore.getState();
+      const activeDeleted =
+        activeProfileId !== null &&
+        !next.profiles.some((profile) => profile.id === activeProfileId);
       useSidebarProfilesStore.setState({
-        ...next,
+        profiles: next.profiles,
+        activeProfileId: activeDeleted ? null : activeProfileId,
         pendingEditProfileId: next.profiles.some((profile) => profile.id === pendingEditProfileId)
           ? pendingEditProfileId
           : null,
-        selectionVersion: selectionVersion + 1,
+        ...(activeDeleted ? { selectionVersion: selectionVersion + 1 } : {}),
       });
+      if (activeDeleted) useUiStateStore.getState().setSidebarProjectScopeKeys([]);
     } finally {
       syncingFromStorage = false;
     }
@@ -232,9 +244,11 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 
 export function selectSidebarProfile(
   id: string | null,
-  options?: { readonly resetScroll?: boolean },
+  options?: { readonly resetScroll?: boolean; readonly settleRouteReveal?: boolean },
 ) {
-  useSidebarProfilesStore.getState().setActiveProfileId(id);
+  useSidebarProfilesStore
+    .getState()
+    .setActiveProfileId(id, { settleRouteReveal: options?.settleRouteReveal ?? true });
   if (id === null) useUiStateStore.getState().setSidebarProjectScopeKeys([]);
   resetSidebarScopeViewport(options?.resetScroll ?? true);
 }

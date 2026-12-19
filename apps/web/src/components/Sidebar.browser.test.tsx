@@ -306,6 +306,66 @@ it("switches sidebar profiles and preserves membership when an environment hides
   await expect.element(web).toBeInTheDocument();
 });
 
+it("scrolls the revealed row into view when navigating outside the active profile", async () => {
+  using stack = new DisposableStack();
+  const ui = useUiStateStore.getState();
+  const profiles = useSidebarProfilesStore.getState();
+  stack.defer(() => useUiStateStore.setState(ui, true));
+  stack.defer(() => useSidebarProfilesStore.setState(profiles, true));
+  const web = project("web");
+  const api = project("api");
+  vi.mocked(useProjects).mockReturnValue([web, api]);
+  const threads = [threadShell(api.id, 0), threadShell(web.id, 1)];
+  vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+  stack.defer(() => vi.mocked(useProjects).mockRestore());
+  stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+  stack.defer(() => vi.mocked(useThreadRouteTarget).mockRestore());
+  stack.defer(() => vi.mocked(useHandleNewThread).mockRestore());
+  const route = (threadRef: ScopedThreadRef) => {
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: null,
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn(),
+      routeDraftId: null,
+      routeThreadRef: threadRef,
+    });
+  };
+  route(scopeThreadRef(threads[0]!.environmentId, threads[0]!.id));
+  useUiStateStore.setState({ sidebarProjectScopeKeys: [], sidebarExcludedEnvironmentIds: [] });
+  const profile = useSidebarProfilesStore.getState().createProfile(["local:/projects/api"]);
+  stack.defer(() => useSidebarProfilesStore.getState().deleteProfile(profile.id));
+
+  const reveal = { observedKey: null, pendingKey: null };
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar routeReveal={reveal} />
+    </SidebarProvider>,
+  );
+  await expect.element(screen.getByText("Thread 0").first()).toBeInTheDocument();
+  await expect.element(screen.getByText("Thread 1").first()).not.toBeInTheDocument();
+  await vi.waitFor(() => expect(reveal.pendingKey).toBeNull());
+
+  using scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
+  route(scopeThreadRef(threads[1]!.environmentId, threads[1]!.id));
+  await screen.rerender(
+    <SidebarProvider>
+      <Sidebar routeReveal={reveal} />
+    </SidebarProvider>,
+  );
+  await expect.element(screen.getByText("Thread 1").first()).toBeInTheDocument();
+  await vi.waitFor(() => {
+    expect(useSidebarProfilesStore.getState().activeProfileId).toBeNull();
+    expect(
+      scrollIntoView.mock.contexts.some((element) =>
+        (element as Element).textContent?.includes("Thread 1"),
+      ),
+    ).toBe(true);
+  });
+});
+
 it("offers a way back when the environment filter hides every thread", async () => {
   using stack = new DisposableStack();
   const ui = useUiStateStore.getState();
