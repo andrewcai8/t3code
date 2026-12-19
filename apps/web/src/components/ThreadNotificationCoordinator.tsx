@@ -57,6 +57,7 @@ import {
   buildSidebarProjectSnapshots,
   resolveSidebarProjectScope,
 } from "../sidebarProjectGrouping";
+import { useSidebarProfilesStore } from "../sidebarProfilesStore";
 import { useUiStateStore } from "../uiStateStore";
 import { environmentProjects } from "../state/projects";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -395,7 +396,7 @@ export function startThreadNotifications(
       unsubscribe: () => {},
       gate: createThreadNotificationGate<ThreadId>((threadId, kind) => {
         const state = entry.previous.get(threadId);
-        if (!state) return;
+        if (!state || !inProjectScope(environmentId, state.thread)) return;
         void getMessages().then((m) => {
           if (watched.get(environmentId) !== entry) return;
           const current = entry.previous.get(threadId);
@@ -512,9 +513,14 @@ export function startThreadNotifications(
 
   const syncProjectScope = () => {
     const settings = selectProjectGroupingSettings(getClientSettings());
+    const hasActiveProfile = useSidebarProfilesStore.getState().activeProfileId !== null;
+    const { sidebarProjectScopeKeys, sidebarExcludedEnvironmentIds } = useUiStateStore.getState();
     const groups = buildSidebarProjectSnapshots(
       {
         projects: registry.get(environmentProjects.projectsAtom),
+        excludedEnvironmentIds: hasActiveProfile
+          ? new Set(sidebarExcludedEnvironmentIds)
+          : undefined,
         settings,
         groupScratchProjects: true,
         primaryEnvironmentId: registry.get(primaryEnvironmentIdAtom),
@@ -524,7 +530,8 @@ export function startThreadNotifications(
     );
     const scope = resolveSidebarProjectScope({
       groups,
-      keys: useUiStateStore.getState().sidebarProjectScopeKeys,
+      keys: sidebarProjectScopeKeys,
+      hasActiveProfile,
       settings,
     });
     scopedProjectKeys = scope.scopedProjectKeys;

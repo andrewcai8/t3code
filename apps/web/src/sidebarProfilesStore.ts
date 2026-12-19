@@ -117,7 +117,8 @@ export function activeSidebarProfile(state: PersistedProfiles) {
 
 function applyProfileScope(profile: SidebarProfile | null) {
   useThreadSelectionStore.getState().clearSelection();
-  useUiStateStore.getState().setSidebarProjectScopeKeys(profile?.projectKeys ?? []);
+  // Both All projects and an empty profile have no keys. Publish the switch even then.
+  useUiStateStore.setState({ sidebarProjectScopeKeys: [...(profile?.projectKeys ?? [])] });
 }
 
 const initial = readProfiles();

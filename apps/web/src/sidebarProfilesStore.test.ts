@@ -1,4 +1,9 @@
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { expect, it, vi } from "vite-plus/test";
+import { RunId, ThreadId } from "@t3tools/contracts";
+import { resolveProfileBadges } from "./components/sidebar/SidebarProfileBar";
+import { resolveThreadStatusPill } from "./components/Sidebar.logic";
+import { makeThreadFixture } from "./test-fixtures";
 import {
   decodeSidebarProfiles,
   resolveSidebarProfileScopeMode,
@@ -77,4 +82,74 @@ it("keeps unavailable profiles scoped until a route reveal leaves the profile", 
   expect(
     resolveSidebarProfileScopeMode({ ...base, activeProfile: work, revealWidensScope: true }).kind,
   ).toBe("all");
+});
+
+it("rolls up listed, awake threads and gives Needs you priority over failures, results and work", () => {
+  const now = "2026-03-09T10:05:00.000Z";
+  const earlier = "2026-03-09T10:00:00.000Z";
+  const run = {
+    runId: RunId.make("1"),
+    assistantMessageId: null,
+    requestedAt: earlier,
+    startedAt: earlier,
+    completedAt: now,
+  };
+  const working = makeThreadFixture({ remoteWorking: true });
+  const done = makeThreadFixture({ latestRun: { ...run, status: "completed" } });
+  const failed = makeThreadFixture({ latestRun: { ...run, status: "failed" } });
+  const question = makeThreadFixture({
+    hasPendingUserInput: true,
+    pendingBackgroundTasks: [
+      {
+        taskId: "login",
+        kind: "command",
+        description: "Sign in",
+        awaited: true,
+        needsUserAction: true,
+      },
+    ],
+  });
+  const hidden = ThreadId.make("hidden");
+  const home = ThreadId.make("home");
+  const threads = [
+    working,
+    makeThreadFixture({ remoteWorking: true, snoozedUntil: "2026-03-10T10:00:00.000Z" }),
+    makeThreadFixture({ hasPendingApprovals: true, archivedAt: earlier }),
+    makeThreadFixture({ hasPendingApprovals: true, id: hidden }),
+    makeThreadFixture({ hasPendingApprovals: true, id: home }),
+  ];
+  const badges = () =>
+    resolveProfileBadges({
+      profiles: [work, { ...work, id: "other", projectKeys: ["web"] }],
+      projectGroupByKey: new Map([
+        [`${working.environmentId}:${working.projectId}`, { projectKey: "api" }],
+      ]),
+      threads,
+      now,
+      delegatedUnderParent: new Set([
+        threadKey({ environmentId: working.environmentId, threadId: hidden }),
+      ]),
+      homeThread: { environmentId: working.environmentId, threadId: home },
+      lastVisitedAt: () => earlier,
+    });
+  expect(badges().get("work")).toMatchObject({ kind: "working", pulse: true, working: 1 });
+  threads.push(done);
+  expect(badges().get("work")?.kind).toBe("done");
+  threads.push(failed);
+  expect(badges().get("work")?.kind).toBe("failed");
+  threads.push(question);
+  const pill = resolveThreadStatusPill({ thread: question });
+  expect(pill?.label).toBe("Needs you");
+  const result = badges();
+  expect(result.get("work")).toMatchObject({
+    kind: "attention",
+    attention: 1,
+    failed: 1,
+    done: 1,
+    working: 1,
+    dotClass: pill?.dotClass,
+    pulse: false,
+  });
+  expect(result.get(null)).toEqual(result.get("work"));
+  expect(result.has("other")).toBe(false);
 });
