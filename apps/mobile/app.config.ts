@@ -17,7 +17,8 @@ const runtimeVersionPolicy =
   (APP_VARIANT === "development" ? "appVersion" : "fingerprint");
 
 const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
-const iosTeamId = repoEnv.T3CODE_IOS_TEAM_ID?.trim() || "ARK85ZXQ4Z";
+const signingTeam = repoEnv.T3CODE_IOS_TEAM_ID?.trim();
+const iosTeamId = signingTeam || "ARK85ZXQ4Z";
 const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 
 // Compiled into the native project. Without a relay, Observe's native side could dispatch to
@@ -274,9 +275,10 @@ const config: ExpoConfig = {
           ],
         }),
     entitlements: {
-      // Keep this group whatever the bundle ID: saved environments and the T3 Connect session
-      // live in it, so a build without it cannot read them and signs the user out.
-      "keychain-access-groups": [`$(AppIdentifierPrefix)${variant.iosBundleIdentifier}`],
+      // Andrew Code's saved environments and T3 Connect session live in the original group.
+      "keychain-access-groups": [
+        `$(AppIdentifierPrefix)${signingTeam ? variant.iosBundleIdentifier : iosBundleIdentifier}`,
+      ],
     },
     infoPlist: {
       UISupportedInterfaceOrientations: [

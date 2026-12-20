@@ -20,7 +20,6 @@ import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentPresentations } from "../state/presentation";
 
-export { environmentAllowsThreadSettlement } from "@t3tools/client-runtime/state/thread-settled";
 export { useEnvironment } from "../state/environments";
 export { useThreadRefs } from "../state/entities";
 export { draftSessionHasInvestedWork } from "./draftInvestedWork";

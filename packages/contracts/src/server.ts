@@ -1203,6 +1203,8 @@ export const ServerConfig = Schema.Struct({
   secretRequestReferences: Schema.optionalKey(Schema.Boolean),
   /** `secrets.storePasted` keeps a key pasted into the composer out of chat. */
   pastedSecretFiles: Schema.optionalKey(Schema.Boolean),
+  /** `secrets.storePasted` may read the key through a secret provider reference. */
+  pastedSecretReferences: Schema.optionalKey(Schema.Boolean),
   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
   /** Servers that offer Home advertise its folder even when Home is off. */
   homeWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
