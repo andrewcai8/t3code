@@ -17,7 +17,6 @@ import {
   type LimitPresentations,
   accountKey,
   providersWithLimits,
-  remainingPercent,
   resetMillis,
 } from "./usageLimits.ts";
 
@@ -208,8 +207,7 @@ function headroomWindows(
   // A pool past its reset is full again, which leaves the account room.
   if (windows.some((window) => (resetMillis(window) ?? Infinity) <= now)) return [];
   const roomiest = windows.reduce<ServerProviderUsageWindow | undefined>(
-    (best, window) =>
-      best === undefined || remainingPercent(window) > remainingPercent(best) ? window : best,
+    (best, window) => (best === undefined || window.usedPercent < best.usedPercent ? window : best),
     undefined,
   );
   return roomiest ? [roomiest] : [];
@@ -219,6 +217,10 @@ function headroomWindows(
  * The share of a window used at its own pace between now and its reset: what
  * the room left must cover for a chat to run until the window refills.
  */
+// Rounds down, unlike the displayed percent: Antigravity refuses turns with under 1% left.
+const routableRemainingPercent = (window: ServerProviderUsageWindow) =>
+  Math.floor(100 - Math.max(0, Math.min(100, window.usedPercent)));
+
 const percentNeededUntil = (window: ServerProviderUsageWindow, resetsAt: number, now: number) =>
   (100 * (resetsAt - now)) /
   (window.windowDurationMins ? window.windowDurationMins * MINUTE : ROUTING_HORIZON_MS);
@@ -248,7 +250,7 @@ function accountHeadroom(
   for (const window of selectedWindows) {
     const resetsAt = resetMillis(window);
     if (resetsAt !== null && resetsAt <= now) continue;
-    const remaining = remainingPercent(window);
+    const remaining = routableRemainingPercent(window);
     if (stale && resetsAt === null && remaining <= 0) {
       unvouched = true;
       continue;

@@ -168,6 +168,11 @@ describe("rankAccounts", () => {
       now,
     );
     expect(ids(ranked)).toEqual(["api-left", "auto-left", "both-spent"]);
+    const nearlySpent = {
+      checkedAt,
+      windows: [pool("autoPercentUsed", 99.4), pool("apiPercentUsed", 99)],
+    };
+    expect(isAccountSpent(ProviderDriverKind.make("cursor"), nearlySpent, now)).toBe(false);
   });
 
   it("ranks API keys and proxies with unknown accounts, below any account with room", () => {
@@ -268,6 +273,19 @@ describe("rankAccounts", () => {
         { checkedAt: old, windows: [weekly(100), unreset(100)] },
       ].map((limits) => isAccountSpent(claude, limits, now)),
     ).toEqual([true, false, false, true, true]);
+  });
+
+  it("calls an account with under 1% of a window left spent, as Antigravity refuses its turns", () => {
+    const gemini = (usedPercent: number) => ({
+      checkedAt,
+      windows: [{ ...weekly(usedPercent), id: "gemini-weekly" }],
+    });
+    const antigravity = ProviderDriverKind.make("antigravity");
+    expect(
+      [99.44, 99, 98.5].map((used) =>
+        isAccountSpent(antigravity, gemini(used), now, "gemini-4-neon"),
+      ),
+    ).toEqual([true, false, false]);
   });
 
   it("breaks ties by earliest refill, then the preferred account, then id", () => {

@@ -1936,6 +1936,85 @@ describe("AntigravityAdapter html_render pages", () => {
 });
 
 describe("AntigravityAdapter work after the prompt ends", () => {
+  it.effect("fails when Antigravity reports a quota limit before the continuation starts", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile();
+      const agy = yield* openAgyHarness({ profileDirectory: profile.dir });
+      yield* agy.thread.turn("watch the build");
+
+      yield* profile.appendStep(17, 3, "RESOURCE_EXHAUSTED (code 429): Individual quota reached.");
+      yield* agy.send(u.msg("\n⚠ Individual quota reached.\n"));
+      yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const wake = yield* agy.thread.startTurn("wake", agy.continuation);
+      yield* TestClock.adjust("2 minutes");
+
+      const terminal = yield* wake.awaitTerminal();
+      assert.equal(terminal.status, "failed");
+      assert.equal(terminal.failure?.class, "usage_limit");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("counts a quota error during session resume only on the first continuation", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile();
+      const agy = yield* openAgyHarness({
+        profileDirectory: profile.dir,
+        initialNativeThreadId: SESSION_ID,
+        runtime: {
+          onStart: () =>
+            profile
+              .appendStep(17, 3, "RESOURCE_EXHAUSTED (code 429): Individual quota reached.")
+              .pipe(Effect.as(agyStartResult())),
+        },
+      });
+      yield* agy.send(u.msg("\n⚠ Individual quota reached.\n"));
+      const first = yield* agy.thread.startTurn("wake", agy.continuation);
+      yield* TestClock.adjust("2 minutes");
+      const terminal = yield* first.awaitTerminal();
+      assert.equal(terminal.status, "failed");
+      assert.equal(terminal.failure?.class, "usage_limit");
+
+      yield* agy.send(u.msg("The build finished."));
+      yield* agy.send(AGY_USAGE);
+      yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const next = yield* agy.thread.startTurn("wake", agy.continuation);
+      yield* TestClock.adjust("3 seconds");
+      assert.equal((yield* next.awaitTerminal()).status, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("fails a background continuation that ends at the Antigravity quota limit", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile();
+      const agy = yield* openRunningCommand(
+        { IsDaemon: true, WaitMsBeforeAsync: 500 },
+        { profileDirectory: profile.dir },
+      );
+      yield* agy.thread.turn("chart");
+      yield* agy.send(u.cmdDone(agy.command));
+      yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const wake = yield* agy.thread.startTurn("wake", agy.continuation);
+      yield* agy.send(u.tc("analyze", "Analyze the data", "execute", "completed"));
+      const message =
+        "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 57m13s.";
+      yield* profile.appendStep(
+        17,
+        3,
+        `RESOURCE_EXHAUSTED (code 429): ${message}\n{"reason":"QUOTA_EXHAUSTED","quotaResetTimeStamp":"2026-12-20T15:33:04Z"}`,
+      );
+      yield* agy.send(u.msg(`\n⚠ ${message}\n`));
+      yield* TestClock.adjust("2 minutes");
+
+      const terminal = yield* wake.awaitTerminal();
+      assert.equal(terminal.status, "failed");
+      assert.deepInclude(terminal.failure, {
+        class: "usage_limit",
+        code: "RESOURCE_EXHAUSTED",
+        resetAt: "2026-12-20T15:33:04.000Z",
+      });
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("continues in one run when a finished daemon wakes the agent", () =>
     Effect.gen(function* () {
       const agy = yield* openRunningCommand({ IsDaemon: true, WaitMsBeforeAsync: 500 });
