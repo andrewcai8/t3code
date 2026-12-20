@@ -35,6 +35,8 @@ export interface ProviderContinuationRequest {
   readonly clearIfCurrent?: () => Effect.Effect<void>;
   /** Called when the run this request dispatched ends without starting, such as a cancelled queued run. */
   readonly onRunEndedWithoutStarting?: () => Effect.Effect<void>;
+  /** Called when the run finishes on a different provider thread that cannot consume this wake. */
+  readonly onRunRerouted?: () => Effect.Effect<void>;
 }
 
 export interface TrackedProviderContinuationRequest {

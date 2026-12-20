@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ChatFileAttachment,
+  CommandId,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -32,7 +33,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -58,19 +59,24 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import * as EffectWorker from "../EffectWorker.ts";
 import * as EventSink from "../EventSink.ts";
 import * as EventStore from "../EventStore.ts";
+import * as Orchestrator from "../Orchestrator.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import {
@@ -630,6 +636,153 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
   };
 });
+
+it.effect.each(["returned", "open"] as const)(
+  "releases the old account after a detached command finishes across a handoff (prompt %s)",
+  (prompt) =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile();
+      const threadId = ThreadId.make("thread:agy-handoff");
+      const first = ProviderInstanceId.make("antigravity_first");
+      const second = ProviderInstanceId.make("antigravity_second");
+      const command = {
+        toolCallId: "call_build",
+        kind: "execute",
+        title: "node build.mjs",
+        rawInput: { CommandLine: "node build.mjs", WaitMsBeforeAsync: 10000 },
+      } as const;
+      const started = yield* Deferred.make<FakeAcpRuntimeController>();
+      const finished = yield* Deferred.make<void>();
+      const closed = yield* Deferred.make<void>();
+      const model = "gemini-test-low";
+      const account = { driver: ProviderDriverKind.make("antigravity"), enabled: true };
+      const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
+        Effect.forEach([first, second], (instanceId) =>
+          Effect.gen(function* () {
+            const fake = yield* makeFakeAcpRuntime({
+              sessionId: SESSION_ID,
+              initializeResult: agyInit("1.5.29"),
+              configOptions: agyConfigOptions(),
+              modes: agyModes(),
+              models: agyModels(),
+              onPrompt: Effect.fnUntraced(function* (_payload, _options, ctrl) {
+                if (instanceId === second) return END_TURN;
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  ...command,
+                  status: "in_progress",
+                });
+                yield* ctrl.emitSessionUpdate(u.msg("Building."));
+                yield* profile.writePlannerStep(0);
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                yield* Deferred.succeed(started, ctrl);
+                yield* Deferred.await(finished);
+                return END_TURN;
+              }),
+            });
+            return yield* makeAntigravityAdapter({
+              instanceId,
+              selfInvocation: yield* resolveSelfInvocation(),
+              withProcess: (_stop, task) => task,
+              defaultModel: Effect.succeed(model),
+              ...(instanceId === first ? { profileDirectory: profile.dir } : {}),
+              continuationRequests:
+                yield* ProviderContinuationRequests.ProviderContinuationRequests,
+              makeRuntime: (input) =>
+                Effect.addFinalizer(() =>
+                  instanceId === first ? Deferred.succeed(closed, undefined) : Effect.void,
+                ).pipe(Effect.as(fake.attach(input))),
+            });
+          }),
+        ),
+      ).pipe(Layer.provide(layerSession));
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const completed = (ordinal: number) =>
+          sink.stream({ threadId, eventType: "run.updated" }).pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.status === "completed" &&
+                event.payload.ordinal === ordinal,
+            ),
+            Stream.runHead,
+          );
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          projectId: ProjectId.make("project:agy"),
+          title: "Build",
+          modelSelection: { instanceId: first, model },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const send = (instanceId: ProviderInstanceId) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(instanceId),
+            messageId: MessageId.make(instanceId),
+            threadId,
+            text: "Build",
+            attachments: [],
+            modelSelection: { instanceId, model },
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        yield* send(first);
+        yield* worker.drain();
+        const ctrl = yield* Deferred.await(started);
+        yield* TestClock.adjust("11 seconds");
+        yield* completed(1);
+        yield* worker.drain();
+        yield* send(second);
+        yield* worker.drain();
+        yield* completed(2);
+        yield* worker.drain();
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.providerInstanceId,
+          second,
+        );
+        yield* TestClock.adjust("31 minutes");
+        assert.equal(ctrl.cancels(), 0);
+        assert.isFalse(yield* Deferred.isDone(closed));
+        yield* ctrl.emitSessionUpdate(u.cmdDone(command));
+        if (prompt === "returned") {
+          yield* Deferred.succeed(finished, undefined);
+        } else {
+          yield* ctrl.emitSessionUpdate(u.msg("Build finished."));
+          yield* ctrl.emitSessionUpdate(AGY_USAGE);
+        }
+        yield* sink.stream({ threadId, eventType: "run.created" }).pipe(
+          Stream.filter(({ event }) => event.type === "run.created" && event.payload.ordinal === 3),
+          Stream.runHead,
+        );
+        yield* worker.drain();
+        yield* completed(3);
+        yield* worker.drain();
+        yield* TestClock.adjust("31 minutes");
+        assert.isTrue(yield* Deferred.isDone(closed), "the old Antigravity process is still open");
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry({ name: "agy-handoff" }, registry, {
+            runEffectWorker: false,
+            settings: {
+              autoPickProviderAccounts: false,
+              providerInstances: { [first]: account, [second]: account },
+            },
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(layerSession)),
+);
 
 describe("AntigravityAdapter compaction", () => {
   it.effect.each([
