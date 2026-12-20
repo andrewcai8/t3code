@@ -77,15 +77,15 @@ export const layer = Layer.effectDiscard(
         return [Math.min(100 * 2 ** Math.min(attempt, 6), 5_000), updated] as const;
       });
 
-    // Cancelling or stopping a queued continuation ends it unstarted; only the request can release the adapter's wake latch.
-    const releaseIfNeverStarted = Effect.fn("ProviderContinuationService.releaseIfNeverStarted")(
+    // A queued wake can move to another account before it starts. Only its original adapter can release it.
+    const releaseUnclaimedWake = Effect.fn("ProviderContinuationService.releaseUnclaimedWake")(
       function* (
         request: ProviderContinuationRequests.ProviderContinuationRequest,
         messageId: MessageId,
         dispatched: Orchestrator.OrchestratorV2DispatchResult,
       ) {
-        const onRunEndedWithoutStarting = request.onRunEndedWithoutStarting;
-        if (onRunEndedWithoutStarting === undefined) return;
+        const { onRunEndedWithoutStarting, onRunRerouted } = request;
+        if (onRunEndedWithoutStarting === undefined && onRunRerouted === undefined) return;
         const runId = dispatched.storedEvents.flatMap(({ event }) =>
           event.type === "run.created" && event.payload.userMessageId === messageId
             ? [event.payload.id]
@@ -106,13 +106,19 @@ export const layer = Layer.effectDiscard(
                 ThreadManagementService.isTerminalRunStatus(event.payload.status),
             ),
             Stream.runHead,
-            Effect.flatMap((ended) =>
-              Option.isSome(ended) &&
-              ended.value.event.type === "run.updated" &&
-              ended.value.event.payload.startedAt === null
-                ? onRunEndedWithoutStarting()
-                : Effect.void,
-            ),
+            Effect.flatMap((ended) => {
+              if (Option.isNone(ended) || ended.value.event.type !== "run.updated")
+                return Effect.void;
+              const run = ended.value.event.payload;
+              if (run.startedAt === null) return onRunEndedWithoutStarting?.() ?? Effect.void;
+              if (
+                run.providerThreadId !== null &&
+                run.providerThreadId !== request.providerThreadId
+              ) {
+                return onRunRerouted?.() ?? Effect.void;
+              }
+              return Effect.void;
+            }),
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.provider-continuation.run-watch-failed", {
                 threadId: request.threadId,
@@ -289,7 +295,7 @@ export const layer = Layer.effectDiscard(
             // Only buffered wakes use creationSource "provider"; Claude would drain an empty buffer instead of prompting message_text.
             creationSource: request.delivery === "message_text" ? "server" : "provider",
           })
-          .pipe(Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)));
+          .pipe(Effect.tap((dispatched) => releaseUnclaimedWake(request, messageId, dispatched)));
         // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
         const logInstanceDisabled = (
           error: ThreadManagementService.ThreadManagementProviderInstanceDisabledError,

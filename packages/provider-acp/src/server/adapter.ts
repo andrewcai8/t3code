@@ -7824,9 +7824,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
           });
-          const clearOwner = Effect.gen(function* () {
+          const clearOwner = Effect.fnUntraced(function* (reason?: "rerouted") {
             if ((yield* Ref.get(continuationGeneration)) !== generation) return;
             yield* Ref.set(continuationRequested, false);
+            if (reason === "rerouted") {
+              // The other account cannot drain this reply. Detached commands still hold the
+              // process independently, and cancelling the prompt would kill them.
+              yield* Ref.set(wakeBuffer, []);
+              for (const [key, owner] of pendingWirePrompts) {
+                if (owner.finalized && owner.input.providerThread.id === route.providerThreadId) {
+                  pendingWirePrompts.delete(key);
+                }
+              }
+            }
             const ownedEndedIds = yield* Ref.getAndSet(
               activeContinuationEndedAwaitedIds,
               new Set(),
@@ -7835,7 +7845,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* reconcileSettledDetachedAwaitedTasks(sessionId, ownedEndedIds);
             }
           });
-          const clearIfCurrent = () => continuationPermit.withPermit(clearOwner);
+          const clearIfCurrent = () => continuationPermit.withPermit(clearOwner());
           yield* continuationRequests.offer({
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
@@ -7844,11 +7854,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...(notification === null ? {} : { notification }),
             clearIfCurrent,
             onRunEndedWithoutStarting: clearIfCurrent,
+            onRunRerouted: (): Effect.Effect<void> =>
+              canDetachOpenPromptCommands
+                ? continuationPermit.withPermit(clearOwner("rerouted"))
+                : Effect.void,
             dispatchIfCurrent: (effect) =>
               continuationPermit.withPermit(
                 Effect.gen(function* () {
                   if (yield* Ref.get(stoppedRunQuarantine)) {
-                    yield* clearOwner;
+                    yield* clearOwner();
                     return Option.none();
                   }
                   if ((yield* Ref.get(continuationGeneration)) !== generation) {
@@ -7858,7 +7872,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   // Retain the dispatch flag until continuation starts so late frames cannot enqueue duplicates.
                   const exit = yield* Effect.exit(effect);
                   if (Exit.isFailure(exit)) {
-                    yield* clearOwner;
+                    yield* clearOwner();
                     return yield* Effect.failCause(exit.cause);
                   }
                   return Option.some(exit.value);
