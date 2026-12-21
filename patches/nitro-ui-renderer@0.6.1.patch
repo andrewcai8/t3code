@@ -2982,18 +2982,14 @@ diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridViewControll
 index 0b230f0fe6b88ff2fae3830f334e3affc6bf7723..07c9100e590bc06f677b1c1b80ed9672d8026039 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridViewController.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridViewController.kt
-@@ -27,6 +27,7 @@ class HybridViewController : HybridViewControllerSpec(), ActivityAttachment {
- 
+@@ -28,5 +28,6 @@ class HybridViewController : HybridViewControllerSpec(), ActivityAttachment {
    init {
      AndroidHost.register(this)
 +    FloatingChrome.track(this)
      val size = AndroidHost.viewportSize
      val frame = Frame(0.0, 0.0, size.width, size.height)
      rootState.setFrame(frame)
-@@ -61,7 +62,7 @@ class HybridViewController : HybridViewControllerSpec(), ActivityAttachment {
-     }
-   }
- 
+@@ -64,4 +65,4 @@ class HybridViewController : HybridViewControllerSpec(), ActivityAttachment {
 -  private fun emitSafeAreaInsets() {
 +  internal fun emitSafeAreaInsets() {
      if (!nativeView.isAttachedToWindow) return
