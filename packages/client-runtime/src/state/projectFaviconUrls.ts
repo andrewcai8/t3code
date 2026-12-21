@@ -58,13 +58,16 @@ const makeProjectFaviconUrlChanges = (
         Stream.map(Option.map((connection) => connection.httpBaseUrl)),
       );
       return minted.pipe(
-        Stream.zipLatest(httpBaseUrls),
-        Stream.filterMap(([asset, httpBaseUrl]) => {
-          const url = Option.isSome(httpBaseUrl)
-            ? resolveAssetUrl(httpBaseUrl.value, asset.relativeUrl)
-            : null;
-          return url === null ? Result.failVoid : Result.succeed(url);
-        }),
+        Stream.switchMap((asset) =>
+          httpBaseUrls.pipe(
+            Stream.filterMap((httpBaseUrl) => {
+              const url = Option.isSome(httpBaseUrl)
+                ? resolveAssetUrl(httpBaseUrl.value, asset.relativeUrl)
+                : null;
+              return url === null ? Result.failVoid : Result.succeed(url);
+            }),
+          ),
+        ),
       );
     }),
   );

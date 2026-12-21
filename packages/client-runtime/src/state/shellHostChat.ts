@@ -1,7 +1,6 @@
 import type { ProvisionedChat } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -42,15 +41,21 @@ export const followHostChat = Effect.fn("EnvironmentShellState.followHostChat")(
   // Re-checked as the status settles, so a chat that arrives while the shell starts is kept.
   yield* SubscriptionRef.changes(registry.value.hostChats).pipe(
     Stream.map((held) => held.get(environmentId)?.chat),
-    Stream.filter(Predicate.isNotUndefined),
-    Stream.changesWith((left, right) => left.sequence === right.sequence),
-    Stream.zipLatest(
-      SubscriptionRef.changes(state).pipe(
-        Stream.map(({ status }) => status),
-        Stream.changes,
-      ),
+    Stream.changesWith(
+      (left, right) =>
+        left === right ||
+        (left !== undefined && right !== undefined && left.sequence === right.sequence),
     ),
-    Stream.runForEach(([chat]) =>
+    Stream.switchMap((chat) =>
+      chat === undefined
+        ? Stream.empty
+        : SubscriptionRef.changes(state).pipe(
+            Stream.map(({ status }) => status),
+            Stream.changes,
+            Stream.as(chat),
+          ),
+    ),
+    Stream.runForEach((chat) =>
       Effect.gen(function* () {
         if (adoptHostChat(yield* SubscriptionRef.get(state), chat) === null) return;
         // The copy's sequence is no cursor. Resuming from it would skip the box's other events,
