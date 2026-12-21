@@ -46,6 +46,7 @@ const guestSkills = Atom.family((key: string | null) =>
 );
 
 export function useGuestSkillMenu(
+  formRef: React.RefObject<HTMLFormElement | null>,
   shareId: GuestShareId,
   provider: ProviderDriverKind | null,
   instanceId: string | null,
@@ -56,7 +57,6 @@ export function useGuestSkillMenu(
   const gt = useGT();
   const { resolvedTheme } = useTheme();
   const listId = useId();
-  const formRef = useRef<HTMLFormElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const [cursor, setCursor] = useState<number | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
@@ -127,7 +127,6 @@ export function useGuestSkillMenu(
     return true;
   };
   return {
-    formRef,
     handleKey,
     inputProps: {
       ref: input,
