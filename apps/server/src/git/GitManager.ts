@@ -192,6 +192,7 @@ export interface GitCreatePullRequestResult {
   readonly baseBranch: string;
   readonly headBranch: string;
   readonly title: string;
+  readonly isDraft?: boolean;
   /** False when labels were asked for and could not be added; the pull request is open anyway. */
   readonly labelsAdded?: boolean;
   /** Why an open pull request asked for as a draft was not made one. */
@@ -215,6 +216,7 @@ export class GitManager extends Context.Service<
     readonly status: (
       input: VcsStatusInput,
     ) => Effect.Effect<VcsStatusResult, GitManagerServiceError>;
+    readonly readNonDefaultBranch: GitVcsDriver.GitVcsDriver["Service"]["readNonDefaultBranch"];
     readonly localStatus: (
       input: VcsStatusInput,
       options?: GitLocalStatusOptions,
@@ -647,7 +649,7 @@ function toPullRequestInfo(summary: ChangeRequest): PullRequestInfo {
     headRefName: summary.headRefName,
     ...(summary.headSha !== undefined ? { headSha: summary.headSha } : {}),
     state: summary.state ?? "open",
-    ...(summary.isDraft === true ? { isDraft: true } : {}),
+    ...(summary.isDraft !== undefined ? { isDraft: summary.isDraft } : {}),
     closedAt: summary.closedAt ?? null,
     mergedAt: summary.mergedAt ?? null,
     updatedAt: summary.updatedAt,
@@ -1005,21 +1007,18 @@ export const make = Effect.gen(function* () {
   const readThreadContext = Effect.fnUntraced(
     function* (threadId: ThreadId | undefined) {
       if (threadId === undefined) return NO_THREAD_CONTEXT;
-      const { thread, runs, visibleTurnItems } = yield* threads.getThreadProjection(threadId);
+      const { thread, runs, visibleItems, history } =
+        yield* threads.getPullRequestThreadContext(threadId);
       const selected = selectHistory({
-        messages: visibleTurnItems.flatMap(
-          ({ item }) => historicalMessage(limitCommandOutput(item)) ?? [],
-        ),
+        messages: history.flatMap((item) => historicalMessage(limitCommandOutput(item)) ?? []),
         coverage: "Digest of the thread that made this change, oldest first.",
         budget: PR_THREAD_CONTEXT_BYTES,
       });
       // A thread can switch models mid-way, and a fork inherits its ancestors' history; credit
       // every model behind a turn still visible here. Ancestor runs are best-effort.
-      const visibleRunIds = new Set(visibleTurnItems.flatMap(({ item }) => item.runId ?? []));
+      const visibleRunIds = new Set(visibleItems.flatMap((item) => item.runId ?? []));
       const ancestorRuns = yield* Effect.forEach(
-        new Set(
-          visibleTurnItems.flatMap(({ item }) => (item.threadId === threadId ? [] : item.threadId)),
-        ),
+        new Set(visibleItems.flatMap((item) => (item.threadId === threadId ? [] : item.threadId))),
         (ancestorId) =>
           threads.getThreadRecords(ancestorId, ["runs"]).pipe(
             Effect.map((records) => records.runs),
@@ -3311,7 +3310,7 @@ export const make = Effect.gen(function* () {
         ? yield* publishedPrBase(cwd, headContext.remoteName, inferred)
         : inferred;
     const fellBack =
-      "unpublishedParent" in resolved && resolved.unpublishedParent !== undefined
+      "unpublishedParent" in resolved && typeof resolved.unpublishedParent === "string"
         ? { unpublishedParent: resolved.unpublishedParent }
         : {};
     const baseBranch = requestedBase ?? resolved.baseBranch;
@@ -3390,6 +3389,7 @@ export const make = Effect.gen(function* () {
       headBranch: created.headRefName,
       title: created.title,
       ...fellBack,
+      ...(created.isDraft === undefined ? {} : { isDraft: created.isDraft }),
     };
   });
 
@@ -3617,6 +3617,7 @@ export const make = Effect.gen(function* () {
       baseBranch: created?.baseRefName ?? baseBranch,
       headBranch: created?.headRefName ?? branch,
       title: created?.title ?? input.title,
+      ...(created?.isDraft === undefined ? {} : { isDraft: created.isDraft }),
     };
   });
 
@@ -3778,11 +3779,17 @@ export const make = Effect.gen(function* () {
         );
     const openedAsDraft =
       opened.status === "created" &&
-      (yield* sourceControlProvider(input.cwd)).createsDraftChangeRequests === true;
+      (yield* sourceControlProvider(input.cwd)).createsDraftChangeRequests === true &&
+      !("isDraft" in opened && opened.isDraft === false);
     // The pull request is open either way, so a draft that could not be made is reported with it.
     const notDrafted =
       input.draft === true && !openedAsDraft ? yield* draftOpened(input, opened) : undefined;
-    const result = notDrafted === undefined ? opened : { ...opened, notDrafted };
+    const result =
+      notDrafted !== undefined
+        ? { ...opened, notDrafted }
+        : input.draft === true && "isDraft" in opened && opened.isDraft === false
+          ? { ...opened, isDraft: true }
+          : opened;
     if (input.labels === undefined) return result;
     const project = yield* projects.getShell(input.projectId).pipe(
       Effect.map(Option.getOrUndefined),
@@ -3806,7 +3813,7 @@ export const make = Effect.gen(function* () {
 
   /**
    * Makes the pull request a draft, and answers why when it is not one. A host with no draft
-   * conversion, such as Forgejo or Bitbucket, always answers why.
+   * conversion always answers why.
    */
   const draftOpened = Effect.fn("GitManager.draftOpened")(
     function* (
@@ -4896,11 +4903,12 @@ export const make = Effect.gen(function* () {
     const readStartPoint = Effect.fn("GitManager.readStartPoint")(function* (
       checkedOutBranch: string | null,
     ) {
-      if (checkedOutBranch !== null) return `refs/heads/${checkedOutBranch}`;
-      return yield* gitCore.resolveCommit({ cwd, revision: "HEAD" }).pipe(
+      const headCommit = yield* gitCore.resolveCommit({ cwd, revision: "HEAD" }).pipe(
         Effect.map((resolved): string | null => resolved.commitSha),
         Effect.orElseSucceed(() => null),
       );
+      if (headCommit === null) return null;
+      return checkedOutBranch !== null ? `refs/heads/${checkedOutBranch}` : headCommit;
     });
     const startPoint = yield* readStartPoint(branch);
     const suggestion = yield* resolveCommitAndBranchSuggestion({
@@ -4921,7 +4929,12 @@ export const make = Effect.gen(function* () {
 
     const preferredBranch = suggestion.branch ?? sanitizeFeatureBranchName(suggestion.subject);
     const existingBranchNames = yield* gitCore.listLocalBranchNames(cwd);
-    const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
+    const resolvedBranch = resolveAutoFeatureBranchName(
+      startPoint === null && branch !== null
+        ? [...existingBranchNames, branch]
+        : existingBranchNames,
+      preferredBranch,
+    );
 
     yield* beforeCheckout;
     // Another checkout can switch HEAD while the branch name is generated.
@@ -4933,12 +4946,25 @@ export const make = Effect.gen(function* () {
         detail: `${branch ?? "The starting commit"} is no longer checked out at ${cwd}. Nothing was changed.`,
       });
     }
-    yield* gitCore.createRef({
-      cwd,
-      refName: resolvedBranch,
-      ...(startPoint !== null ? { startPoint } : {}),
-    });
-    yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch })).pipe(
+    if (startPoint !== null) {
+      yield* gitCore.createRef({
+        cwd,
+        refName: resolvedBranch,
+        startPoint,
+      });
+    }
+    const checkout =
+      startPoint === null
+        ? gitCore
+            .execute({
+              operation: "GitManager.runFeatureBranchStep.unbornCheckout",
+              cwd,
+              args: ["checkout", "-b", resolvedBranch, "--"],
+              timeoutMs: null,
+            })
+            .pipe(Effect.asVoid)
+        : Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch })).pipe(Effect.asVoid);
+    yield* checkout.pipe(
       Effect.tap(() => recordCheckout(resolvedBranch)),
       // A failing post-checkout hook can leave HEAD on the new branch.
       Effect.tapError(() =>
@@ -5225,6 +5251,7 @@ export const make = Effect.gen(function* () {
   return GitManager.of({
     createWorktree,
     updateWorktreeSubmodules,
+    readNonDefaultBranch: gitCore.readNonDefaultBranch,
     localStatus,
     remoteStatus,
     status,

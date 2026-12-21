@@ -5,7 +5,7 @@ import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
-import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { fleetCardActions, fleetPullRequestStatus, type FleetCard } from "./fleetBoard.logic";
@@ -299,8 +299,8 @@ export function FleetInspector({
               >
                 {formatRelativeTimeLabel(
                   brief.updatedAt,
-                  toServerClock(thread.environmentId, nowMs),
                   resolve,
+                  toServerClock(thread.environmentId, nowMs),
                 )}
                 {digest.briefStale ? (
                   <>

@@ -46,6 +46,7 @@ const guestSkills = Atom.family((key: string | null) =>
 );
 
 export function useGuestSkillMenu(
+  formRef: React.RefObject<HTMLFormElement | null>,
   shareId: GuestShareId,
   provider: ProviderDriverKind | null,
   instanceId: string | null,
@@ -163,6 +164,8 @@ export function useGuestSkillMenu(
       <div className="absolute inset-x-4 bottom-full z-10 mb-1 flex max-h-[40dvh] flex-col">
         <ComposerCommandMenu
           detached
+          composerFormRef={formRef}
+          onDismiss={() => setCursor(null)}
           listId={listId}
           items={items}
           resolvedTheme={resolvedTheme}

@@ -38,7 +38,7 @@ import { Fragment } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 import { tickLiveDuration } from "~/lib/tickTextContent";
 import { cn, isMacPlatform } from "~/lib/utils";
-import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import { BackgroundWorkDetailsPanel, BackgroundWorkDetailsTrigger } from "./BackgroundWorkDetails";
 import { UserExclamationIcon } from "../UserExclamationIcon";
 import { Button, InlineButton } from "../ui/button";
@@ -133,11 +133,12 @@ export function goalNowItem(
     readonly driver: ProviderDriverKind | null;
     readonly isWorking: boolean;
     readonly onSendCommand: (text: string, failureMessage: string) => Promise<void>;
+    readonly locale: string | undefined;
   },
   resolve: MessageResolver = mSource,
 ): ThreadNowItem {
   const { isWorking, onSendCommand } = input;
-  const presentation = presentProviderGoal(input.goal, isWorking, resolve);
+  const presentation = presentProviderGoal(input.goal, isWorking, resolve, input.locale);
   const controls = providerGoalControls({
     goal: input.goal,
     driver: input.driver,
@@ -229,7 +230,7 @@ export function briefNowItem(
           )}
           <p className="mt-1 text-xs text-muted-foreground" data-thread-status-age="true">
             <T>
-              Updated <Var>{formatRelativeTimeLabel(brief.updatedAt, input.nowMs, resolve)}</Var>
+              Updated <Var>{formatRelativeTimeLabel(brief.updatedAt, resolve, input.nowMs)}</Var>
             </T>
             {digest.briefStale ? (
               <>
@@ -259,6 +260,7 @@ export function briefNowItem(
 /** A Stop the provider has not finished; Force stop once it stops answering. */
 export function runStopNowItem(input: {
   readonly resolve: MessageResolver;
+  readonly locale: string | undefined;
   readonly threadId: ThreadId;
   readonly stop: RunStopPresentation;
   readonly canForceStop: boolean;
@@ -284,7 +286,10 @@ export function runStopNowItem(input: {
     ) : undefined,
     actions: (
       <>
-        <span ref={tickLiveDuration(requestedAtMs, input.resolve)} className="tabular-nums" />
+        <span
+          ref={tickLiveDuration(requestedAtMs, input.resolve, input.locale)}
+          className="tabular-nums"
+        />
         {unresponsive && input.canForceStop ? (
           <InlineButton disabled={input.forceStopping} onClick={input.onForceStop}>
             {input.forceStopping ? <T>Force stopping...</T> : <T>Force stop</T>}
@@ -325,6 +330,7 @@ interface BackgroundWorkNowInput {
   readonly threadId: ThreadId;
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   readonly turnItems: ThreadStructure["turnItems"];
+  readonly locale: string | undefined;
   readonly stopDisabled: boolean;
   readonly stopping: boolean;
   readonly onStop: () => Promise<void>;
@@ -426,7 +432,10 @@ function backgroundWorkNowItem(
     actions: (
       <>
         {startedAtMs === null ? null : (
-          <span ref={tickLiveDuration(startedAtMs, resolve)} className="tabular-nums" />
+          <span
+            ref={tickLiveDuration(startedAtMs, resolve, input.locale)}
+            className="tabular-nums"
+          />
         )}
         <BackgroundWorkDetailsTrigger
           environmentId={input.environmentId}

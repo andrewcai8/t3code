@@ -751,6 +751,7 @@ function GuestComposer({
   const [stopping, setStopping] = useState(false);
   const pasteAsTextShortcutUntil = useRef(0);
   const [error, setError] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const nextFileKey = useRef(0);
   const textEdits = useRef(0);
@@ -765,6 +766,7 @@ function GuestComposer({
     setText(next);
   };
   const skills = useGuestSkillMenu(
+    formRef,
     shareId,
     permission === "approval" ? null : view.model.driver,
     thread.modelSelection.instanceId,
@@ -871,6 +873,7 @@ function GuestComposer({
   if (children) return children;
   return (
     <form
+      ref={formRef}
       className="relative flex flex-col gap-2 rounded-3xl border border-border bg-card px-4 pt-3 pb-2.5 shadow-composer dark:shadow-composer-dark"
       onSubmit={(event) => {
         event.preventDefault();
