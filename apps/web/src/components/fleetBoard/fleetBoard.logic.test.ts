@@ -6,6 +6,7 @@ import { makeThreadFixture } from "../../test-fixtures";
 import type { Thread } from "../../types";
 import {
   buildFleetCards,
+  createFleetCardBuilder,
   filterFleetCards,
   fleetPullRequestStatus,
   fleetTelemetry,
@@ -94,6 +95,37 @@ const byTitle = (cards: ReadonlyArray<FleetCard>) =>
   Object.fromEntries(cards.map((card) => [card.thread.title, card]));
 
 describe("buildFleetCards", () => {
+  it("reuses untouched cards and rebuilds a lead when its subagent changes", () => {
+    const build = createFleetCardBuilder();
+    const lead = thread("lead");
+    const helper = thread("helper", running, {
+      lineage: { rootThreadId: lead.id, parentThreadId: lead.id, relationshipToParent: "subagent" },
+    });
+    const other = thread("other");
+    const render = (threads: ReadonlyArray<Thread>) =>
+      byTitle(
+        build({
+          threads,
+          boxes: BOXES.map((box) => ({ ...box })),
+          projects: PROJECTS,
+          nowMs: NOW,
+          includeSnoozed: false,
+        }),
+      );
+    const first = render([lead, helper, other]);
+    const updated = thread("other", running);
+    const second = render([lead, helper, updated]);
+    expect(second.lead).toBe(first.lead);
+    expect(second.other).not.toBe(first.other);
+    expect(second.other!.box).toBe(first.other!.box);
+
+    const stopped = thread("helper", {}, { lineage: helper.lineage });
+    const third = render([lead, stopped, updated]);
+    expect(third.other).toBe(second.other);
+    expect(third.lead).not.toBe(second.lead);
+    expect(third.lead!.children[0]!.thread).toBe(stopped);
+  });
+
   it("places each thread at its delivery stage, and each card in exactly one place", () => {
     const cards = byTitle(
       cardsOf([

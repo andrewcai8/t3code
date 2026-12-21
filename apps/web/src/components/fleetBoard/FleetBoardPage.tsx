@@ -8,6 +8,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { isElectron } from "~/env";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { useProjects, useVisibleThreadShells } from "../../state/entities";
 import { useConnectedEnvironmentIds, useEnvironments } from "../../state/environments";
@@ -20,7 +21,7 @@ import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../WorkspaceBreadcrumb";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import {
-  buildFleetCards,
+  createFleetCardBuilder,
   filterFleetCards,
   FLEET_BOARD_MODES,
   FLEET_COLUMN_CAP,
@@ -208,6 +209,7 @@ export function FleetBoardPage() {
   const [includeSnoozed, setIncludeSnoozed] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [buildCards] = useState(() => createFleetCardBuilder());
   const sidebar = useSidebar();
   // The board wants the width the threads sidebar takes; leaving gives it back.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- collapses the app sidebar while the board is open and restores it after
@@ -225,7 +227,7 @@ export function FleetBoardPage() {
     label: environment.label,
     connected: connectedIds.includes(environment.environmentId),
   }));
-  const cards = buildFleetCards({
+  const cards = buildCards({
     threads,
     boxes,
     projects,
@@ -238,8 +240,8 @@ export function FleetBoardPage() {
   const layout = layoutFleetCards(shown);
   const selected =
     shown.find((card) => card.key === selectedKey) ?? layout.needsYou[0] ?? shown[0] ?? null;
-  const select = (card: FleetCard) => setSelectedKey(card.key);
-  const open = (card: FleetCard) => actions.open(card.thread);
+  const select = useStableCallback((card: FleetCard) => setSelectedKey(card.key));
+  const open = useStableCallback((card: FleetCard) => actions.open(card.thread));
   const toggleExpanded = (key: string) =>
     setExpanded((current) => {
       const next = new Set(current);

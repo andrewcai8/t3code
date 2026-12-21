@@ -87,10 +87,7 @@ describe("a draft on the box its own cloud send started", () => {
       [HOST, {}],
       [BOX, {}],
     ]);
-    expect(knownRunOnEnvironments(runOnOptions, known).map(({ label }) => label)).toEqual([
-      "andrew.megpt.app",
-      "e2b.local",
-    ]);
+    expect(knownRunOnEnvironments(runOnOptions, known)).toBe(runOnOptions);
   });
 });
 
