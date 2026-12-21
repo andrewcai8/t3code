@@ -2422,7 +2422,11 @@ export const layer = Layer.effect(
       // An unchanged destination is not validated (it may be archived). Inherit the
       // binding at commit time so a concurrent unbind cannot restore the old thread.
       const threadId = input.threadId === initial?.threadId ? null : (input.threadId ?? null);
-      if (threadId !== null && input.threadMode !== "new_thread") {
+      const canBindHere =
+        (input.target === undefined || input.target === "local") &&
+        input.loadBalance !== true &&
+        input.threadMode !== "new_thread";
+      if (threadId !== null && canBindHere) {
         yield* requireDestinationThread(threadId, input.projectId, id);
       }
       const workspaceStrategy = yield* resolveWorkspaceStrategy(
