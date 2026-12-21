@@ -2462,12 +2462,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         const previous =
           previousCheckpointRef === undefined
             ? null
-            : yield* Effect.forEach(
-                input.turnStartRef === undefined
-                  ? [previousCheckpointRef]
-                  : [input.turnStartRef, previousCheckpointRef],
-                (ref) => checkpointRevision(ref, shadow),
-              ).pipe(
+            : yield* Effect.gen(function* () {
+                if (input.turnStartRef !== undefined) {
+                  const start = yield* resolveShadowCommit(input.turnStartRef, shadow);
+                  if (start !== null) return [start];
+                }
+                const prior = yield* checkpointRevision(previousCheckpointRef, shadow);
+                return input.turnStartRef === undefined ? [prior] : [input.turnStartRef, prior];
+              }).pipe(
                 Effect.flatMap((revisions) =>
                   execute({
                     operation,
