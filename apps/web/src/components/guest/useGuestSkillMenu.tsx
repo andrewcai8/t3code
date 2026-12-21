@@ -56,6 +56,7 @@ export function useGuestSkillMenu(
   const gt = useGT();
   const { resolvedTheme } = useTheme();
   const listId = useId();
+  const formRef = useRef<HTMLFormElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const [cursor, setCursor] = useState<number | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
@@ -126,6 +127,7 @@ export function useGuestSkillMenu(
     return true;
   };
   return {
+    formRef,
     handleKey,
     inputProps: {
       ref: input,
@@ -163,6 +165,8 @@ export function useGuestSkillMenu(
       <div className="absolute inset-x-4 bottom-full z-10 mb-1 flex max-h-[40dvh] flex-col">
         <ComposerCommandMenu
           detached
+          composerFormRef={formRef}
+          onDismiss={() => setCursor(null)}
           listId={listId}
           items={items}
           resolvedTheme={resolvedTheme}

@@ -367,6 +367,7 @@ const memoryStorageLayer = Layer.effectContext(
         Ref.update(shells, (current) => new Map(current).set(environmentId, snapshot)),
       loadThread: () => Effect.succeedNone,
       saveThread: () => Effect.void,
+      saveThreadIfNewer: () => Effect.succeed(true),
       removeThread: () => Effect.void,
       loadServerConfig: () => Effect.succeedNone,
       saveServerConfig: () => Effect.void,

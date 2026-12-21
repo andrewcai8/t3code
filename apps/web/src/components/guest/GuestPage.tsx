@@ -871,6 +871,7 @@ function GuestComposer({
   if (children) return children;
   return (
     <form
+      ref={skills.formRef}
       className="relative flex flex-col gap-2 rounded-3xl border border-border bg-card px-4 pt-3 pb-2.5 shadow-composer dark:shadow-composer-dark"
       onSubmit={(event) => {
         event.preventDefault();

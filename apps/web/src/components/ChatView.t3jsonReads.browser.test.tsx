@@ -49,12 +49,12 @@ it("a viewed chat reads the project's t3.json once, through streaming and a fail
   const reads: string[] = [];
   using _read = answerRpc(WS_METHODS.projectsReadFile, (input: { relativePath: string }) => {
     reads.push(input.relativePath);
-    return Effect.succeed({
+    return Effect.promise(async () => ({
       relativePath: input.relativePath,
       contents: '{"scripts":[]}',
       byteLength: 14,
       truncated: false,
-    });
+    }));
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,

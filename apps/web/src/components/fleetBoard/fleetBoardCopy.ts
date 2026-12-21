@@ -2,7 +2,7 @@ import type { ThreadStatusState } from "@t3tools/shared/threadStatus";
 import { mSource, msg, part, plural, type Msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
-import { formatRelativeElapsed } from "../../timestampFormat";
+import { formatRelativeElapsed } from "@t3tools/client-runtime/relative-time";
 import type {
   FleetAttentionReason,
   FleetBoardMode,
