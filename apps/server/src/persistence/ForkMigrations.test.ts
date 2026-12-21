@@ -207,6 +207,7 @@ const expectedUpstreamAbove51: ReadonlyArray<readonly [number, string]> = [
   [170, "TaskFolderBaseBranch"],
   [171, "DeletedThreadWorktreeIndex"],
   [172, "PullRequestWatchCandidateIndex"],
+  [173, "RemoteResultIndex"],
 ];
 /** Upstream migrations newer than any fork-era ledger, which a moved ledger still runs. */
 const upstreamAfterForkEra = expectedUpstreamAbove51.filter(([id]) => id > 56);
