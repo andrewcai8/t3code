@@ -126,5 +126,7 @@ export function startPermissionUpdateNotices(router: AnyRouter, m: MessageResolv
   return () => {
     stopShowing();
     stopWithdrawing();
+    for (const withdraw of shown.values()) withdraw();
+    shown.clear();
   };
 }

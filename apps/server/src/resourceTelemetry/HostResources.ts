@@ -199,7 +199,7 @@ export interface PressureSample {
   readonly memorySome: number | null;
   readonly memoryFull: number | null;
   readonly agentsMemoryFull: number | null;
-  /** Linux MemAvailable over MemTotal, read where the memory PSI is the whole host's. */
+  /** Linux available memory share: host MemAvailable/MemTotal, tightened by any server cgroup limit. */
   readonly memoryAvailableShare: number | null;
   /** macOS `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical. */
   readonly darwinMemoryLevel: number | null;
@@ -384,6 +384,7 @@ export interface DiscoveredMount {
   readonly mount: string;
   readonly label?: string;
   readonly isT3Storage: boolean;
+  readonly isWslDrive?: boolean;
 }
 
 const LINUX_STORAGE_FS_TYPES = new Set([
@@ -406,7 +407,6 @@ const LINUX_STORAGE_FS_TYPES = new Set([
   "hfsplus",
   "ufs",
   "nilfs2",
-  "drvfs",
 ]);
 
 const LINUX_IGNORED_MOUNT_PREFIXES = [
@@ -477,7 +477,7 @@ export function parseLinuxMounts(
     readonly fsType: string;
     readonly source: string;
     readonly options: ReadonlyArray<string>;
-    readonly superOptions: ReadonlyArray<string>;
+    readonly isWslDrive: boolean;
     readonly key: string;
   }
 
@@ -501,7 +501,11 @@ export function parseLinuxMounts(
       fsType,
       source,
       options,
-      superOptions,
+      isWslDrive:
+        fsType === "drvfs" ||
+        (fsType === "9p" &&
+          superOptions.includes("aname=drvfs") &&
+          superOptions.some((option) => /^path=[A-Za-z]:\\?$/.test(option))),
       key: linuxMountDedupKey(majorMinor, fsType, source, mount),
     });
   }
@@ -519,11 +523,7 @@ export function parseLinuxMounts(
 
   const kept = new Map<string, RawLinuxMount>();
   for (const entry of visible) {
-    const isWslDrive =
-      entry.fsType === "9p" &&
-      entry.superOptions.includes("aname=drvfs") &&
-      entry.superOptions.some((option) => /^path=[A-Za-z]:\\?$/.test(option));
-    if (!LINUX_STORAGE_FS_TYPES.has(entry.fsType) && !isWslDrive) continue;
+    if (!LINUX_STORAGE_FS_TYPES.has(entry.fsType) && !entry.isWslDrive) continue;
     if (/^\/dev\/(?:loop|zram|ram|sr)\d*/.test(entry.source)) continue;
     if (entry.options.includes("ro") && entry.mount !== "/") continue;
     const isT3 = t3Keys.has(entry.key);
@@ -543,6 +543,7 @@ export function parseLinuxMounts(
   return [...kept.values()].map((entry) => ({
     mount: entry.mount,
     isT3Storage: t3Keys.has(entry.key),
+    ...(entry.isWslDrive ? { isWslDrive: true } : {}),
   }));
 }
 
@@ -673,6 +674,13 @@ function parseWindowsDrives(
 function cgroupNumber(text: string, pattern: RegExp): number | null {
   const value = pattern.exec(text)?.[1];
   return value === undefined ? null : Number(value);
+}
+
+function parseCgroupMemoryLimit(text: string): number {
+  const trimmed = text.trim();
+  if (trimmed === "" || trimmed === "max") return Infinity;
+  const value = Number(trimmed);
+  return Number.isFinite(value) && value >= 0 ? value : Infinity;
 }
 
 /**
@@ -1026,6 +1034,7 @@ const make = Effect.fn("makeHostResources")(function* () {
         freeBytes: stats.free,
         totalBytes: stats.total,
         ...(entry.isT3Storage ? { isT3Storage: true } : {}),
+        ...(entry.isWslDrive ? { isWslDrive: true } : {}),
       });
     }
     disks.sort((left, right) => {
@@ -1056,6 +1065,39 @@ const make = Effect.fn("makeHostResources")(function* () {
     );
   });
 
+  // Walk the server's cgroup and ancestors so unconstrained systemd services still gate on host
+  // MemAvailable, while memory-capped containers or slices gate on their tightest limit.
+  const cgroupMemoryAvailableShare = Effect.fnUntraced(function* (
+    cgroupPath: string,
+    root: string,
+  ) {
+    let lowestShare: number | null = null;
+    let hasLimit = false;
+    for (
+      let currentPath = cgroupPath;
+      currentPath.length >= root.length;
+      currentPath = currentPath.slice(0, currentPath.lastIndexOf("/"))
+    ) {
+      const limit = Math.min(
+        parseCgroupMemoryLimit(yield* readFile(`${currentPath}/memory.high`)),
+        parseCgroupMemoryLimit(yield* readFile(`${currentPath}/memory.max`)),
+      );
+      if (Number.isFinite(limit)) {
+        hasLimit = true;
+        if (limit === 0) return { hasLimit: true, availableShare: 0 };
+        const current = cgroupNumber(yield* readFile(`${currentPath}/memory.current`), /^(\d+)$/m);
+        if (current === null) return { hasLimit: true, availableShare: null };
+        const inactive =
+          cgroupNumber(yield* readFile(`${currentPath}/memory.stat`), /^inactive_file (\d+)$/m) ??
+          0;
+        const share = Math.max(0, limit - Math.max(0, current - inactive)) / limit;
+        lowestShare = lowestShare === null ? share : Math.min(lowestShare, share);
+      }
+      if (currentPath === root || !currentPath.includes("/")) break;
+    }
+    return { hasLimit, availableShare: lowestShare };
+  });
+
   // Untraced: it runs every few seconds while a client listens.
   const samplePressure = Effect.fnUntraced(function* () {
     const linux = platform === "linux";
@@ -1077,14 +1119,23 @@ const make = Effect.fn("makeHostResources")(function* () {
       : "";
     const agentsPsi =
       agents === undefined ? "" : yield* readFile(`${root}${agents.slice}/memory.pressure`);
-    // The real root cgroup (WSL2 without systemd) has no memory.max; a container's own root does.
-    const hostMemoryPsi =
-      linux &&
-      (serverMemoryPsi === "" ||
-        (serverCgroupPath === root && (yield* readFile(`${root}/memory.max`)) === ""));
-    const meminfo = hostMemoryPsi ? yield* readFile("/proc/meminfo") : "";
+    const cgroupMemory =
+      serverCgroupPath !== null
+        ? yield* cgroupMemoryAvailableShare(serverCgroupPath, root)
+        : { hasLimit: false, availableShare: null };
+    const meminfo = linux ? yield* readFile("/proc/meminfo") : "";
     const memoryAvailable = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1];
     const memoryTotal = /^MemTotal:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1];
+    const hostAvailableShare =
+      memoryAvailable === undefined || memoryTotal === undefined || Number(memoryTotal) === 0
+        ? null
+        : Number(memoryAvailable) / Number(memoryTotal);
+    const memoryAvailableShare =
+      cgroupMemory.hasLimit && cgroupMemory.availableShare === null
+        ? null
+        : cgroupMemory.availableShare !== null && hostAvailableShare !== null
+          ? Math.min(cgroupMemory.availableShare, hostAvailableShare)
+          : (cgroupMemory.availableShare ?? hostAvailableShare);
     // The running sidecar reads it: under pressure a newly spawned `sysctl` may never start.
     const darwinMemoryLevel =
       platform === "darwin"
@@ -1145,10 +1196,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       memorySome: psiAverage(memoryPsi, "some", "avg10"),
       memoryFull: psiAverage(memoryPsi, "full", "avg10"),
       agentsMemoryFull: psiAverage(agentsPsi, "full", "avg10"),
-      memoryAvailableShare:
-        memoryAvailable === undefined || memoryTotal === undefined || Number(memoryTotal) === 0
-          ? null
-          : Number(memoryAvailable) / Number(memoryTotal),
+      memoryAvailableShare,
       darwinMemoryLevel,
       cpuSome,
       ioFull: psiAverage(ioPsi, "full", "avg60"),
