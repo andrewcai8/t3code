@@ -2962,9 +2962,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const digests = yield* Digest.Digest;
     const turnBlobs = yield* TurnBlobStore.TurnBlobStore;
     // Every read runs under `turnBlobs.withReadPin`, so the files its rows name stay.
-    const decodeTurnItem = Effect.fnUntraced(function* (row: TurnItemRow, forWire = false) {
-      const item = yield* decodeTurnItemPayload(row.payload_json);
-      if (row.blob_refs_json === null) return item;
+    const decodeTurnItem = Effect.fnUntraced(function* (
+      row: TurnItemRow | undefined,
+      forWire = false,
+    ) {
+      const item = yield* decodeTurnItemPayload(row?.payload_json);
+      if (row?.blob_refs_json == null) return item;
       if (forWire) {
         if (item.type === "file_change" && item.status !== "failed") return item;
         // Older rows lack wire hints. An exit code and nonempty preview settle both flags.
@@ -8038,6 +8041,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ),
         );
 
+    const payloadPageBytes = sql`octet_length(payload_json) + COALESCE(octet_length(blob_refs_json), 0)`;
     // Fetches payloads in key order, in pages of at most 1,024 rows or 4 MiB; one oversized item
     // can occupy a page on its own. Keys with null bytes are visited without a payload. Call inside
     // one transaction so rowids stay stable across pages.
@@ -8100,7 +8104,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readonly bytes: number | null;
         }>`
           SELECT rowid, turn_item_id,
-            ${mode === "switch" ? sql`CASE WHEN ${eligible} THEN octet_length(payload_json) END` : sql`octet_length(payload_json)`} AS bytes
+            ${mode === "switch" ? sql`CASE WHEN ${eligible} THEN ${payloadPageBytes} END` : payloadPageBytes} AS bytes
           FROM orchestration_v2_projection_turn_items
             ${mode === "turn-start" && runIds !== undefined ? sql`INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx` : sql``}
           WHERE thread_id = ${threadId}
@@ -8111,7 +8115,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         yield* visitPayloadPages(keys, (key, payload) =>
           key.bytes === null && options.mode === "switch"
             ? Effect.sync(() => options.skip(TurnItemId.make(key.turn_item_id)))
-            : decodeTurnItem(payload!).pipe(Effect.map(visit)),
+            : decodeTurnItem(payload).pipe(Effect.map(visit)),
         );
       },
       (effect, threadId) =>
@@ -10458,7 +10462,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             rowids.length === 0
               ? []
               : yield* sql<{ readonly rowid: number; readonly bytes: number }>`
-                  SELECT item.rowid AS rowid, octet_length(item.payload_json) AS bytes
+                  SELECT item.rowid AS rowid, ${payloadPageBytes} AS bytes
                   FROM json_each(${encodeRowIdList(rowids)}) AS wanted
                   CROSS JOIN orchestration_v2_projection_turn_items AS item
                     ON item.rowid = wanted.value`;
@@ -10468,7 +10472,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           yield* visitPayloadPages(
             rowids.map((rowid) => ({ rowid, bytes: bytes.get(rowid) ?? 0 })),
             (_key, payload) =>
-              decodeTurnItem(payload!).pipe(
+              decodeTurnItem(payload).pipe(
                 Effect.map((item) => history.push(compactHandoffItem(item))),
               ),
           );

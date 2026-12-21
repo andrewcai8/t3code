@@ -3272,10 +3272,12 @@ const make = Effect.gen(function* () {
       const ownerOf = (ref: string) => owners.get(ref.slice(0, ref.lastIndexOf("/") + 1));
       const ownedCheckpointRef = (line: string) => {
         const [name = "", oid = "", symref = ""] = line.split("\0");
-        return ownerOf(name) !== undefined &&
-          (/^(0|[1-9]\d*)$/.test(name.slice(name.lastIndexOf("/") + 1)) ||
-            (scopeIdByPrefix.has(name.slice(0, name.lastIndexOf("/") + 1)) &&
-              /^[1-9]\d*-start$/.test(name.slice(name.lastIndexOf("/") + 1))))
+        const ordinalStart = name.lastIndexOf("/") + 1;
+        const prefix = name.slice(0, ordinalStart);
+        const ordinal = name.slice(ordinalStart);
+        return owners.has(prefix) &&
+          (/^(0|[1-9]\d*)$/.test(ordinal) ||
+            (scopeIdByPrefix.has(prefix) && /^[1-9]\d*-start$/.test(ordinal)))
           ? [{ name, oid, symref }]
           : [];
       };
@@ -3892,6 +3894,7 @@ const make = Effect.gen(function* () {
     const pruneStore = Effect.fnUntraced(function* (
       store: string,
       owners: ReadonlyMap<string, string>,
+      foundScopes: Set<string>,
     ) {
       yield* CheckpointCaptureIndex.removeForScopes(
         fs,
@@ -3900,8 +3903,7 @@ const make = Effect.gen(function* () {
         store,
         new Set(owners.keys()),
       );
-      const foundScopes = new Set<string>();
-      const complete = yield* deleteScopedCheckpointRefs(
+      return yield* deleteScopedCheckpointRefs(
         store,
         owners,
         scopeIdByPrefix,
@@ -3943,8 +3945,6 @@ const make = Effect.gen(function* () {
           return reopened;
         }),
       );
-      if (complete) for (const scopeId of foundScopes) cleanedScopeIds.add(scopeId);
-      return complete;
     });
     const visited = new Set<string>();
     for (const [commonDir, threadIds] of repositories) {
@@ -3953,6 +3953,7 @@ const make = Effect.gen(function* () {
         if (owners.size === 0) return;
         const gitDirs =
           gitDirsByCommonDir.get(commonDir) ?? (yield* gitDirsForCommonDir(commonDir));
+        const foundScopes = new Set(scopesByCommonDir.get(commonDir));
         let complete = true;
         for (const gitDir of gitDirs) {
           const shadow = yield* CheckpointShadowRepo.shadowRepoFor(
@@ -3966,12 +3967,11 @@ const make = Effect.gen(function* () {
             ? [gitDir, shadow.repoDir]
             : [gitDir];
           for (const store of stores) {
-            if (!(yield* pruneStore(store, owners))) complete = false;
+            if (!(yield* pruneStore(store, owners, foundScopes))) complete = false;
           }
         }
         if (complete) {
-          for (const scopeId of scopesByCommonDir.get(commonDir) ?? [])
-            cleanedScopeIds.add(scopeId);
+          for (const scopeId of foundScopes) cleanedScopeIds.add(scopeId);
         }
       }).pipe(
         (effect) =>
@@ -3989,7 +3989,15 @@ const make = Effect.gen(function* () {
       if (owners.size === 0 || visited.has(repoDir)) continue;
       yield* Effect.gen(function* () {
         if (yield* fs.exists(path.join(repoDir, "HEAD"))) {
-          yield* withOwnerLocks([...ownerByThread.values()], pruneStore(repoDir, owners));
+          const foundScopes = new Set<string>();
+          if (
+            yield* withOwnerLocks(
+              [...ownerByThread.values()],
+              pruneStore(repoDir, owners, foundScopes),
+            )
+          ) {
+            for (const scopeId of foundScopes) cleanedScopeIds.add(scopeId);
+          }
         }
       }).pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
@@ -4037,10 +4045,8 @@ const make = Effect.gen(function* () {
       yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount });
     if (!settled) return;
     // A settled fork can reopen and still needs its deleted ancestors' checkpoint rows.
-    const cleaned = [...cleanedScopeIds];
-    for (let start = 0; start < cleaned.length; start += CHECKPOINT_ROW_BATCH_SIZE) {
-      const scopes = cleaned.slice(start, start + CHECKPOINT_ROW_BATCH_SIZE);
-      const owners = scopes.map((scope) => ownerByScope.get(scope)!);
+    if (cleanedScopeIds.size > 0) {
+      const owners = [...cleanedScopeIds].map((scope) => ownerByScope.get(scope)!);
       const stillDeleted = (table: string) => sql`EXISTS (
         SELECT 1 FROM orchestration_v2_projection_threads t
         WHERE t.thread_id = ${sql(table)}.thread_id AND t.deleted_at IS NOT NULL
@@ -4053,31 +4059,33 @@ const make = Effect.gen(function* () {
             nowIso,
             owners.map((owner) => owner.threadId),
           );
-          const batch = current.flatMap((row) =>
+          const cleaned = current.flatMap((row) =>
             row.scopeId !== null &&
-            scopes.includes(row.scopeId) &&
+            cleanedScopeIds.has(row.scopeId) &&
             ownerByThread.get(row.threadId)?.deletedAt === row.deletedAt
               ? [row.scopeId]
               : [],
           );
-          if (batch.length === 0) return;
-          yield* sql.withTransaction(
-            Effect.gen(function* () {
-              yield* sql`
-            DELETE FROM orchestration_v2_projection_checkpoints
-            WHERE ${sql.in("scope_id", batch)}
-              AND ${stillDeleted("orchestration_v2_projection_checkpoints")}
-          `;
-              yield* sql`
-            DELETE FROM orchestration_v2_projection_checkpoint_scopes
-            WHERE ${sql.in("scope_id", batch)}
-              AND ${stillDeleted("orchestration_v2_projection_checkpoint_scopes")}
-          `;
-            }),
-          );
+          for (let start = 0; start < cleaned.length; start += CHECKPOINT_ROW_BATCH_SIZE) {
+            const batch = cleaned.slice(start, start + CHECKPOINT_ROW_BATCH_SIZE);
+            yield* sql.withTransaction(
+              Effect.gen(function* () {
+                yield* sql`
+                  DELETE FROM orchestration_v2_projection_checkpoints
+                  WHERE ${sql.in("scope_id", batch)}
+                    AND ${stillDeleted("orchestration_v2_projection_checkpoints")}
+                `;
+                yield* sql`
+                  DELETE FROM orchestration_v2_projection_checkpoint_scopes
+                  WHERE ${sql.in("scope_id", batch)}
+                    AND ${stillDeleted("orchestration_v2_projection_checkpoint_scopes")}
+                `;
+              }),
+            );
+            yield* Effect.yieldNow;
+          }
         }),
       );
-      yield* Effect.yieldNow;
     }
     for (const repoDir of shadows) {
       if (incompleteRestores.has(repoDir)) continue;

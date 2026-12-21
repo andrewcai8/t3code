@@ -17830,7 +17830,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             // The window read found each row; its size and payload are read by that rowid,
             // not by a second seek through the text key.
             for (const select of [
-              "octet_length(item.payload_json) AS bytes",
+              "octet_length(item.payload_json) + COALESCE(",
               "SELECT item.thread_id, item.turn_item_id, item.payload_json",
             ]) {
               const rowQuery = traced.statements.find((statement) => statement.includes(select));

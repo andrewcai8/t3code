@@ -518,7 +518,7 @@ describe("limit recovery routing", () => {
           hasReceipt: () => Effect.succeed(false),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
         Layer.succeed(Orchestrator.OrchestratorV2, {
-          streamDomainEvents: Stream.empty,
+          streamReactorEvents: () => Stream.empty,
           autoArmLimitRecovery: (input: {
             readonly limitRecovery: OrchestrationV2LimitRecoveryUpdate;
           }) => Effect.sync(() => armed.push(input.limitRecovery)),

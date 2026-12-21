@@ -210,7 +210,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         Effect.provide(Layer.merge(layerWatchSource(), NodeCrypto.layer)),
         Effect.provideService(Orchestrator.OrchestratorV2, {
           ...engine,
-          streamDomainEvents: Stream.fromPubSub(live),
+          streamReactorEvents: () => Stream.fromPubSub(live),
         }),
         Effect.provideService(ProjectionStore.ProjectionStoreV2, {
           ...projections,

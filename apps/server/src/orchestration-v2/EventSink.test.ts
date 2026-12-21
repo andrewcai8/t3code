@@ -973,6 +973,8 @@ describe("EventSinkV2 batching and isolation", () => {
         }
         yield* Deferred.await(pulled);
         yield* Effect.forEach(inputs, Queue.end, { discard: true });
+        yield* TestClock.adjust(0);
+        yield* TestClock.adjust("100 millis");
         const exits = yield* Effect.forEach(consumers, Fiber.join);
 
         if (rollback) {
@@ -1017,7 +1019,10 @@ describe("EventSinkV2 batching and isolation", () => {
         Effect.withTracerEnabled(true),
         Effect.provideService(
           ConfigProvider.ConfigProvider,
-          ConfigProvider.fromUnknown({ T3CODE_PROVIDER_COMMIT_BATCHING: true }),
+          ConfigProvider.fromUnknown({
+            T3CODE_PROVIDER_COMMIT_BATCHING: true,
+            T3CODE_PROVIDER_COMMIT_LINGER_MS: 100,
+          }),
         ),
       );
     },

@@ -1973,6 +1973,7 @@ describe("checkpoint ref cleanup", () => {
           head,
           rewritten,
           head,
+          head,
         ]);
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
