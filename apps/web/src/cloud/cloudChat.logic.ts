@@ -91,6 +91,7 @@ export function knownRunOnEnvironments<Option extends { readonly environmentId: 
   options: ReadonlyArray<Option>,
   environmentById: Pick<ReadonlyMap<EnvironmentId, unknown>, "has">,
 ): ReadonlyArray<Option> {
+  if (options.every(({ environmentId }) => environmentById.has(environmentId))) return options;
   return options.filter(({ environmentId }) => environmentById.has(environmentId));
 }
 

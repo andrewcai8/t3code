@@ -37,8 +37,11 @@ interface TerminalFocusTarget {
   readonly focus: () => boolean;
 }
 
+type ThreadFocus = "composer" | { terminalId: string };
+
+const MAX_LAST_THREAD_FOCUS = 200;
 const focusTargets = new Set<TerminalFocusTarget>();
-const lastThreadFocus = new Map<string, "composer" | { terminalId: string }>();
+const lastThreadFocus = new Map<string, ThreadFocus>();
 // One request at a time: the newest terminal the user asked for wins, so an
 // older request never fires later and steals focus.
 let pendingFocus: { readonly threadKey: string; readonly terminalId: string } | null = null;
@@ -55,6 +58,14 @@ const reentryTargets = new Set<{
   readonly doc: Document;
   readonly restore: () => void;
 }>();
+
+function rememberThreadFocus(threadKey: string, focus: ThreadFocus) {
+  lastThreadFocus.delete(threadKey);
+  lastThreadFocus.set(threadKey, focus);
+  if (lastThreadFocus.size > MAX_LAST_THREAD_FOCUS) {
+    lastThreadFocus.delete(lastThreadFocus.keys().next().value!);
+  }
+}
 
 function isPending(threadKey: string, terminalId: string): boolean {
   return pendingFocus?.threadKey === threadKey && pendingFocus.terminalId === terminalId;
@@ -155,12 +166,12 @@ export function restoreFocusOnThreadEnter(
     const terminal = Array.from(focusTargets).find((target) => target.element?.contains(element));
     if (terminal) {
       if (scopedThreadKey(terminal.threadRef) === threadKey)
-        lastThreadFocus.set(threadKey, { terminalId: terminal.terminalId });
+        rememberThreadFocus(threadKey, { terminalId: terminal.terminalId });
     } else if (
       content.root.contains(element) &&
       element.closest('[data-workspace-area="composer"]')
     ) {
-      lastThreadFocus.set(threadKey, "composer");
+      rememberThreadFocus(threadKey, "composer");
     }
   };
   const onFocusIn = () => {
@@ -198,6 +209,7 @@ export function restoreFocusOnThreadEnter(
   content.root.ownerDocument.addEventListener("keydown", onKeyDown, true);
   const restore = () => {
     const previous = lastThreadFocus.get(threadKey);
+    if (previous !== undefined) rememberThreadFocus(threadKey, previous);
     const drawer = selectThreadTerminalUiState(
       useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
       threadRef,

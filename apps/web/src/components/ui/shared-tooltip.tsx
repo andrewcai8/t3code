@@ -203,7 +203,9 @@ export function SharedTooltipProvider({ children }: { children: ReactNode }) {
       timer.current = setTimeout(() => {
         const next = pending.current;
         pending.current = null;
-        if (next) commit(next);
+        if (!next) return;
+        if (!current.current) flushSync(() => commit({ ...next, open: false }));
+        commit(next);
       }, OPEN_DELAY_MS);
     };
     const hover: SharedTooltipApi["hover"] = (anchor, content, onHover) => {
@@ -362,10 +364,13 @@ export function SharedTooltipProvider({ children }: { children: ReactNode }) {
         if (safePolygon.current?.anchor === anchor) stopSafePolygon();
         else if (safePolygon.current?.pending === anchor) safePolygon.current.pending = null;
         if (pending.current?.anchor === anchor) clearTimer();
-        if (current.current?.anchor === anchor && current.current.open) {
-          current.current.positionAnchor?.freeze();
-          commit({ ...current.current, open: false });
+        if (current.current?.anchor !== anchor) return;
+        if (!current.current.open || !anchor.isConnected) {
+          commit(null);
+          return;
         }
+        current.current.positionAnchor?.freeze();
+        commit({ ...current.current, open: false });
       },
       holdOpen() {
         stopSafePolygon();
@@ -394,6 +399,9 @@ export function SharedTooltipProvider({ children }: { children: ReactNode }) {
           open={state.open}
           onOpenChange={(open) => {
             if (!open) api.hide(state.anchor);
+          }}
+          onOpenChangeComplete={(open) => {
+            if (!open && current.current?.open === false) commit(null);
           }}
         >
           <TooltipPopup
@@ -458,13 +466,14 @@ export function useSharedTooltip(
     if (!api || !anchor) return;
     if (!enabled) {
       // Only this trigger's own pending open or popup; another trigger's must survive.
+      scrollTracker?.release(anchorRef);
       api.release(anchor);
       return;
     }
     if (hoveredWhileDisabled.current && anchor.matches(":hover")) {
       hoveredWhileDisabled.current = false;
       api.hover(anchor, content, () =>
-        scrollTracker?.hover(anchor, api, () => api.dismiss(anchor)),
+        scrollTracker?.hover(anchor, anchorRef, () => api.dismiss(anchor)),
       );
       return;
     }
@@ -474,9 +483,10 @@ export function useSharedTooltip(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a removed trigger fires no pointerleave, so it must close the popup anchored to it
   useEffect(
     () => () => {
+      scrollTracker?.release(anchorRef);
       if (api && anchorRef.current) api.release(anchorRef.current);
     },
-    [api],
+    [api, scrollTracker],
   );
   if (!api) return null;
   return {
@@ -496,7 +506,7 @@ export function useSharedTooltip(
       if (!enabled) return;
       // Scrolling the timeline closes it, as it does a TooltipTrigger's.
       api.hover(trigger, content, () =>
-        scrollTracker?.hover(trigger, api, () => api.dismiss(trigger)),
+        scrollTracker?.hover(trigger, anchorRef, () => api.dismiss(trigger)),
       );
     },
     onPointerLeave: (event) => {

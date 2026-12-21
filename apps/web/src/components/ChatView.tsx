@@ -60,7 +60,6 @@ import {
 import { useQueuedRunEdit } from "./chat/useQueuedRunEdit";
 import { recallCheckoutIsRepo, rememberCheckoutIsRepo } from "./ChatView.logic";
 import * as Cloud from "../cloud/useCloudChat";
-import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
@@ -1447,10 +1446,10 @@ export default function ChatView(props: ChatViewProps) {
   const [chatCanvasStore] = useState(createChatCanvasStore);
 
   const latestRunSettled = isLatestRunSettled(activeLatestRun, activeRuntime);
-  const activeThreadEnvironmentId = activeThread?.environmentId;
+  const activeThreadEnvironmentId = activeThread?.environmentId ?? null;
   const activeThreadProjectId = activeThread?.projectId;
   const activeProjectRef =
-    activeThreadEnvironmentId !== undefined && activeThreadProjectId !== undefined
+    activeThreadEnvironmentId !== null && activeThreadProjectId !== undefined
       ? scopeProjectRef(activeThreadEnvironmentId, activeThreadProjectId)
       : null;
   const activeProject = useProject(activeProjectRef);
@@ -1518,9 +1517,8 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
   const handleOpenDraftProjectSettingsStable = useStableCallback(handleOpenDraftProjectSettings);
-  const activeEnvironmentBootstrapComplete = useEnvironmentShellHasSnapshot(
-    activeThread?.environmentId ?? null,
-  );
+  const activeEnvironmentBootstrapComplete =
+    useEnvironmentShellHasSnapshot(activeThreadEnvironmentId);
   const activeProjectKey = activeProject
     ? `${activeProject.environmentId}:${activeProject.workspaceRoot}`
     : null;
@@ -1579,22 +1577,21 @@ export default function ChatView(props: ChatViewProps) {
       activeProject,
       environmentById.get(activeProject.environmentId)?.serverConfig?.scratchWorkspaceRoot ?? null,
     );
-  const projectEnvironments = useLogicalProjectEnvironments(
-    activeProject,
-    activeProjectIsScratch && draftId !== null,
+  const { projectEnvironments, runTargets, logicalProjectEnvironments } = Cloud.useChatRunOnTargets(
+    {
+      activeProject,
+      scratchDraft: activeProjectIsScratch && draftId !== null,
+      environmentById,
+      environmentId: activeThreadEnvironmentId,
+      draftId,
+      managerConfig: primaryEnvironment?.serverConfig,
+    },
   );
-  const { runTargets, logicalProjectEnvironments } = Cloud.chatRunOnTargets({
-    projectEnvironments,
-    environmentById,
-    environmentId: activeThread?.environmentId ?? null,
-    draftId,
-    managerConfig: primaryEnvironment?.serverConfig,
-  });
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
   const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsScratch;
   const activeEnvironmentOption =
     logicalProjectEnvironments.find(
-      (environment) => environment.environmentId === activeThread?.environmentId,
+      (environment) => environment.environmentId === activeThreadEnvironmentId,
     ) ?? null;
   const showComposerEnvironmentIndicator = shouldShowEnvironmentIndicator({
     activeEnvironment: activeEnvironmentOption,
@@ -1732,7 +1729,7 @@ export default function ChatView(props: ChatViewProps) {
     activeEnvironment,
     activeEnvironmentUnavailable,
     activeEnvironmentUnavailableState,
-    activeThreadEnvironmentId: activeThread?.environmentId ?? null,
+    activeThreadEnvironmentId,
     serverConfig,
     hasMultipleRegisteredEnvironments: environments.length > 1,
     automaticEnvironment,
@@ -1869,7 +1866,7 @@ export default function ChatView(props: ChatViewProps) {
     threadId,
     routeThreadKey,
     activeProject,
-    activeThreadEnvironmentId: activeThread?.environmentId ?? null,
+    activeThreadEnvironmentId,
     activeEnvironment,
     allProjects,
     projectGroupingSettings,

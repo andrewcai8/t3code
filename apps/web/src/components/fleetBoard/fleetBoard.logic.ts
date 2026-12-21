@@ -260,6 +260,7 @@ function collectDescendants(
   rootKey: string,
   childrenByParent: ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>>,
 ): ReadonlyArray<EnvironmentThreadShell> {
+  if (!childrenByParent.has(rootKey)) return [];
   const seen = new Set<string>([rootKey]);
   const queue = [rootKey];
   const descendants: Array<EnvironmentThreadShell> = [];
@@ -295,66 +296,120 @@ function childStateIsActive(state: ThreadStatusState): boolean {
   return state === "working" || state === "waiting" || state === "needs_you";
 }
 
-export function buildFleetCards(input: {
+interface FleetBoardInput {
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly boxes: ReadonlyArray<FleetBox>;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly nowMs: number;
   readonly clockMs?: (environmentId: EnvironmentId) => number;
   readonly includeSnoozed: boolean;
-}): ReadonlyArray<FleetCard> {
-  const clockMs = input.clockMs ?? (() => input.nowMs);
-  const childrenByParent = new Map<string, Array<EnvironmentThreadShell>>();
-  for (const thread of input.threads) {
-    const key = subagentParentKey(thread);
-    if (key === null) continue;
-    childrenByParent.set(key, [...(childrenByParent.get(key) ?? []), thread]);
-  }
-  const boxById = new Map(input.boxes.map((box) => [box.environmentId, box]));
-  const projectByKey = new Map(
-    input.projects.map((project) => [scopedKey(project.environmentId, project.id), project]),
-  );
+}
 
-  const cards = input.threads
-    .filter((thread) =>
-      isFleetThread(thread, {
-        now: new Date(clockMs(thread.environmentId)).toISOString(),
-        includeSnoozed: input.includeSnoozed,
-      }),
-    )
-    .map((thread): FleetCard => {
-      const box = boxById.get(thread.environmentId) ?? {
-        environmentId: thread.environmentId,
-        label: thread.environmentId,
+interface CachedFleetCard {
+  readonly card: FleetCard;
+  readonly project: EnvironmentProject | undefined;
+  readonly nowMs: number;
+  readonly threadNowMs: number;
+  readonly descendants: ReadonlyArray<{
+    readonly thread: EnvironmentThreadShell;
+    readonly boxConnected: boolean;
+    readonly nowMs: number;
+  }>;
+}
+
+export function createFleetCardBuilder() {
+  let previousBoxes = new Map<EnvironmentId, FleetBox>();
+  let previousCards = new Map<EnvironmentThreadShell, CachedFleetCard>();
+
+  return (input: FleetBoardInput): ReadonlyArray<FleetCard> => {
+    const clockMs = input.clockMs ?? (() => input.nowMs);
+    const childrenByParent = new Map<string, Array<EnvironmentThreadShell>>();
+    for (const thread of input.threads) {
+      const key = subagentParentKey(thread);
+      if (key === null) continue;
+      const siblings = childrenByParent.get(key);
+      if (siblings) siblings.push(thread);
+      else childrenByParent.set(key, [thread]);
+    }
+    const boxById = new Map(input.boxes.map((box) => [box.environmentId, box]));
+    const projectByKey = new Map(
+      input.projects.map((project) => [scopedKey(project.environmentId, project.id), project]),
+    );
+    const nextCards = new Map<EnvironmentThreadShell, CachedFleetCard>();
+    const cards: FleetCard[] = [];
+    for (const thread of input.threads) {
+      const { environmentId } = thread;
+      const threadNowMs = clockMs(environmentId);
+      if (
+        !isFleetThread(thread, {
+          now: new Date(threadNowMs).toISOString(),
+          includeSnoozed: input.includeSnoozed,
+        })
+      ) {
+        continue;
+      }
+
+      const current = boxById.get(environmentId) ?? {
+        environmentId,
+        label: environmentId,
         connected: false,
       };
-      const childShells = collectDescendants(
-        scopedKey(thread.environmentId, thread.id),
+      const previous = previousBoxes.get(environmentId);
+      const box =
+        previous?.label === current.label && previous.connected === current.connected
+          ? previous
+          : current;
+      boxById.set(environmentId, box);
+      const project = projectByKey.get(scopedKey(environmentId, thread.projectId));
+      const descendants = collectDescendants(
+        scopedKey(environmentId, thread.id),
         childrenByParent,
-      );
-      const childHasRunning = (child: EnvironmentThreadShell): boolean =>
-        collectDescendants(scopedKey(child.environmentId, child.id), childrenByParent).some(
-          (grandchild) => childStateIsActive(threadStatusState(grandchild.source)),
-        );
-      const threadNowMs = clockMs(thread.environmentId);
+      ).map((child) => ({
+        thread: child,
+        boxConnected: boxById.get(child.environmentId)?.connected ?? false,
+        nowMs: clockMs(child.environmentId),
+      }));
+      const cached = previousCards.get(thread);
+      if (
+        cached &&
+        cached.card.box === box &&
+        cached.project === project &&
+        cached.nowMs === input.nowMs &&
+        cached.threadNowMs === threadNowMs &&
+        cached.descendants.length === descendants.length &&
+        cached.descendants.every((child, index) => {
+          const next = descendants[index]!;
+          return (
+            child.thread === next.thread &&
+            child.boxConnected === next.boxConnected &&
+            child.nowMs === next.nowMs
+          );
+        })
+      ) {
+        nextCards.set(thread, cached);
+        cards.push(cached.card);
+        continue;
+      }
+
+      const childInputs = descendants.map(({ thread: child, boxConnected, nowMs }) => ({
+        thread: child,
+        shell: shellForDigest(child, boxConnected),
+        nowMs,
+        hasRunningChildren: collectDescendants(
+          scopedKey(child.environmentId, child.id),
+          childrenByParent,
+        ).some((grandchild) => childStateIsActive(threadStatusState(grandchild.source))),
+      }));
       const digest = threadStatusDigest({
         shell: shellForDigest(thread, box.connected),
-        children: childShells.map((child) => ({
-          shell: shellForDigest(child, boxById.get(child.environmentId)?.connected ?? false),
-          nowMs: clockMs(child.environmentId),
-          hasRunningChildren: childHasRunning(child),
-        })),
+        children: childInputs,
         nowMs: threadNowMs,
       });
-      const children = childShells
-        .map((child): FleetChild => {
-          const hasRunningChildren = childHasRunning(child);
-          const own = threadStatusDigest({
-            shell: shellForDigest(child, boxById.get(child.environmentId)?.connected ?? false),
-            nowMs: clockMs(child.environmentId),
-          });
+      const children = childInputs
+        .map(({ thread, shell, nowMs, hasRunningChildren }): FleetChild => {
+          const own = threadStatusDigest({ shell, nowMs });
           return {
-            thread: child,
+            thread,
             state: own.state === "idle" && hasRunningChildren ? "waiting" : own.state,
             silentMs: own.silentMs,
             stalled: !hasRunningChildren && own.stalledReason === "thread_silent",
@@ -363,10 +418,9 @@ export function buildFleetCards(input: {
         .toSorted((left, right) => childOrder(left) - childOrder(right));
       const pullRequests = threadStatusPullRequests(thread.source, threadNowMs - input.nowMs);
       const openPullRequests = pullRequests.filter((pullRequest) => pullRequest.state === "open");
-      const project = projectByKey.get(scopedKey(thread.environmentId, thread.projectId));
       const stage = fleetDeliveryStage(digest, pullRequests);
-      return {
-        key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      const card: FleetCard = {
+        key: scopedThreadKey(scopeThreadRef(environmentId, thread.id)),
         thread,
         digest,
         box,
@@ -379,10 +433,17 @@ export function buildFleetCards(input: {
         pullRequests,
         openPullRequests,
       };
-    });
-  return cards.toSorted((left, right) =>
-    right.thread.updatedAt.localeCompare(left.thread.updatedAt),
-  );
+      nextCards.set(thread, { card, project, nowMs: input.nowMs, threadNowMs, descendants });
+      cards.push(card);
+    }
+    previousBoxes = boxById;
+    previousCards = nextCards;
+    return cards.sort((left, right) => right.thread.updatedAt.localeCompare(left.thread.updatedAt));
+  };
+}
+
+export function buildFleetCards(input: FleetBoardInput): ReadonlyArray<FleetCard> {
+  return createFleetCardBuilder()(input);
 }
 
 function matchesFilter(card: FleetCard, filter: FleetFilter): boolean {

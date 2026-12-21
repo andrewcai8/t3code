@@ -1,5 +1,6 @@
 import { threadStatusRowText } from "@t3tools/shared/threadStatus";
 import { T, useGT, useMessages, Var } from "gt-react";
+import { memo } from "react";
 
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
@@ -60,7 +61,7 @@ function fleetLiveState(card: FleetCard): FleetLiveState {
   return card.digest.stalledReason === "thread_silent" ? "hanging" : card.digest.state;
 }
 
-export function FleetLiveDot({ card }: { readonly card: FleetCard }) {
+export const FleetLiveDot = memo(function FleetLiveDot({ card }: { readonly card: FleetCard }) {
   const resolve = useMessages();
   const state = fleetLiveState(card);
   return (
@@ -69,7 +70,7 @@ export function FleetLiveDot({ card }: { readonly card: FleetCard }) {
       {resolve(STATE_LABELS[state])}
     </span>
   );
-}
+});
 
 /** Code, verify, land, merge, done: filled up to where the thread's delivery is. */
 export function FleetStagePipe({ stage }: { readonly stage: FleetDeliveryStage }) {
@@ -102,7 +103,7 @@ function liveLine(card: FleetCard): string {
   return threadStatusRowText(card.digest) || card.digest.goal || "";
 }
 
-function FleetCardButton({
+const FleetCardButton = memo(function FleetCardButton({
   card,
   selected,
   onSelect,
@@ -168,7 +169,7 @@ function FleetCardButton({
       </span>
     </button>
   );
-}
+});
 
 export interface FleetColumnModel {
   readonly key: string;

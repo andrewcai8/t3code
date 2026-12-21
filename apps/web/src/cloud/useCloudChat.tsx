@@ -61,6 +61,7 @@ import {
   useComposerDraftStore,
 } from "../composerDraftStore";
 import { environmentCatalog } from "../connection/catalog";
+import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import { buildMessageContext, terminalContextReference } from "../lib/composerContextRecords";
 import {
   removeInlineContextReference,
@@ -265,8 +266,9 @@ export function useChatEnvironmentById(input: {
  * The machines "Run on" offers. A draft offers only machines a new chat can run on, never another
  * chat's box; a started thread still names the machine it ran on.
  */
-export function chatRunOnTargets(input: {
-  readonly projectEnvironments: ReadonlyArray<EnvironmentOption>;
+export function useChatRunOnTargets(input: {
+  readonly activeProject: EnvironmentProject | null;
+  readonly scratchDraft: boolean;
   readonly environmentById: ReadonlyMap<EnvironmentId, EnvironmentPresentation>;
   readonly environmentId: EnvironmentId | null;
   readonly draftId: DraftId | null;
@@ -276,16 +278,21 @@ export function chatRunOnTargets(input: {
     | undefined;
 }) {
   const { environmentById, environmentId, draftId, managerConfig } = input;
-  const projectEnvironments = knownRunOnEnvironments(input.projectEnvironments, environmentById);
+  const projectEnvironments = useLogicalProjectEnvironments(
+    input.activeProject,
+    input.scratchDraft,
+  );
+  const knownEnvironments = knownRunOnEnvironments(projectEnvironments, environmentById);
   const runTargets = newChatRunTargets({
-    environments: projectEnvironments,
+    environments: knownEnvironments,
     environmentState: (id) => environmentById.get(id),
     environmentId,
     managerConfig,
   });
   return {
+    projectEnvironments,
     runTargets,
-    logicalProjectEnvironments: draftId ? runTargets.environments : projectEnvironments,
+    logicalProjectEnvironments: draftId ? runTargets.environments : knownEnvironments,
   };
 }
 
@@ -305,7 +312,7 @@ export function useCloudChat(input: {
   readonly projectGroupingSettings: ProjectGroupingSettings;
   readonly environmentById: ReadonlyMap<EnvironmentId, EnvironmentPresentation>;
   readonly onAnotherChatsBox: boolean;
-  readonly runTargets: ReturnType<typeof chatRunOnTargets>["runTargets"];
+  readonly runTargets: ReturnType<typeof useChatRunOnTargets>["runTargets"];
   readonly projectEnvironments: ReadonlyArray<EnvironmentOption>;
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
