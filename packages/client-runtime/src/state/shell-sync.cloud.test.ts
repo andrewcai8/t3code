@@ -14,8 +14,10 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
@@ -33,7 +35,12 @@ import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { v2Project, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
-import { type EnvironmentShellState, makeEnvironmentShellState } from "./environmentShells.ts";
+import {
+  EMPTY_SHELL_STATE,
+  type EnvironmentShellState,
+  makeEnvironmentShellState,
+} from "./environmentShells.ts";
+import { followHostChat } from "./shellHostChat.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 
 const TARGET = new PrimaryConnectionTarget({
@@ -129,6 +136,70 @@ const offerChat = (
   SubscriptionRef.set(hostChats, new Map([[TARGET.environmentId, { managerId: HOST_ID, chat }]]));
 
 describe("cloud box shell synchronization", () => {
+  const startFollower = Effect.gen(function* () {
+    const hostChats = yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, HostChat>>(new Map());
+    const state = yield* SubscriptionRef.make<EnvironmentShellState>({
+      ...EMPTY_SHELL_STATE,
+      status: "synchronizing",
+      snapshot: Option.some(LIVE_SHELL_SNAPSHOT),
+    });
+    const origin = yield* Ref.make<Persistence.ShellCacheOrigin | undefined>(undefined);
+    const dispatcher = new Scheduler.MixedScheduler("sync").makeDispatcher();
+    yield* followHostChat(state, origin).pipe(
+      Effect.provideService(Scheduler.Scheduler, {
+        executionMode: "sync",
+        shouldYield: () => false,
+        makeDispatcher: () => dispatcher,
+      }),
+      Effect.provideService(
+        EnvironmentRegistry.EnvironmentRegistry,
+        yield* registryWith(hostChats),
+      ),
+      Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, {
+        target: TARGET,
+        state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+        session: yield* SubscriptionRef.make(Option.none<RpcSession.RpcSession>()),
+        prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      }),
+    );
+    dispatcher.flush();
+    return { state, hostChats, dispatcher };
+  });
+
+  it.effect("does not queue shell updates for an environment without a host chat", () =>
+    Effect.gen(function* () {
+      const { state, dispatcher } = yield* startFollower;
+      for (let generation = 1; generation <= 20; generation++) {
+        yield* SubscriptionRef.update(state, (shell) => ({ ...shell, generation }));
+      }
+      dispatcher.flush();
+      expect(yield* PubSub.size(state.pubsub)).toBe(0);
+    }),
+  );
+
+  it.effect("adopts a pending host chat when synchronization stops and follows newer reads", () =>
+    Effect.gen(function* () {
+      const { state, hostChats, dispatcher } = yield* startFollower;
+      const chat = { sequence: 4, project: CHAT_PROJECT, thread: CHAT_THREAD };
+      yield* offerChat(hostChats, chat);
+      dispatcher.flush();
+      const snapshot = () => Option.getOrThrow(SubscriptionRef.getUnsafe(state).snapshot);
+      expect(snapshot()).toBe(LIVE_SHELL_SNAPSHOT);
+
+      yield* SubscriptionRef.update(state, (shell) => ({ ...shell, status: "cached" as const }));
+      dispatcher.flush();
+      expect(snapshot().threads).toEqual([v2ThreadShell, CHAT_THREAD]);
+
+      const renamed = { ...CHAT_THREAD, title: "Fixed" };
+      yield* offerChat(hostChats, { ...chat, sequence: 5, thread: renamed });
+      dispatcher.flush();
+      expect(snapshot().threads).toEqual([v2ThreadShell, renamed]);
+    }),
+  );
+
   it.effect(
     "a box's shell takes its host's newer read of the chat until its own stream is live",
     () =>

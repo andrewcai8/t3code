@@ -8,13 +8,16 @@ import {
   WS_METHODS,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -30,6 +33,7 @@ import * as Story from "../../testkit/story/Story.ts";
 import { type HostRef, makeAtomRuntime } from "../../testkit/story/Runner.ts";
 import {
   AssetUrlMinter,
+  ProjectFaviconUrls,
   createAssetEnvironmentAtoms,
   makeRevisionedAssetUrlFamily,
   createProjectFaviconUrlAtomFamily,
@@ -38,6 +42,45 @@ import {
 } from "./assets.ts";
 
 describe("project favicon URLs", () => {
+  it.effect("does not queue prepared connections after a failed favicon mint", () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("remote");
+      const { supervisors, environmentRegistry } = yield* makeAssetUrlHarness([environmentId]);
+      const supervisor = supervisors.get(environmentId)!;
+      const failed = yield* Deferred.make<void>();
+      yield* ProjectFaviconUrls.ProjectFaviconUrls.pipe(
+        Effect.flatMap((urls) =>
+          Stream.runDrain(urls.changes({ environmentId, cwd: "/workspace" })),
+        ),
+        Effect.provide(ProjectFaviconUrls.layer),
+        Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+        Effect.provideService(AssetUrlMinter.AssetUrlMinter, {
+          mint: ({ resource }) =>
+            Effect.fail(new AssetWorkspaceAssetNotFoundError({ resource })).pipe(
+              Effect.ensuring(Deferred.succeed(failed, undefined)),
+            ),
+        }),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(failed);
+      for (let index = 0; index < 20; index++) {
+        yield* SubscriptionRef.set(
+          supervisor.prepared,
+          Option.some({
+            environmentId,
+            label: supervisor.target.label,
+            target: supervisor.target,
+            httpBaseUrl: `https://remote-${index}.test`,
+            socketUrl: `wss://remote-${index}.test`,
+            httpAuthorization: null,
+          }),
+        );
+      }
+      yield* TestClock.adjust(0);
+      expect(yield* PubSub.size(supervisor.prepared.pubsub)).toBe(0);
+    }),
+  );
+
   it.effect("mints one URL per environment, folder and icon path, shared by its readers", () => {
     const remote = Story.Host.define("remote", {
       label: "Remote",
@@ -217,6 +260,8 @@ const makeAssetUrlHarness = Effect.fn("TestAssetUrl.makeHarness")(function* (
     ),
   );
   return {
+    supervisors,
+    environmentRegistry,
     started,
     inFlight: (environmentId: EnvironmentId) => inFlight.get(environmentId) ?? 0,
     maxInFlight: (environmentId: EnvironmentId) => maxInFlight.get(environmentId) ?? 0,
