@@ -199,7 +199,7 @@ it("keeps a held side popup in place when its trigger moves as the pointer enter
   expect(popup.getBoundingClientRect().left).toBeCloseTo(popupLeft, 0);
 });
 
-it("shows a disabled-reason tooltip on a disabled trigger that opts in", async () => {
+it("shows a disabled reason until the opted-in trigger unmounts", async () => {
   await using screen = await render(
     <SharedTooltipProvider>
       <SharedTooltipTrigger
@@ -213,7 +213,11 @@ it("shows a disabled-reason tooltip on a disabled trigger that opts in", async (
   );
 
   await userEvent.hover(screen.getByRole("option", { name: "Disabled item" }));
-  await expect.element(page.getByText("Unavailable on another environment")).toBeVisible();
+  const hint = page.getByText("Unavailable on another environment");
+  await expect.element(hint).toBeVisible();
+  const popup = hint.element();
+  await screen.rerender(<SharedTooltipProvider>{null}</SharedTooltipProvider>);
+  expect(popup.isConnected).toBe(false);
 });
 
 function OpensSaveUnderPointer() {
