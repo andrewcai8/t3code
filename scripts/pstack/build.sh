@@ -58,13 +58,116 @@ insert_rule() {
     exit 1
   }
 }
-# A repository that writes down its own landing steps (megpt-mono's shipd) lands that way, ahead of any queue.
+
+# usage: insert_after_heading <rel-skill-path> <snippet> <rule name>
+insert_after_heading() {
+  local file="$skills/$1" rule
+  rule="$(cat "$here/$2")"
+  if ! RULE="$rule" awk '
+    NR == 1 && /^---$/ { frontmatter = 1; print; next }
+    frontmatter && /^---$/ { frontmatter = 0 }
+    { print }
+    !frontmatter && !placed && /^(#|###) .+/ {
+      print "\n" ENVIRON["RULE"]
+      placed = 1
+    }
+    END { if (!placed || !length(ENVIRON["RULE"])) exit 1 }
+  ' "$file" > "$scratch/with-rule"; then
+    echo "build.sh could not place the $3 rule after the heading in $1 at t3-pstack $commit." >&2
+    exit 1
+  fi
+  mv "$scratch/with-rule" "$file"
+}
+
+# Consult the repository's guide before opening a PR or choosing a landing path.
 insert_rule shipping repo-landing-guide.md repo-landing-guide
+insert_rule autopilot-full repo-landing-guide.md repo-landing-guide
+insert_after_heading poteto-mode/playbooks/opening-a-pr.md repo-landing-guide.md repo-landing-guide
+insert_after_heading poteto-mode/playbooks/babysit.md repo-landing-guide.md repo-landing-guide
+for skill in why recall ketchup; do
+  insert_after_heading "$skill/SKILL.md" "branchless-$skill.md" "branchless-$skill"
+done
 # Neither upstream lands through a Trunk or Graphite merge queue.
 insert_rule shipping merge-queue-landing.md merge-queue
 # Upstream keeps a change, or promotes a variant, on the same run that picked it.
 insert_rule hillclimb rerun-the-winner.md rerun-the-winner
 insert_rule eval rerun-the-winner.md rerun-the-winner
+
+# Replace one literal anchor with stdin. Stop on upstream drift before packaging the skills.
+replace_once() {
+  ANCHOR="$2" REPLACEMENT="$(cat)" perl -0pi -e '
+    s/\Q$ENV{ANCHOR}\E/$ENV{REPLACEMENT}/g == 1
+      or die "Expected one occurrence of $ENV{ANCHOR} in $ARGV\n";
+  ' "$1"
+}
+
+arena="$skills/arena/SKILL.md"
+if ! grep -qF t3_environment_read "$arena"; then
+  replace_once "$arena" 'On T3 that worktree comes from' <<'RULE'
+In T3 Code, a `delegate_task` child with its own worktree can start on another linked machine, so pass this environment's own id (from `t3_environment_read`) as `environmentId` for each candidate you will read here. On T3 that worktree comes from
+RULE
+  grep -q '^4\. .*t3_environment_read.*On T3 that worktree comes from' "$arena" || {
+    echo "build.sh could not place the environmentId rule in arena step 4 at t3-pstack $commit." >&2
+    exit 1
+  }
+fi
+
+audit="$skills/poteto-mode/scripts/worktree-audit.sh"
+replace_once "$audit" '[ -s "$prs" ] || echo "[]" > "$prs"' <<'SH'
+[ -s "$prs" ] || echo "[]" > "$prs"
+
+# Replay changes the SHA. Ship accepts up to 200 distinct heads per request.
+ship_merged=""
+if [ -f "$main_wt/ship/cli/ship.ts" ] && command -v bun >/dev/null 2>&1; then
+	ship_heads=()
+	while read -r sha; do
+		ship_heads+=("$sha")
+	done < <(git worktree list --porcelain | awk '
+		/^worktree / { n++ }
+		n > 1 && /^HEAD [0-9a-f]{40}$/ { if (!seen[$2]++) print $2 }
+	')
+	if [ "${#ship_heads[@]}" -gt 0 ]; then
+		ship_merged=$(mktemp)
+		(
+			set -o pipefail
+			cd "$main_wt" || exit 1
+			for ((i = 0; i < ${#ship_heads[@]}; i += 200)); do
+				bun ship/cli/ship.ts check-merged --json "${ship_heads[@]:i:200}" || exit 1
+			done | jq -s 'map(.results? // .) | add // []'
+		) > "$ship_merged" 2>/dev/null || echo '[]' > "$ship_merged"
+	fi
+fi
+SH
+replace_once "$audit" '[ -z "$pr" ] && pr="-"' <<'SH'
+[ -z "$pr" ] && pr="-"
+	if [ "$merged" = no ] && [ -s "$ship_merged" ] && [[ "$pr" != */open && "$pr" != */draft ]]; then
+		if ship_result=$(jq -er --arg head "$head" '
+			(if type == "array" then first(.[] | select((.sha // .commit) == $head))
+			 else .[$head] end)
+			| if .state == "landed" then
+				if .revertedByCommit != null then "no ship:reverted"
+				elif .landedCommit != null then "YES ship:\(.landedCommit[0:7])"
+				else "YES ship:landed" end
+			  elif (.state | IN("queued", "screening", "screened", "batched")) then "no ship:\(.state)"
+			  else empty end' "$ship_merged" 2>/dev/null); then
+			read -r merged pr <<< "$ship_result"
+		fi
+	fi
+SH
+replace_once "$audit" 'case "$pr" in */open|*/draft) bucket=hold-open-pr ;; *)' <<'SH'
+case "$pr" in
+		*/open|*/draft|ship:queued|ship:screening|ship:screened|ship:batched) bucket=hold-open-pr ;;
+		ship:reverted) bucket=review ;;
+		*)
+SH
+replace_once "$audit" '[ "$pr" != "-" ]' <<'SH'
+[[ "$pr" == */merged || "$pr" == */closed ]]
+SH
+replace_once "$audit" 'rm -f "$prs"' <<'SH'
+rm -f "$prs" ${ship_merged:+"$ship_merged"}
+SH
+bash -n "$audit"
+
 cp "$here/github-merge-queue-label.sh" "$skills/poteto-mode/scripts/github-merge-queue-label.sh"
 mkdir "$skills/poteto-mode/licenses"
 cp "$tree"/LICENSE* "$tree"/NOTICE*.md "$skills/poteto-mode/licenses/"
