@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "41 6 * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/pstack/**"
+      - ".github/workflows/pstack-skills.yml"
   # A pull request that changes the build runs it without publishing.
   pull_request:
     paths:
@@ -16,7 +21,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: pstack-skills
+  group: pstack-skills-${{ github.event_name == 'pull_request' && github.head_ref || 'publish' }}
   cancel-in-progress: false
 
 jobs:
