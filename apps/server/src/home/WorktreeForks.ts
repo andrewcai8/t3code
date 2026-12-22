@@ -531,12 +531,12 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
     Effect.sync(() => (closing = true)).pipe(Effect.andThen(Scope.close(jobsScope, exit))),
   );
   const slots = makeSlots(host.maxConcurrent);
+  const e2bAccountRoom = (others: number) => Math.max(0, host.e2bRoom - others);
   /**
-   * This host's E2B copies, held from before their start until they end. Its size is the room every
-   * other running sandbox on the account leaves, so a copy starting now is counted once, by its slot,
-   * however the account's listing lags.
+   * Count this host's E2B copies by their slots even when the account listing lags. The host cap
+   * limits starts on both platforms, so only the account limit decides whether to overflow.
    */
-  const e2bSlots = makeSlots(Math.min(host.maxConcurrent, Math.max(0, host.e2bRoom)));
+  const e2bSlots = makeSlots(e2bAccountRoom(0));
   /** Job tags whose sandboxes are this run's to keep; the sweep ends every other one. */
   const live = new Set<string>();
   /** Jobs with a record on disk, which a shutdown leaves running for the next run. */
@@ -576,20 +576,6 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
     host.localFirst === null
       ? null
       : makeLocalAdmission(host.localFirst, readPressure ?? readPressureFor(hostPlatform));
-  const e2bRoomLeft = (others: number) =>
-    Math.min(host.maxConcurrent, Math.max(0, host.e2bRoom - others));
-  /**
-   * Runs `effect` once the lane's copy fits: at once where copies share no limit, else in its turn
-   * for an E2B slot. The wait is bounded, so a local-first caller, which can run its command here,
-   * gives up quickly and a job that can only run in a copy waits much longer.
-   */
-  const withRoom = <A, E, R>(lane: Lane, caller: ForkCaller, effect: Effect.Effect<A, E, R>) =>
-    withSharedRoom(e2bSlots, e2bRoomLeft, lane.othersRunning ?? Effect.succeed(null), effect, {
-      after: isLocalFirst(caller) ? SHIM_ROOM_WAIT : ROOM_WAIT,
-      fail: new NotStarted({
-        reason: `${platformLabel(lane.kind)} has no room for another copy right now.`,
-      }),
-    });
   const laneList: readonly [Lane, ...Array<Lane>] = [
     defaultLane,
     ...[...lanes.values()].filter((lane) => lane !== defaultLane),
@@ -599,7 +585,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
       Effect.gen(function* () {
         const hasRoom = yield* hasRoomNow(
           e2bSlots,
-          e2bRoomLeft,
+          e2bAccountRoom,
           lane.othersRunning ?? Effect.succeed(null),
         );
         const startsNow =
@@ -980,14 +966,32 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
     observer: JobObserver,
   ) {
     const queuedAt = yield* Clock.currentTimeMillis;
-    return yield* withRoom(
-      job.lane,
-      job.caller,
+    const localFirst = isLocalFirst(job.caller);
+    const deadline = queuedAt + Duration.toMillis(localFirst ? SHIM_ROOM_WAIT : ROOM_WAIT);
+    const remaining = (now: number) => Math.max(0, deadline - now);
+    const noRoom = new NotStarted({
+      reason: `${platformLabel(job.lane.kind)} has no room for another copy right now.`,
+    });
+    const waitLimit = Effect.gen(function* () {
+      yield* Effect.sleep(remaining(yield* Clock.currentTimeMillis));
+      return yield* noRoom;
+    });
+    const retry = localFirst
+      ? Schedule.modifyDelay(NO_ROOM_RETRY, ({ now, duration }) =>
+          Effect.succeed(Math.min(remaining(now), Duration.toMillis(duration))),
+        )
+      : NO_ROOM_RETRY;
+    return yield* withSharedRoom(
+      e2bSlots,
+      e2bAccountRoom,
+      job.lane.othersRunning ?? Effect.succeed(null),
       slots
         .withSlot(
           Effect.scoped(
             Effect.gen(function* () {
               const setupAt = yield* Clock.currentTimeMillis;
+              // A retry can wake at the deadline with a free slot, bypassing the queue's timer.
+              if (localFirst && setupAt >= deadline) return yield* noRoom;
               const prepared = yield* prepare(job, shipment, base.imageId);
               const record = yield* launch(
                 prepared.sandboxId,
@@ -1021,6 +1025,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
               return exited;
             }),
           ),
+          localFirst ? waitLimit : undefined,
         )
         .pipe(
           // A refused start created nothing, so only it is retried, and the retry gives up the
@@ -1028,9 +1033,10 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
           // down the host interrupts the wait.
           Effect.retry({
             while: (error) => error._tag === "NotStarted" && error.busy === true,
-            schedule: NO_ROOM_RETRY,
+            schedule: retry,
           }),
         ),
+      waitLimit,
     );
   });
 
