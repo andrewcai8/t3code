@@ -118,18 +118,14 @@ export const withSharedRoom = <A, E, R, CE, ET = never>(
   sizeFor: (others: number) => number,
   countOthers: Effect.Effect<number | null, CE>,
   effect: Effect.Effect<A, E, R>,
-  limit?: { readonly after: Duration.Input; readonly fail: ET },
+  waitLimit?: Effect.Effect<never, ET>,
 ) => {
   // The count logs its own failure, once per listing rather than once per waiter.
   const recount = recountIfShared(slots, sizeFor, countOthers);
   const recounting = Effect.forever(Effect.sleep(E2B_RECOUNT).pipe(Effect.andThen(recount)));
-  const waiting: Effect.Effect<never, ET> =
-    limit === undefined
-      ? recounting
-      : recounting.pipe(
-          Effect.timeoutOrElse({ duration: limit.after, orElse: () => Effect.fail(limit.fail) }),
-        );
-  return recount.pipe(
-    Effect.flatMap((shared) => (shared ? slots.withSlot(effect, waiting) : effect)),
+  const withinLimit = <B>(wait: Effect.Effect<B>) =>
+    waitLimit === undefined ? wait : Effect.raceFirst(wait, waitLimit);
+  return withinLimit(recount).pipe(
+    Effect.flatMap((shared) => (shared ? slots.withSlot(effect, withinLimit(recounting)) : effect)),
   );
 };

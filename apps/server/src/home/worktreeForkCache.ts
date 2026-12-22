@@ -14,6 +14,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import { fileDigest } from "../environmentControl/ProvisionPreparation.ts";
@@ -27,6 +28,7 @@ const IMAGE_TTL_MS = 7 * DAY;
 const USABLE_MS = 6 * DAY;
 /** The sweep deletes an image no job has used for this long. */
 const IDLE_MS = DAY;
+const MAX_MOUNT_LIMITED_SANDBOXES = 2_048;
 /** Where a hit is mounted, and where the first upload of a key is checked and saved from. */
 const MOUNTS = "/tmp/t3-cache";
 const STAGES = "/tmp/t3-cache-stage";
@@ -51,6 +53,18 @@ const outOfSpace = (error: CheckoutRefused) =>
   error.cause instanceof Error &&
   ((error.cause as NodeJS.ErrnoException).code === "ENOSPC" ||
     error.cause.message.includes("No space left on device"));
+
+const isMountLimit = (cause: unknown) => {
+  const matches = (text: unknown) =>
+    typeof text === "string" && /too many directory mounts/i.test(text);
+  const seen = new Set<unknown>();
+  while (Predicate.isObject(cause) && !seen.has(cause)) {
+    if (matches(cause.details) || matches(cause.message)) return true;
+    seen.add(cause);
+    cause = cause.cause;
+  }
+  return matches(cause);
+};
 
 /** Moves an upload ($1) into its own directory ($3) once its sha256 matches $2. */
 const VERIFY_SCRIPT = `echo "$2  $1" | sha256sum -c --status && mkdir -p "$3" && mv "$1" "$3/archive"`;
@@ -117,6 +131,7 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
   const unsuffixed = NodePath.join(stateDir, "worktree-forks", "upload-cache.json");
   const workspace = NodeCrypto.createHash("sha256").update(platformScope(platform)).digest("hex");
   const index = new Map<string, Entry>();
+  const mountLimited = new Set<string>();
   const scope = yield* Effect.scope;
   const diskPacks = NodePath.join(stateDir, "worktree-forks", "tmp", "packs");
   const memoryPacks = memoryRoot === null ? null : NodePath.join(memoryRoot, "packs");
@@ -334,9 +349,9 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
   });
 
   /**
-   * Puts `item`'s archive in the copy: from the cache when it holds the key, else by the one upload
-   * every job needing the key waits for, else at `fallbackPath` as before. Fails only as packing or
-   * the job's own upload does.
+   * Puts `item`'s archive in the copy: from the cache when it holds the key and the copy can mount
+   * it, else by the one upload every job needing the key waits for, else at `fallbackPath`. Fails
+   * only as packing or the job's own upload does.
    */
   const place = Effect.fn("WorktreeForks.placeUpload")(function* (
     sandboxId: string,
@@ -360,13 +375,26 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
     if (claim._tag === "leading")
       return yield* lead(sandboxId, item, fallbackPath, claim.done, images);
     const entry = claim._tag === "cached" ? claim.entry : yield* Deferred.await(claim.pending);
-    if (entry === null) return yield* direct(sandboxId, item, fallbackPath);
+    if (entry === null || mountLimited.has(sandboxId))
+      return yield* direct(sandboxId, item, fallbackPath);
     const mountPath = `${MOUNTS}/${item.key}`;
     const mounted = yield* Effect.tryPromise({
       try: () => images.mount(sandboxId, mountPath, entry.imageId),
       catch: (cause) => new UploadCacheError({ operation: "mount", cause }),
     }).pipe(Effect.result);
     if (mounted._tag === "Failure") {
+      if (isMountLimit(mounted.failure.cause)) {
+        if (!mountLimited.has(sandboxId)) {
+          mountLimited.add(sandboxId);
+          if (mountLimited.size > MAX_MOUNT_LIMITED_SANDBOXES)
+            mountLimited.delete(mountLimited.values().next().value!);
+          yield* Effect.logWarning(
+            "worktree fork sandbox reached its directory mount limit; uploading directly",
+            { sandboxId },
+          );
+        }
+        return yield* direct(sandboxId, item, fallbackPath);
+      }
       // Likely gone from Modal: the next job uploads it again.
       if (index.get(item.key) === entry) {
         index.delete(item.key);
