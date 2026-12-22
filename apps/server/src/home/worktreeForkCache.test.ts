@@ -19,10 +19,10 @@ const setup = (directoryImages = true, memoryRoot: string | null = null) => {
   const stateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3wf-cache-"));
   const archive = NodePath.join(stateDir, "input.tgz");
   NodeFS.writeFileSync(archive, "archive bytes");
-  const item: Upload = {
-    key: "a".repeat(64),
-    pack: () => Effect.succeed({ archive, bytes: 13, key: "a".repeat(64) }),
-  };
+  const itemFor = (key: string): Upload => ({
+    key,
+    pack: () => Effect.succeed({ archive, bytes: 13, key }),
+  });
   const platform: ModalPlatform = {
     kind: "modal",
     tokenId: "ak",
@@ -34,7 +34,8 @@ const setup = (directoryImages = true, memoryRoot: string | null = null) => {
   const fake = makeFakeSandboxes({ directoryImages });
   return {
     stateDir,
-    item,
+    item: itemFor("a".repeat(64)),
+    itemFor,
     platform,
     fake,
     start: makeUploadCache(platform, fake.port, stateDir, memoryRoot),
@@ -145,6 +146,35 @@ it.effect("a cache that errs falls back to the job's own upload, and says so", (
     expect(fake.calls.filter((call) => call.op === "saveDirectory")).toHaveLength(before + 1);
     expect((yield* cache.place(yield* copy(fake), item, "/tmp/input.tgz")).uploadedBytes).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(logging));
+});
+
+it.effect("a directory mount limit only disables mounts in the full sandbox", () => {
+  const { item, itemFor, fake, start } = setup();
+  return Effect.gen(function* () {
+    const cache = yield* start;
+    yield* cache.place(yield* copy(fake), item, "/tmp/input.tgz");
+    const full = yield* copy(fake);
+    fake.failNext(
+      "mount",
+      new Error("TaskMountDirectory failed", {
+        cause: { code: 3, details: "too many directory mounts (Error code: test)" },
+      }),
+    );
+    const first = yield* cache.place(full, item, "/tmp/first.tgz");
+    const other = yield* cache.place(yield* copy(fake), item, "/tmp/input.tgz");
+    const next = yield* cache.place(full, item, "/tmp/next.tgz");
+
+    expect(first).toMatchObject({ path: "/tmp/first.tgz", uploadedBytes: 13 });
+    expect(other.uploadedBytes).toBe(0);
+    expect(next).toMatchObject({ path: "/tmp/next.tgz", uploadedBytes: 13 });
+
+    const fresh = itemFor("b".repeat(64));
+    yield* cache.place(full, fresh, "/tmp/fresh.tgz");
+    const reused = yield* cache.place(yield* copy(fake), fresh, "/tmp/fresh.tgz");
+    expect(reused.uploadedBytes).toBe(0);
+    const mounts = fake.calls.filter((call) => call.op === "mount" && call.sandboxId === full);
+    expect(mounts).toHaveLength(1);
+  }).pipe(Effect.scoped);
 });
 
 it.effect("content that changed while it was packed is used once and never cached", () => {

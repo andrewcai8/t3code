@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
@@ -22,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import { SandboxError } from "e2b";
 
 import { ServerConfig } from "../config.ts";
@@ -1630,19 +1631,24 @@ it.effect("a count that fails leaves the room as it was until a count succeeds",
   }).pipe(Effect.scoped, Effect.provide(layer));
 });
 
-it.effect("a copy E2B refuses for want of room is retried instead of refused", () => {
+it.effect("plain fork-exec keeps retrying a busy E2B copy past the shim's minute", () => {
   const { root, e2bFake, layer, start } = setup({ e2b: true });
   return Effect.gen(function* () {
-    e2bFake.failNext("create", new SandboxesBusy({ cause: new Error("429") }));
+    const busy = new SandboxesBusy({ cause: new Error("429") });
+    e2bFake.failNext("create", busy);
     const forks = yield* start;
     const refused = e2bFake.next("create");
     const job = yield* forks
       .exec(request(root, { platform: "e2b" }), watcher().observer)
       .pipe(Effect.forkChild);
     yield* Effect.promise(() => refused);
-    yield* TestClock.adjust("5 seconds");
+    for (const delay of ["5 seconds", "10 seconds", "20 seconds"] as const) {
+      e2bFake.failNext("create", busy);
+      yield* TestClock.adjust(delay);
+    }
+    yield* TestClock.adjust("40 seconds");
     expect(yield* Fiber.join(job)).toMatchObject({ _tag: "Exited", exitCode: 0 });
-    expect(e2bFake.calls.filter((call) => call.op === "create")).toHaveLength(2);
+    expect(callsOf(e2bFake, "create")).toHaveLength(5);
     expect(e2bFake.running().size).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(layer));
 });
@@ -1836,6 +1842,119 @@ it.effect(
   },
 );
 
+// Wait for the worktree to ship before advancing the queue's clock.
+const queueJob = Effect.fnUntraced(function* (
+  forks: WorktreeForks.WorktreeForks["Service"],
+  input: ForkExecRequest,
+) {
+  const queued = Deferred.makeUnsafe<void>();
+  const tracer = Tracer.make({
+    span(options) {
+      if (options.name === "WorktreeForks.runJob") Deferred.doneUnsafe(queued, Effect.void);
+      return new Tracer.NativeSpan(options);
+    },
+  });
+  const job = yield* forks
+    .exec(input, watcher().observer)
+    .pipe(Effect.withTracer(tracer), Effect.forkChild);
+  yield* Deferred.await(queued);
+  return job;
+});
+
+it.effect("a full Modal host gives the shim a minute but lets fork-exec wait for a slot", () => {
+  const { root, fake, layer, start } = setup({ maxConcurrent: 1 });
+  return Effect.gen(function* () {
+    const forks = yield* start;
+    const holding = fake.hold("stream");
+    const holder = yield* forks.exec(shimRequest(root), watcher().observer).pipe(Effect.forkChild);
+    yield* Effect.promise(() => holding.reached);
+
+    const plain = yield* queueJob(forks, request(root));
+    const shim = yield* queueJob(forks, shimRequest(root));
+    yield* TestClock.adjust("59 seconds");
+    expect(shim.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("1 second");
+    expect(shim.pollUnsafe()).toEqual(
+      Exit.succeed({
+        _tag: "NotStarted",
+        message: "Modal has no room for another copy right now.",
+      }),
+    );
+    yield* TestClock.adjust("39 minutes");
+    expect(plain.pollUnsafe()).toBeUndefined();
+    holding.open();
+    expect(yield* Fiber.join(holder)).toMatchObject({ _tag: "Exited", exitCode: 0 });
+    expect(yield* Fiber.join(plain)).toMatchObject({ _tag: "Exited", exitCode: 0 });
+    expect(callsOf(fake, "create")).toHaveLength(2);
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
+it.effect("a shim shares its minute between the E2B account and the host queue", () => {
+  const { root, fake, e2bFake, layer, start } = setup({ e2b: true, e2bRoom: 1, maxConcurrent: 1 });
+  return Effect.gen(function* () {
+    const chat = e2bFake.plant({ purpose: "t3-chat" });
+    const forks = yield* start;
+    const holding = fake.hold("stream");
+    const holder = yield* forks
+      .exec(request(root, { platform: "modal" }), watcher().observer)
+      .pipe(Effect.forkChild);
+    yield* Effect.promise(() => holding.reached);
+
+    const counted = e2bFake.next("count");
+    const waiting = yield* forks
+      .exec(shimRequest(root, { platform: "e2b" }), watcher().observer)
+      .pipe(Effect.forkChild);
+    yield* Effect.promise(() => counted);
+    yield* Effect.promise(() => e2bFake.port.terminate(chat));
+    yield* TestClock.adjust("30 seconds");
+    yield* TestClock.adjust("29 seconds");
+    expect(waiting.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("1 second");
+    holding.open();
+    yield* Fiber.join(holder);
+    expect(yield* Fiber.join(waiting)).toEqual({
+      _tag: "NotStarted",
+      message: "E2B has no room for another copy right now.",
+    });
+    expect(callsOf(e2bFake, "create")).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
+it.effect.each([
+  { queued: 0, attempts: 4 },
+  { queued: 30, attempts: 3 },
+])(
+  "a shim stops retrying busy copies at one minute including $queued seconds queued",
+  ({ queued, attempts }) => {
+    const { root, e2bFake, layer, start } = setup({ e2b: true, e2bRoom: 1 });
+    return Effect.gen(function* () {
+      const chat = queued === 0 ? null : e2bFake.plant({ purpose: "t3-chat" });
+      const forks = yield* start;
+      using create = vi
+        .spyOn(e2bFake.port, "createCopy")
+        .mockRejectedValue(new SandboxesBusy({ cause: new Error("429") }));
+      const counted = e2bFake.next("count");
+      const job = yield* forks
+        .exec(shimRequest(root, { platform: "e2b" }), watcher().observer)
+        .pipe(Effect.forkChild);
+      yield* Effect.promise(() => counted);
+      if (chat !== null) yield* Effect.promise(() => e2bFake.port.terminate(chat));
+      yield* TestClock.adjust("59 seconds");
+      expect(job.pollUnsafe()).toBeUndefined();
+      expect(create).toHaveBeenCalledTimes(attempts);
+      yield* TestClock.adjust("1 second");
+      expect(job.pollUnsafe()).toEqual(
+        Exit.succeed({
+          _tag: "NotStarted",
+          message: "E2B has no room for another copy right now.",
+        }),
+      );
+      yield* TestClock.adjust("1 minute");
+      expect(create).toHaveBeenCalledTimes(attempts);
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
+
 const E2B_ROOM = 3;
 
 const fillE2b = (e2bFake: ReturnType<typeof makeFakeSandboxes>) => {
@@ -1893,17 +2012,70 @@ it.effect("a job that names a platform never moves to another, however full its 
   }).pipe(Effect.scoped, Effect.provide(layer));
 });
 
-it.effect(
-  "a job that names no platform waits for the default's room when no other platform has a base",
-  () => {
-    const { root, stateDir, fake, e2bFake, layer, start } = setup({
+it.effect.each(["fork-exec", "bun-shim"])(
+  "%s without a platform waits for Modal when both the host and E2B are full",
+  (caller) => {
+    const { root, fake, e2bFake, layer, start } = setup({
       e2b: true,
       e2bDefault: true,
-      e2bRoom: 1,
+      e2bRoom: E2B_ROOM,
+      maxConcurrent: 1,
     });
     const { logs, layer: logging } = capturedLogs();
     return Effect.gen(function* () {
-      NodeFS.rmSync(NodePath.join(stateDir, "worktree-forks", "acme__widgets.modal.json"));
+      fillE2b(e2bFake);
+      const forks = yield* start;
+      const holding = fake.hold("stream");
+      const holder = yield* forks
+        .exec(request(root, { platform: "modal" }), watcher().observer)
+        .pipe(Effect.forkChild);
+      yield* Effect.promise(() => holding.reached);
+
+      const job = yield* queueJob(forks, caller === "bun-shim" ? shimRequest(root) : request(root));
+      yield* TestClock.adjust("10 seconds");
+      expect(callsOf(fake, "create")).toHaveLength(1);
+      holding.open();
+      yield* Fiber.join(holder);
+      // Let a job stuck on E2B return NotStarted instead of hanging the test.
+      yield* TestClock.adjust("30 minutes");
+      expect(yield* Fiber.join(job)).toMatchObject({ _tag: "Exited", exitCode: 0 });
+      expect(logs).toContainEqual([
+        "worktree fork job finished",
+        expect.objectContaining({ caller, platform: "modal", queuedMs: 10_000 }),
+      ]);
+      expect(callsOf(e2bFake, "create")).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, logging)));
+  },
+);
+
+it.effect.each([
+  {
+    reason: "no other platform has a base",
+    e2bRoom: 1,
+    maxConcurrent: 2,
+    modalBase: false,
+    waitPastRoomLimit: false,
+  },
+  {
+    reason: "the host is full but E2B has room",
+    e2bRoom: 2,
+    maxConcurrent: 1,
+    modalBase: true,
+    waitPastRoomLimit: true,
+  },
+])(
+  "a job that names no platform waits on the default when $reason",
+  ({ e2bRoom, maxConcurrent, modalBase, waitPastRoomLimit }) => {
+    const { root, stateDir, fake, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bDefault: true,
+      e2bRoom,
+      maxConcurrent,
+    });
+    const { logs, layer: logging } = capturedLogs();
+    return Effect.gen(function* () {
+      if (!modalBase)
+        NodeFS.rmSync(NodePath.join(stateDir, "worktree-forks", "acme__widgets.modal.json"));
       const first = gate<number>();
       e2bFake.onExec(isCommand("bun test"), { exitCode: first.value });
       const forks = yield* start;
@@ -1913,9 +2085,11 @@ it.effect(
         .pipe(Effect.forkChild);
       yield* Deferred.await(holding.started);
       yield* TestClock.adjust(pastCountCache);
-      const counted = e2bFake.next("count");
-      const waiter = yield* forks.exec(request(root), watcher().observer).pipe(Effect.forkChild);
-      yield* Effect.promise(() => counted);
+      const waiter = yield* queueJob(forks, request(root));
+      if (waitPastRoomLimit) {
+        yield* TestClock.adjust("40 minutes");
+        expect(waiter.pollUnsafe()).toBeUndefined();
+      }
       first.open(0);
       expect(yield* Fiber.join(waiter)).toMatchObject({ _tag: "Exited", exitCode: 0 });
       yield* Fiber.join(holder);
