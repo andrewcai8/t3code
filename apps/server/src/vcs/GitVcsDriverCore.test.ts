@@ -7419,82 +7419,188 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
     const makeRepackDriver = Effect.fnUntraced(function* (
       cwd: string,
-      beforeFetch: Effect.Effect<void> = Effect.void,
+      options: {
+        beforeFetch?: Effect.Effect<void>;
+        oldGit?: boolean;
+        failPackObjects?: boolean;
+      } = {},
     ) {
       const packCount = git(cwd, ["count-objects", "-v"]).pipe(
         Effect.map((stdout) => Number(stdout.match(/^packs: (\d+)$/m)?.[1])),
       );
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const repackStarted = yield* Deferred.make<"gc" | "geometric">();
+      const repackStarted = yield* Deferred.make<"fold" | "geometric">();
       const releaseRepack = yield* Deferred.make<void>();
-      const repackExits = yield* Queue.unbounded<number>();
+      const repackExits = yield* Queue.unbounded<Exit.Exit<unknown, unknown>>();
       const spawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
           if (!ChildProcess.isStandardCommand(command)) return yield* delegate.spawn(command);
-          if (command.args.includes("fetch")) yield* beforeFetch;
-          if (!command.args.includes("--geometric=2") && !command.args.includes("gc")) {
-            return yield* delegate.spawn(command);
+          if (command.args.includes("version") && options.oldGit) {
+            return makeSuccessfulHandle("git version 2.50.1\n");
           }
-          yield* Deferred.succeed(repackStarted, command.args.includes("gc") ? "gc" : "geometric");
-          yield* Deferred.await(releaseRepack);
-          const handle = yield* delegate.spawn(command);
-          return ChildProcessSpawner.makeHandle({
-            ...handle,
-            exitCode: handle.exitCode.pipe(Effect.tap((code) => Queue.offer(repackExits, code))),
-          });
+          if (command.args.includes("fetch") && options.beforeFetch) yield* options.beforeFetch;
+          const fold = command.args.includes("pack-objects");
+          if (fold || command.args.includes("--geometric=2")) {
+            yield* Deferred.succeed(repackStarted, fold ? "fold" : "geometric");
+            yield* Deferred.await(releaseRepack);
+            if (fold && options.failPackObjects) return makeFailedHandle("fatal: write failed");
+          }
+          return yield* delegate.spawn(command);
         }),
       );
       const driver = yield* makeGitVcsDriverCore().pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
-      return { driver, packCount, repackStarted, releaseRepack, repackExits };
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          if (options.name === "GitVcsDriver.repackFetchedObjects" && options.kind === "internal") {
+            const end = span.end.bind(span);
+            span.end = (time, exit) => {
+              end(time, exit);
+              Queue.offerUnsafe(repackExits, exit);
+            };
+          }
+          return span;
+        },
+      });
+      const refresh = driver.statusDetailsRemote(cwd).pipe(Effect.withTracer(tracer));
+      return { driver, refresh, packCount, repackStarted, releaseRepack, repackExits };
+    });
+
+    const partialCloneWithPacks = Effect.gen(function* () {
+      const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+      const cwd = yield* makeTmpDir();
+      const files = Array.from({ length: 51 }, (_, index) => `file-${index}`);
+      for (const file of files) yield* writeTextFile(remote, file, file);
+      yield* initRepoWithCommit(remote);
+      yield* git(remote, ["config", "uploadpack.allowFilter", "true"]);
+      yield* git(cwd, [
+        "clone",
+        "--filter=blob:none",
+        "--no-checkout",
+        NodeURL.pathToFileURL(remote).href,
+        ".",
+      ]);
+      yield* gitWithStdin(cwd, ["hash-object", "-w", "--stdin"], "unreachable");
+      yield* git(cwd, ["repack", "-d", "--cruft"]);
+      // Git fetches each missing blob into its own promisor pack.
+      yield* gitWithStdin(
+        cwd,
+        ["cat-file", "--batch"],
+        files.map((file) => `HEAD:${file}\n`).join(""),
+      );
+      yield* git(cwd, ["checkout"]);
+      return cwd;
     });
 
     it.effect("consolidates a partial clone's fetched packs without running repository hooks", () =>
       Effect.gen(function* () {
-        const remote = yield* makeTmpDir("git-vcs-driver-remote-");
-        const cwd = yield* makeTmpDir();
-        const files = Array.from({ length: 51 }, (_, index) => `file-${index}`);
-        for (const file of files) yield* writeTextFile(remote, file, file);
-        yield* initRepoWithCommit(remote);
-        yield* git(remote, ["config", "uploadpack.allowFilter", "true"]);
-        yield* git(cwd, [
-          "clone",
-          "--filter=blob:none",
-          "--no-checkout",
-          NodeURL.pathToFileURL(remote).href,
-          ".",
-        ]);
-        // Git fetches each missing blob into its own promisor pack.
-        yield* gitWithStdin(
-          cwd,
-          ["cat-file", "--batch"],
-          files.map((file) => `HEAD:${file}\n`).join(""),
-        );
-        yield* git(cwd, ["checkout"]);
+        const cwd = yield* partialCloneWithPacks;
         const hooks = yield* makeTmpDir();
         const fsmonitor = NodePath.join(hooks, "fsmonitor");
         NodeFS.writeFileSync(fsmonitor, '#!/bin/sh\necho ran >> "$0.calls"\nexit 1\n', {
           mode: 0o755,
         });
-        NodeFS.writeFileSync(NodePath.join(hooks, "pre-auto-gc"), "#!/bin/sh\nexit 1\n", {
-          mode: 0o755,
-        });
         yield* git(cwd, ["config", "core.hooksPath", hooks]);
-        const { driver, packCount, repackStarted, releaseRepack, repackExits } =
+        const { refresh, packCount, repackStarted, releaseRepack, repackExits } =
           yield* makeRepackDriver(cwd);
         const before = yield* packCount;
         assert.isAbove(before, 50);
 
-        yield* driver.statusDetailsRemote(cwd);
+        yield* refresh;
         yield* git(cwd, ["config", "core.fsmonitor", fsmonitor]);
         yield* Deferred.succeed(releaseRepack, undefined);
-        const exitCode = yield* Queue.take(repackExits);
+        assert.isTrue(Exit.isSuccess(yield* Queue.take(repackExits)));
         assert.isBelow(yield* packCount, before);
         assert.isFalse(NodeFS.existsSync(`${fsmonitor}.calls`));
-        assert.equal(yield* Deferred.await(repackStarted), gitAtLeast(53) ? "geometric" : "gc");
-        assert.equal(exitCode, 0);
+        assert.isTrue(yield* Deferred.isDone(repackStarted));
+        assert.equal(yield* Deferred.await(repackStarted), gitAtLeast(53) ? "geometric" : "fold");
         yield* git(cwd, ["fsck", "--strict"]);
+      }),
+    );
+
+    it.effect(
+      "folds a partial clone's packs even when a local commit references a missing blob",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* partialCloneWithPacks;
+          const objects = NodePath.join(cwd, ".git", "objects");
+          const packs = NodePath.join(objects, "pack");
+          const inputs = NodeFS.readdirSync(packs);
+          const kept = NodePath.parse(inputs.find((name) => name.endsWith(".promisor"))!).name;
+          const cruft = NodePath.parse(inputs.find((name) => name.endsWith(".mtimes"))!).name;
+          NodeFS.writeFileSync(NodePath.join(packs, kept + ".keep"), "");
+          yield* git(cwd, ["config", "user.email", "test@test.com"]);
+          yield* git(cwd, ["config", "user.name", "Test"]);
+          yield* writeTextFile(cwd, "local", "missing");
+          yield* git(cwd, ["add", "local"]);
+          yield* git(cwd, ["commit", "-m", "local"]);
+          const missing = yield* git(cwd, ["rev-parse", "HEAD:local"]);
+          NodeFS.unlinkSync(NodePath.join(objects, missing.slice(0, 2), missing.slice(2)));
+          const local = (yield* git(cwd, ["rev-parse", "HEAD", "HEAD^{tree}"])).split("\n");
+          for (const oid of local) {
+            yield* gitWithStdin(cwd, ["pack-objects", NodePath.join(packs, "pack")], oid + "\n");
+          }
+          yield* git(cwd, ["prune-packed"]);
+          const loose = yield* gitWithStdin(cwd, ["hash-object", "-w", "--stdin"], "loose");
+          const readable = git(cwd, ["cat-file", "--batch-all-objects", "--batch"], {
+            GIT_NO_LAZY_FETCH: "1",
+          });
+          const before = yield* readable;
+          assert.notInclude(before, missing);
+          const { refresh, packCount, releaseRepack, repackExits } = yield* makeRepackDriver(cwd, {
+            oldGit: true,
+          });
+          const count = yield* packCount;
+          assert.isAbove(count, 50);
+          yield* Deferred.succeed(releaseRepack, undefined);
+          yield* refresh;
+          const exit = yield* Queue.take(repackExits);
+          assert.isBelow(yield* packCount, count);
+          assert.isTrue(Exit.isSuccess(exit));
+          assert.equal(yield* readable, before);
+          const names = NodeFS.readdirSync(packs);
+          assert.includeMembers(names, [
+            kept + ".keep",
+            kept + ".pack",
+            cruft + ".mtimes",
+            cruft + ".pack",
+          ]);
+          const localPacks = names.filter(
+            (name) =>
+              name.endsWith(".idx") &&
+              name !== cruft + ".idx" &&
+              !names.includes(NodePath.parse(name).name + ".promisor"),
+          );
+          assert.lengthOf(localPacks, 1);
+          const entries = yield* git(cwd, [
+            "verify-pack",
+            "-v",
+            NodePath.join(packs, localPacks[0]!),
+          ]);
+          assert.sameMembers(entries.match(/^[0-9a-f]{40,64}\b/gm) ?? [], [...local, loose]);
+          assert.lengthOf(
+            names.filter((name) => name.endsWith(".promisor")),
+            2,
+          );
+          assert.match(yield* git(cwd, ["count-objects", "-v"]), /^count: 0$/m);
+        }),
+    );
+
+    it.effect("leaves the input packs intact when pack-objects fails", () =>
+      Effect.gen(function* () {
+        const cwd = yield* partialCloneWithPacks;
+        const packs = NodePath.join(cwd, ".git", "objects", "pack");
+        const before = NodeFS.readdirSync(packs);
+        const { refresh, releaseRepack, repackExits } = yield* makeRepackDriver(cwd, {
+          oldGit: true,
+          failPackObjects: true,
+        });
+        yield* Deferred.succeed(releaseRepack, undefined);
+        yield* refresh;
+        assert.isTrue(Exit.isFailure(yield* Queue.take(repackExits)));
+        assert.deepEqual(NodeFS.readdirSync(packs), before);
       }),
     );
 
@@ -7563,10 +7669,12 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           fetched.map((file) => `origin/fetched:${file}\n`).join(""),
         );
 
-        const { driver, releaseRepack, repackExits } = yield* makeRepackDriver(cwd);
+        const { driver, refresh, releaseRepack, repackExits } = yield* makeRepackDriver(cwd, {
+          oldGit: true,
+        });
         yield* Deferred.succeed(releaseRepack, undefined);
-        yield* driver.statusDetailsRemote(cwd);
-        assert.equal(yield* Queue.take(repackExits), 0);
+        yield* refresh;
+        assert.isTrue(Exit.isSuccess(yield* Queue.take(repackExits)));
 
         const gitOffline = (args: ReadonlyArray<string>) =>
           driver.execute({
@@ -7607,17 +7715,18 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           return ctx.skip("Needs Git 2.41 or later for a safe geometric repack.");
         const { cwd } = yield* repoBehindWithPacks;
         const releaseFetch = yield* Deferred.make<void>();
-        const { driver, packCount, releaseRepack, repackExits } = yield* makeRepackDriver(
-          cwd,
-          TestClock.adjust("6 seconds").pipe(Effect.andThen(Deferred.await(releaseFetch))),
-        );
+        const { refresh, packCount, releaseRepack, repackExits } = yield* makeRepackDriver(cwd, {
+          beforeFetch: TestClock.adjust("6 seconds").pipe(
+            Effect.andThen(Deferred.await(releaseFetch)),
+          ),
+        });
         assert.isAbove(yield* packCount, 50);
         yield* Deferred.succeed(releaseRepack, undefined);
-        assert.equal((yield* driver.statusDetailsRemote(cwd)).behindCount, 0);
+        assert.equal((yield* refresh).behindCount, 0);
         yield* Deferred.succeed(releaseFetch, undefined);
-        assert.equal(yield* Queue.take(repackExits), 0);
+        assert.isTrue(Exit.isSuccess(yield* Queue.take(repackExits)));
         assert.isAtMost(yield* packCount, 2);
-        assert.equal((yield* driver.statusDetailsRemote(cwd)).behindCount, 1);
+        assert.equal((yield* refresh).behindCount, 1);
       }),
     );
 
@@ -7626,24 +7735,24 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         if (!gitAtLeast(41))
           return ctx.skip("Needs Git 2.41 or later for a safe geometric repack.");
         const { cwd, pileUpPacks } = yield* repoBehindWithPacks;
-        const { driver, packCount, repackStarted, releaseRepack, repackExits } =
+        const { refresh, packCount, repackStarted, releaseRepack, repackExits } =
           yield* makeRepackDriver(cwd);
 
-        const status = yield* driver.statusDetailsRemote(cwd).pipe(Effect.forkChild);
+        const status = yield* refresh.pipe(Effect.forkChild);
         assert.equal(yield* Deferred.await(repackStarted), "geometric");
         assert.equal((yield* Fiber.join(status)).behindCount, 1);
         yield* Deferred.succeed(releaseRepack, undefined);
-        assert.equal(yield* Queue.take(repackExits), 0);
+        assert.isTrue(Exit.isSuccess(yield* Queue.take(repackExits)));
         assert.isAtMost(yield* packCount, 2);
 
         // A repack that cannot get under the limit must not run again on every poll.
         yield* pileUpPacks;
         yield* TestClock.adjust("1 minute");
-        yield* driver.statusDetailsRemote(cwd);
+        yield* refresh;
         assert.isAtLeast(yield* packCount, 51);
         yield* TestClock.adjust("1 hour");
-        yield* driver.statusDetailsRemote(cwd);
-        assert.equal(yield* Queue.take(repackExits), 0);
+        yield* refresh;
+        assert.isTrue(Exit.isSuccess(yield* Queue.take(repackExits)));
         assert.isAtMost(yield* packCount, 2);
         yield* git(cwd, ["fsck", "--strict"]);
       }),

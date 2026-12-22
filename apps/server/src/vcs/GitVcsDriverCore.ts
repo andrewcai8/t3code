@@ -58,6 +58,7 @@ import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shel
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import * as DetachedCache from "../DetachedCache.ts";
+import { isProcessAlive } from "../serverRuntimeState.ts";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { collapseBinaryFormatPatches, isBinaryFormat } from "./binaryFormatDiff.ts";
 import { gitBool } from "./checkpointCaptureIndex.ts";
@@ -219,7 +220,7 @@ const FETCHED_OBJECTS_REPACK_INTERVAL = Duration.hours(1);
 // As long as Git itself waits after a failed `gc --auto` (`gc.logExpiry`).
 const FETCHED_OBJECTS_REPACK_FAILURE_COOLDOWN = Duration.days(1);
 const FETCHED_OBJECTS_REPACK_TIMEOUT = Duration.minutes(5);
-const FETCHED_OBJECTS_GC_TIMEOUT = Duration.minutes(10);
+const FETCHED_OBJECTS_PACK_SIZE_LIMIT = 1_024n ** 3n;
 // Git's defaults for `gc.autoPackLimit` and `gc.auto`.
 const FETCHED_OBJECTS_PACK_LIMIT = 50;
 export const FETCHED_OBJECTS_LOOSE_LIMIT = 6_700;
@@ -2559,6 +2560,101 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
+  const foldPartialClonePacks = Effect.fn("GitVcsDriver.foldPartialClonePacks")(function* (
+    gitCommonDir: string,
+    loose: number,
+    run: (args: string[], stdin?: string) => Effect.Effect<unknown, GitCommandError>,
+  ) {
+    const directory = path.join(gitCommonDir, "objects", "pack");
+    const busy = Effect.gen(function* () {
+      if (yield* fileSystem.exists(path.join(directory, "multi-pack-index"))) return true;
+      const pidFile = path.join(gitCommonDir, "gc.pid");
+      if (!(yield* fileSystem.exists(pidFile))) return false;
+      const [pid, host] =
+        (yield* readBoundedMetadataFile(pidFile, 4096))?.trim().split(/\s+/) ?? [];
+      return (host !== undefined && host !== NodeOS.hostname()) || isProcessAlive(Number(pid));
+    });
+    if (yield* busy) return;
+
+    const files = new Set(yield* fileSystem.readDirectory(directory));
+    const promisor: string[] = [];
+    const local: string[] = [];
+    for (const file of files) {
+      if (!/^pack-[0-9a-f]+\.pack$/.test(file)) continue;
+      const name = path.parse(file).name;
+      if (!files.has(name + ".idx") || files.has(name + ".keep") || files.has(name + ".mtimes"))
+        continue;
+      const info = yield* fileSystem.lstat(path.join(directory, file));
+      if (info.type !== "File" || info.size >= FETCHED_OBJECTS_PACK_SIZE_LIMIT) continue;
+      (files.has(name + ".promisor") ? promisor : local).push(name);
+    }
+
+    const staged = [];
+    for (const group of [
+      { inputs: promisor, isPromisor: true },
+      { inputs: local, isPromisor: false },
+    ]) {
+      const { inputs, isPromisor } = group;
+      if (inputs.length < 2 && (isPromisor || loose <= FETCHED_OBJECTS_LOOSE_LIMIT)) continue;
+      const temp = yield* fileSystem.makeTempDirectoryScoped({ directory, prefix: ".t3-pack-" });
+      yield* run(
+        [
+          "pack-objects",
+          "--stdin-packs",
+          "--delta-base-offset",
+          "-q",
+          ...(isPromisor ? [] : ["--unpacked"]),
+          path.join(temp, "pack"),
+        ],
+        inputs.map((name) => name + ".pack\n").join(""),
+      );
+      const written = new Set(yield* fileSystem.readDirectory(temp));
+      const outputs = new Set(
+        [...written].filter((file) => file.endsWith(".pack")).map((file) => path.parse(file).name),
+      );
+      if (outputs.size === 0) return;
+      staged.push({ ...group, temp, written, outputs });
+    }
+
+    if (yield* busy) return;
+    const current = new Set(yield* fileSystem.readDirectory(directory));
+    for (const { inputs, isPromisor, temp, written, outputs } of staged) {
+      for (const name of outputs) {
+        if (current.has(name + ".idx")) {
+          if (
+            !inputs.includes(name) ||
+            !current.has(name + ".pack") ||
+            current.has(name + ".promisor") !== isPromisor
+          )
+            return;
+          continue;
+        }
+        if (isPromisor) {
+          yield* fileSystem.writeFileString(path.join(temp, name + ".promisor"), "");
+        } else if (current.has(name + ".promisor")) return;
+        // Git can read the pack as soon as its index appears.
+        const extensions = [".pack"];
+        if (written.has(name + ".rev")) extensions.push(".rev");
+        if (isPromisor) extensions.push(".promisor");
+        extensions.push(".idx");
+        yield* Effect.forEach(
+          extensions,
+          (ext) => fileSystem.rename(path.join(temp, name + ext), path.join(directory, name + ext)),
+          { discard: true },
+        ).pipe(Effect.uninterruptible);
+        current.add(name + ".idx");
+      }
+      for (const name of inputs) {
+        if (outputs.has(name) || current.has(name + ".keep") || current.has(name + ".mtimes"))
+          continue;
+        for (const ext of [".idx", ".pack", ".rev", ".bitmap", ".promisor"]) {
+          if (current.has(name + ext)) yield* fileSystem.remove(path.join(directory, name + ext));
+        }
+      }
+      if (!isPromisor) yield* run(["prune-packed", "-q"]);
+    }
+  }, Effect.scoped);
+
   // T3's Git never starts auto maintenance (`SERVER_GIT_CONFIG`), so nothing else packs what
   // background fetches add. A geometric repack merges loose objects and small packs and leaves
   // a large pack alone, unlike that maintenance's full rewrite. It corrupted repositories before
@@ -2577,36 +2673,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const loose = Number(/^count: (\d+)$/m.exec(counts)?.[1] ?? 0);
     if (packs <= FETCHED_OBJECTS_PACK_LIMIT && loose <= FETCHED_OBJECTS_LOOSE_LIMIT) return;
     const operation = "GitVcsDriver.repackFetchedObjects";
-    const useAutoGc =
+    const run = (args: string[], stdin?: string) =>
+      executeGitWithStableDiagnostics(operation, cwd, ["--git-dir", gitCommonDir, ...args], {
+        ...(stdin !== undefined ? { stdin } : {}),
+        env: { ...STATUS_UPSTREAM_REFRESH_ENV, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+        timeoutMs: Duration.toMillis(FETCHED_OBJECTS_REPACK_TIMEOUT),
+        fallbackErrorDetail: repackFailureDetail,
+        raisesOomScore: true,
+      }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
+    if (
       !(yield* supportsGitVersion(cwd, 53)) &&
       isPartialCloneConfig(
         (yield* execute({ operation, cwd, ...partialCloneConfig(gitCommonDir) })).stdout,
-      );
-    if (!useAutoGc && !(yield* supportsGitVersion(cwd, 41))) return;
-    const args = useAutoGc
-      ? [
-          "-c",
-          `gc.auto=${FETCHED_OBJECTS_LOOSE_LIMIT}`,
-          "-c",
-          `gc.autoPackLimit=${FETCHED_OBJECTS_PACK_LIMIT}`,
-          "-c",
-          "gc.autoDetach=false",
-          // The sparse walk skips a local tree that a fetched tree also reaches, so gc expires it.
-          "-c",
-          "pack.useSparse=false",
-          "gc",
-          "--auto",
-          "--quiet",
-        ]
-      : ["repack", "-d", "-l", "-q", "--geometric=2"];
-    yield* executeGitWithStableDiagnostics(operation, cwd, ["--git-dir", gitCommonDir, ...args], {
-      env: { ...STATUS_UPSTREAM_REFRESH_ENV, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-      timeoutMs: Duration.toMillis(
-        useAutoGc ? FETCHED_OBJECTS_GC_TIMEOUT : FETCHED_OBJECTS_REPACK_TIMEOUT,
-      ),
-      fallbackErrorDetail: repackFailureDetail,
-      raisesOomScore: true,
-    }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
+      )
+    ) {
+      yield* foldPartialClonePacks(gitCommonDir, loose, run);
+    } else if (yield* supportsGitVersion(cwd, 41)) {
+      yield* run(["repack", "-d", "-l", "-q", "--geometric=2"]);
+    }
   });
 
   // A failed Git repack can leave another unfinished pack on disk on each retry.
