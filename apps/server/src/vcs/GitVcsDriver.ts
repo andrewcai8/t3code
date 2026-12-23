@@ -607,6 +607,8 @@ export class GitVcsDriver extends Context.Service<
     readonly fetchRemoteTrackingBranch: (
       input: GitFetchRemoteTrackingBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
+    /** Packs in the background, at most once an hour, what a fetch run outside this driver added. */
+    readonly repackAfterFetch: (cwd: string) => Effect.Effect<void>;
     readonly setBranchUpstream: (
       input: GitSetBranchUpstreamInput,
     ) => Effect.Effect<void, GitCommandError>;

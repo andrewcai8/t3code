@@ -18,6 +18,7 @@ import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { portableEnvironment } from "./forkExecProtocol.ts";
 import {
   baseKey,
@@ -252,6 +253,7 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
   live: Set<string>,
 ) {
   const runner = yield* ProcessRunner.ProcessRunner;
+  const vcs = yield* GitVcsDriver.GitVcsDriver;
   const stateDir = (yield* ServerConfig).stateDir;
   const hostHome = yield* HostProcess.HomeDirectory;
   const serverEnvironment = portableEnvironment(yield* HostProcess.Environment);
@@ -588,6 +590,8 @@ export const makeBases = Effect.fn("WorktreeForks.makeBases")(function* (
         }),
       ),
       Effect.mapError((cause) => new BaseUnavailable({ reason: "failed", cause })),
+      // Not right after the fetch: the build's `git bundle` could still be reading the old packs.
+      Effect.ensuring(vcs.repackAfterFetch(sourceRoot)),
     );
   });
 

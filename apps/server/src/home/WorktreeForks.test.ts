@@ -30,6 +30,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type { ForkExecRequest } from "./forkExecProtocol.ts";
 import type { Pressure } from "./localFirst.ts";
 import * as WorktreeForks from "./WorktreeForks.ts";
@@ -173,6 +174,7 @@ const setup = (
         } as unknown as OrchestrationV2ThreadShell),
     }),
     Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+    Layer.mock(GitVcsDriver.GitVcsDriver)({ repackAfterFetch: () => Effect.void }),
   ).pipe(
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(Layer.succeed(HostProcess.HomeDirectory, "/Users/me")),
