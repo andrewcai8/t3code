@@ -5,15 +5,19 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   afterBuild,
   backingOff,
@@ -135,11 +139,9 @@ const setup = () => {
 const serverEnvironment = { HOME: "/home/me", PATH: "/usr/bin", API_KEY: "k" };
 
 const layer = () =>
-  Layer.mergeAll(
-    ProcessRunner.layer,
-    ServerConfig.layerTest(process.cwd(), tempDir("t3home")),
-  ).pipe(
-    Layer.provideMerge(NodeServices.layer),
+  Layer.mergeAll(ProcessRunner.layer, GitVcsDriver.layer).pipe(
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), tempDir("t3home"))),
+    Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
     Layer.provideMerge(Layer.succeed(HostProcess.HomeDirectory, "/home/me")),
     Layer.provideMerge(Layer.succeed(HostProcess.Environment, serverEnvironment)),
   );
@@ -958,3 +960,38 @@ it.effect(
       expect(readRecord(stateDir)).toMatchObject({ bases: [rebuilt], failure: null });
     }).pipe(Effect.scoped, Effect.provide(layer())),
 );
+
+it.effect("packs what its fetches left in the checkout once a base is built", () => {
+  const spans: Array<string> = [];
+  const packed = Deferred.makeUnsafe<void>();
+  const tracer = Tracer.make({
+    span(options) {
+      spans.push(options.name);
+      const span = new Tracer.NativeSpan(options);
+      if (options.name === "GitVcsDriver.repackFetchedObjects" && options.kind === "internal") {
+        const end = span.end.bind(span);
+        span.end = (time, exit) => {
+          end(time, exit);
+          Deferred.doneUnsafe(packed, Effect.void);
+        };
+      }
+      return span;
+    },
+  });
+  return Effect.gen(function* () {
+    const { host, checkout, fake } = setup();
+    const { root } = checkout;
+    const packs = () => Number(/^packs: (\d+)$/m.exec(git(root, "count-objects", "-v"))?.[1]);
+    for (let index = 0; index < 51; index++) {
+      git(root, "commit", "-q", "--allow-empty", "-m", `pack ${index}`);
+      git(root, "repack", "-d", "-q");
+    }
+    expect(packs()).toBeGreaterThan(50);
+    const bases = yield* makeBases(host, host.platforms[0], fake.port, "host-1", new Set());
+    yield* bases.current(checkout, true);
+    expect(spans).toContain("GitVcsDriver.scheduleFetchedObjectsRepack");
+    yield* Deferred.await(packed);
+    expect(packs()).toBeLessThan(5);
+    git(root, "fsck", "--strict");
+  }).pipe(Effect.withTracer(tracer), Effect.scoped, Effect.provide(layer()));
+});

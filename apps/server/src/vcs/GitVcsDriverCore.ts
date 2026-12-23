@@ -12323,6 +12323,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     fetchRemoteTrackingBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, fetchRemoteTrackingBranch(input));
     }),
+    repackAfterFetch: Effect.fnUntraced(
+      function* (cwd: string) {
+        const repository = yield* resolveRepositoryPaths(cwd);
+        if (repository !== null) yield* scheduleFetchedObjectsRepack(repository.gitCommonDir);
+      },
+      (effect) => Effect.ignore(effect),
+    ),
     setBranchUpstream: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, setBranchUpstream(input));
     }),
