@@ -189,7 +189,7 @@ const setup = (
     (platform: ForkPlatform) => (platform.kind === "modal" ? fake.port : e2bFake.port),
     Effect.sync(() => pressure.reading),
   );
-  return { root, stateDir, fake, e2bFake, layer, start, pressure };
+  return { root, upstream, stateDir, fake, e2bFake, layer, start, pressure };
 };
 
 const request = (root: string, overrides: Partial<ForkExecRequest> = {}): ForkExecRequest => ({
@@ -1848,11 +1848,14 @@ it.effect(
 const queueJob = Effect.fnUntraced(function* (
   forks: WorktreeForks.WorktreeForks["Service"],
   input: ForkExecRequest,
+  moved = Deferred.makeUnsafe<void>(),
 ) {
   const queued = Deferred.makeUnsafe<void>();
   const tracer = Tracer.make({
     span(options) {
-      if (options.name === "WorktreeForks.runJob") Deferred.doneUnsafe(queued, Effect.void);
+      // A job that moves to another platform queues a second time.
+      if (options.name === "WorktreeForks.runJob" && !Deferred.doneUnsafe(queued, Effect.void))
+        Deferred.doneUnsafe(moved, Effect.void);
       return new Tracer.NativeSpan(options);
     },
   });
@@ -1919,6 +1922,42 @@ it.effect("a shim shares its minute between the E2B account and the host queue",
       message: "E2B has no room for another copy right now.",
     });
     expect(callsOf(e2bFake, "create")).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
+it.effect("a shim that moves to Modal keeps the time it waited before E2B refused it", () => {
+  const { root, fake, e2bFake, layer, start } = setup({
+    e2b: true,
+    e2bDefault: true,
+    maxConcurrent: 1,
+  });
+  return Effect.gen(function* () {
+    const forks = yield* start;
+    const onModal = request(root, { platform: "modal" });
+    const first = fake.hold("stream");
+    const holder = yield* forks.exec(onModal, watcher().observer).pipe(Effect.forkChild);
+    yield* Effect.promise(() => first.reached);
+    const moved = Deferred.makeUnsafe<void>();
+    const shim = yield* queueJob(forks, shimRequest(root), moved);
+    const blocker = yield* queueJob(forks, onModal);
+    yield* TestClock.adjust("30 seconds");
+    // The refusal hands the only host slot to the job queued behind, so the shim waits again.
+    e2bFake.failNext("create", new SandboxesBusy({ cause: new Error("429") }));
+    const second = fake.hold("stream");
+    first.open();
+    yield* Fiber.join(holder);
+    yield* Effect.promise(() => second.reached);
+    yield* Deferred.await(moved);
+    yield* TestClock.adjust("29 seconds");
+    expect(shim.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("1 second");
+    second.open();
+    yield* Fiber.join(blocker);
+    expect(yield* Fiber.join(shim)).toEqual({
+      _tag: "NotStarted",
+      message: "Modal has no room for another copy right now.",
+    });
+    expect([callsOf(e2bFake, "create").length, callsOf(fake, "create").length]).toEqual([1, 2]);
   }).pipe(Effect.scoped, Effect.provide(layer));
 });
 
@@ -2102,15 +2141,286 @@ it.effect.each([
   },
 );
 
-it("a job that names no platform takes the default's lane while it has room, else the first other with room, else the default's to wait on", () => {
-  const lane = (kind: string, startsNow: boolean) => ({ kind, startsNow });
-  type TestLane = ReturnType<typeof lane>;
-  const pick = (...lanes: readonly [TestLane, ...Array<TestLane>]) =>
-    WorktreeForks.laneForUnnamedJob(lanes).kind;
-  expect(pick(lane("e2b", true), lane("modal", true))).toBe("e2b");
-  expect(pick(lane("e2b", false), lane("modal", true))).toBe("modal");
-  expect(pick(lane("e2b", false), lane("modal", false))).toBe("e2b");
-  expect(pick(lane("e2b", false), lane("modal", false), lane("gcp", true))).toBe("gcp");
+const creates = (fake: ReturnType<typeof makeFakeSandboxes>) =>
+  fake.calls.filter((call) => call.op === "create").length;
+
+const overflows = (logs: ReadonlyArray<ReadonlyArray<unknown>>) =>
+  logs.filter(([text]) => text === "worktree fork job overflowed").map(([, fields]) => fields);
+
+it.effect(
+  "a job still being sent holds its E2B room, so the next of a burst starts on Modal",
+  () => {
+    const { root, fake, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bDefault: true,
+      e2bRoom: 1,
+    });
+    const { logs, layer: logging } = capturedLogs();
+    const sending = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    let held = false;
+    // The first job to read its worktree stays there until the test releases it.
+    const holding = watchedRunner((process, run) => {
+      if (held || process.args[0] !== "cat-file") return run;
+      held = true;
+      return Deferred.succeed(sending, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+        Effect.andThen(run),
+      );
+    });
+    return Effect.gen(function* () {
+      const forks = yield* start;
+      const first = yield* forks.exec(request(root), watcher().observer).pipe(Effect.forkChild);
+      yield* Deferred.await(sending);
+      expect(yield* forks.exec(request(root), watcher().observer)).toMatchObject({
+        _tag: "Exited",
+      });
+      expect([creates(e2bFake), creates(fake)]).toEqual([0, 1]);
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(first)).toMatchObject({ _tag: "Exited" });
+      expect([creates(e2bFake), creates(fake)]).toEqual([1, 1]);
+      expect(overflows(logs)).toEqual([
+        expect.objectContaining({ caller: "fork-exec", from: "e2b", to: "modal" }),
+      ]);
+      // A fixed E2B template ignores the size asked for, so its copies are told no limit.
+      const launched = e2bFake.calls.find((call) => call.argv?.[3] === "t3-launch");
+      expect(launched?.env).not.toHaveProperty("T3_FORK_MEMORY_LIMIT_MIB");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(holding.pipe(Layer.provideMerge(Layer.merge(layer, logging)))),
+    );
+  },
+);
+
+it.effect(
+  "a job E2B refuses for want of room moves to Modal at once and frees its E2B room",
+  () => {
+    const { root, fake, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bDefault: true,
+      e2bRoom: 1,
+    });
+    const { logs, layer: logging } = capturedLogs();
+    return Effect.gen(function* () {
+      e2bFake.failNext("create", new SandboxesBusy({ cause: new Error("429") }));
+      const command = gate<number>();
+      fake.onExec(isCommand("bun test"), { exitCode: command.value });
+      const forks = yield* start;
+      const refused = e2bFake.next("create");
+      const job = yield* forks.exec(request(root), watcher().observer).pipe(Effect.forkChild);
+      yield* Effect.promise(() => refused);
+      // Were it retrying on E2B, this would let it.
+      yield* TestClock.adjust("5 seconds");
+      expect(
+        yield* forks.exec(request(root, { platform: "e2b" }), watcher().observer),
+      ).toMatchObject({ _tag: "Exited" });
+      command.open(3);
+      expect(yield* Fiber.join(job)).toMatchObject({ _tag: "Exited", exitCode: 3 });
+      expect([creates(e2bFake), creates(fake)]).toEqual([2, 1]);
+      expect(overflows(logs)).toEqual([
+        expect.objectContaining({ caller: "fork-exec", from: "e2b", to: "modal" }),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, logging)));
+  },
+);
+
+it.effect("a batch's jobs run side by side on Modal once E2B has no room for them", () => {
+  const { fake, e2bFake, layer, start } = setup({ e2b: true, e2bDefault: true, e2bRoom: 1 });
+  const { logs, layer: logging } = capturedLogs();
+  return Effect.gen(function* () {
+    // The E2B job ends only after the Modal one has, so neither can have waited for the other.
+    e2bFake.onExec(isCommand("make"), { exitCode: fake.next("terminate").then(() => 0) });
+    const forks = yield* start;
+    const { batchId } = yield* forks.run(owner, {
+      jobs: [{ command: "make" }, { command: "make" }],
+    });
+    const done = yield* forks.status(owner, { batchId, waitSeconds: 45 });
+    expect(done.jobs).toMatchObject([
+      { state: "exited", exitCode: 0 },
+      { state: "exited", exitCode: 0 },
+    ]);
+    expect([creates(e2bFake), creates(fake)]).toEqual([1, 1]);
+    expect(overflows(logs)).toEqual([
+      expect.objectContaining({ caller: "fork-run", from: "e2b", to: "modal" }),
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, logging)));
+});
+
+it.effect("a batch job E2B refuses moves to Modal with the worktree its batch started from", () => {
+  const { root, fake, e2bFake, layer, start } = setup({ e2b: true, e2bDefault: true });
+  return Effect.gen(function* () {
+    const applied: Array<string> = [];
+    fake.onExec(isStep("t3-apply"), {
+      run: (argv, uploaded) => {
+        const dir = tempDir("applied");
+        NodeChildProcess.execFileSync("tar", ["-xf", uploaded.get(argv[4]!)!, "-C", dir]);
+        const delta = ["-xOzf", NodePath.join(dir, "delta.tgz"), "a.txt"];
+        applied.push(NodeChildProcess.execFileSync("tar", delta, { encoding: "utf8" }));
+        return 0;
+      },
+    });
+    const first = gate<number>();
+    e2bFake.onExec(isCommand("make first"), { exitCode: first.value });
+    const forks = yield* start;
+    const streaming = e2bFake.next("stream");
+    const { batchId } = yield* forks.run(owner, {
+      jobs: [{ command: "make first" }, { command: "make second" }],
+      concurrency: 1,
+    });
+    yield* Effect.promise(() => streaming);
+    NodeFS.writeFileSync(NodePath.join(root, "a.txt"), "edited after\n");
+    e2bFake.failNext("create", new SandboxesBusy({ cause: new Error("429") }));
+    const refused = e2bFake.next("create");
+    first.open(0);
+    yield* Effect.promise(() => refused);
+    yield* TestClock.adjust("5 seconds");
+    const done = yield* forks.status(owner, { batchId, waitSeconds: 45 });
+    expect(done.jobs).toMatchObject([{ state: "exited" }, { state: "exited" }]);
+    expect([creates(e2bFake), creates(fake)]).toEqual([2, 1]);
+    expect(applied).toEqual(["edited\n"]);
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
+const memoryLimits = (fake: ReturnType<typeof makeFakeSandboxes>) =>
+  fake.calls
+    .filter((call) => call.argv?.[3] === "t3-launch")
+    .map((call) => call.env?.T3_FORK_MEMORY_LIMIT_MIB);
+
+it.effect(
+  "a resizable E2B copy is never told a memory limit above the size it was clamped to",
+  () => {
+    const { root, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bDefault: true,
+      e2bUsage: () => ({ samples: 0, cpu: 8, memoryMiB: 16384, peakCpu: 0, peakMemoryMiB: 0 }),
+    });
+    return Effect.gen(function* () {
+      const forks = yield* start;
+      expect(yield* forks.exec(request(root, { size: "large" }), watcher().observer)).toMatchObject(
+        {
+          _tag: "Exited",
+        },
+      );
+      const { batchId } = yield* forks.run(owner, { jobs: [{ command: "make", size: "large" }] });
+      expect((yield* forks.status(owner, { batchId, waitSeconds: 45 })).jobs).toMatchObject([
+        { state: "exited" },
+      ]);
+      expect(memoryLimits(e2bFake)).toEqual([undefined, undefined]);
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "a batch runs one snapshot on both platforms, whatever is edited or committed once it is taken",
+  () => {
+    const { root, upstream, fake, e2bFake, layer, start } = setup({
+      e2b: true,
+      e2bDefault: true,
+      e2bRoom: 1,
+    });
+    git(root, "commit", "-qam", "local commit");
+    const head = git(root, "rev-parse", "HEAD");
+    NodeFS.writeFileSync(NodePath.join(root, "a.txt"), "as sent\n");
+    let packs = 0;
+    const edited = Deferred.makeUnsafe<void>();
+    // The worktree moves on as soon as it is first packed, before anything packs it again.
+    const editing = watchedRunner((process, run) => {
+      if (process.command !== "tar" || !process.args[1]?.endsWith("delta.tgz")) return run;
+      if (++packs > 1) return Deferred.await(edited).pipe(Effect.andThen(run));
+      return run.pipe(
+        Effect.tap(() => {
+          NodeFS.writeFileSync(NodePath.join(root, "a.txt"), "edited after\n");
+          git(root, "commit", "-qam", "committed after");
+          return Deferred.succeed(edited, undefined);
+        }),
+      );
+    });
+    return Effect.gen(function* () {
+      const applied: Array<ReadonlyArray<string>> = [];
+      for (const [platform, sandboxes] of [
+        ["modal", fake],
+        ["e2b", e2bFake],
+      ] as const)
+        sandboxes.onExec(isStep("t3-apply"), {
+          // The real script, in a checkout at the base's commit.
+          run: (argv, uploaded) => {
+            const copy = NodePath.join(tempDir("copy"), "widgets");
+            git(NodePath.dirname(copy), "clone", "-q", upstream, copy);
+            const [, , , , archive, , ...rest] = argv;
+            NodeChildProcess.execFileSync(
+              argv[0]!,
+              [...argv.slice(1, 4), uploaded.get(archive!)!, copy, ...rest],
+              { stdio: "pipe" },
+            );
+            const text = NodeFS.readFileSync(NodePath.join(copy, "a.txt"), "utf8");
+            applied.push([platform, git(copy, "rev-parse", "HEAD"), text]);
+            return 0;
+          },
+        });
+      // The E2B job ends only after the Modal one has, so the second job overflows.
+      e2bFake.onExec(isCommand("make"), { exitCode: fake.next("terminate").then(() => 0) });
+      const forks = yield* start;
+      const { batchId } = yield* forks.run(owner, {
+        jobs: [{ command: "make" }, { command: "make" }],
+      });
+      const done = yield* forks.status(owner, { batchId, waitSeconds: 45 });
+      expect(done.jobs).toMatchObject([{ state: "exited" }, { state: "exited" }]);
+      expect(applied.toSorted()).toEqual([
+        ["e2b", head, "as sent\n"],
+        ["modal", head, "as sent\n"],
+      ]);
+      expect(git(root, "for-each-ref", "refs/worktree", "refs/t3")).toBe("");
+    }).pipe(Effect.scoped, Effect.provide(editing.pipe(Layer.provideMerge(layer))));
+  },
+);
+
+it.effect("a batch E2B has room for leaves Modal's base record alone", () => {
+  const { stateDir, fake, e2bFake, layer, start } = setup({ e2b: true, e2bDefault: true });
+  const record = NodePath.join(stateDir, "worktree-forks", "acme__widgets.modal.json");
+  const before = NodeFS.readFileSync(record, "utf8");
+  return Effect.gen(function* () {
+    const forks = yield* start;
+    const { batchId } = yield* forks.run(owner, {
+      jobs: [{ command: "make" }, { command: "make" }],
+    });
+    const done = yield* forks.status(owner, { batchId, waitSeconds: 45 });
+    expect(done.jobs).toMatchObject([{ state: "exited" }, { state: "exited" }]);
+    expect([creates(e2bFake), creates(fake)]).toEqual([2, 0]);
+    expect(NodeFS.readFileSync(record, "utf8")).toBe(before);
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
+it.effect.each([
+  { base: "cannot be built for want of room", full: false, lost: false },
+  { base: "is missing while E2B is full", full: true, lost: false },
+  { base: "is at a commit this checkout lacks", full: false, lost: true },
+])("a batch overflows to Modal's base when E2B's $base", ({ full, lost }) => {
+  const { stateDir, fake, e2bFake, layer, start } = setup({
+    e2b: true,
+    e2bDefault: true,
+    e2bRoom: E2B_ROOM,
+  });
+  const { logs, layer: logging } = capturedLogs();
+  const path = NodePath.join(stateDir, "worktree-forks", "acme__widgets.e2b.json");
+  if (lost) {
+    const record = JSON.parse(NodeFS.readFileSync(path, "utf8"));
+    record.bases[0].sha = "1".repeat(40);
+    NodeFS.writeFileSync(path, JSON.stringify(record));
+  } else NodeFS.rmSync(path);
+  return Effect.gen(function* () {
+    if (full) fillE2b(e2bFake);
+    e2bFake.failNext("create", new SandboxesBusy({ cause: new Error("429") }));
+    const forks = yield* start;
+    const { batchId } = yield* forks.run(owner, { jobs: [{ command: "make" }] });
+    const done = yield* forks.status(owner, { batchId, waitSeconds: 45 });
+    expect(done.jobs).toMatchObject([{ state: "exited", exitCode: 0 }]);
+    expect(creates(fake)).toBe(1);
+    // Placed on Modal at once when E2B is full, so E2B's base is not even asked for.
+    if (full) expect(creates(e2bFake)).toBe(0);
+    expect(overflows(logs)).toEqual([
+      expect.objectContaining({ caller: "fork-run", from: "e2b", to: "modal" }),
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, logging)));
 });
 
 it.effect("a copy retrying a busy start gives up the host-wide slot while it waits", () => {

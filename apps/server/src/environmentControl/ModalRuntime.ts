@@ -82,7 +82,10 @@ export interface ModalBoxSpec {
 }
 
 /** A throwaway box booted from a disk image: no name, no memory snapshots, gone at its timeout. */
-export type ModalCopySpec = Omit<ModalBoxSpec, "name" | "port">;
+export type ModalCopySpec = Omit<ModalBoxSpec, "name" | "port"> & {
+  /** What every process in the copy sees unless its exec sets its own. */
+  readonly env?: Readonly<Record<string, string>>;
+};
 
 export interface ModalExecOptions {
   readonly timeoutMs: number;
@@ -326,6 +329,7 @@ export function makeModalBoxes(credentials: {
           command: ["sleep", "infinity"],
           timeoutMs: spec.timeoutMs,
           ...spec.sizing,
+          ...(spec.env ? { env: { ...spec.env } } : {}),
           tags: { ...spec.tags },
           ...(spec.egress.domains.length
             ? { outboundDomainAllowlist: [...spec.egress.domains] }

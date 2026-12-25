@@ -184,54 +184,74 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
    * Each key's archive on this host while a job holds it: packed once, in the cache's own scope so
    * no one job's interruption cuts it short for the others, and removed once the last lets go.
    */
-  const packs = new Map<
-    string,
-    {
-      readonly packed: Deferred.Deferred<Packed, CheckoutRefused>;
-      dir: string;
-      refs: number;
-    }
-  >();
-  const packOnce = (item: Upload) =>
+  type SharedPack = {
+    readonly owner: Upload;
+    readonly packed: Deferred.Deferred<Packed, CheckoutRefused>;
+    dir: string;
+    refs: number;
+  };
+  const packs = new Map<string, SharedPack>();
+  /** Keeps a drifted prepack private to the upload that started it until that job's scope ends. */
+  const owned = new WeakMap<Upload, SharedPack>();
+  const packInto = (item: Upload, holder: { dir: string }) =>
+    item.pack(holder.dir).pipe(
+      // A full tmpfs is not the job's failure: pack again on the disk.
+      Effect.catchIf(
+        (error) => memoryPacks !== null && holder.dir.startsWith(memoryPacks) && outOfSpace(error),
+        () =>
+          Effect.suspend(() => {
+            NodeFS.rmSync(holder.dir, { recursive: true, force: true });
+            holder.dir = NodePath.join(diskPacks, NodeCrypto.randomUUID());
+            return item.pack(holder.dir);
+          }),
+      ),
+    );
+  const sharePack = (item: Upload, publish: boolean) =>
     Effect.acquireRelease(
       Effect.sync(() => {
-        const known = packs.get(item.key);
+        const mine = owned.get(item);
+        if (mine !== undefined && mine.refs > 0) {
+          mine.refs += 1;
+          return { shared: mine, fresh: false, mine: true };
+        }
+        const known = publish ? packs.get(item.key) : undefined;
         if (known !== undefined) {
           known.refs += 1;
-          return { shared: known, fresh: false };
+          return { shared: known, fresh: false, mine: false };
         }
-        const shared = {
+        const shared: SharedPack = {
+          owner: item,
           packed: Deferred.makeUnsafe<Packed, CheckoutRefused>(),
           dir: NodePath.join(packRoot(), NodeCrypto.randomUUID()),
           refs: 1,
         };
-        packs.set(item.key, shared);
-        return { shared, fresh: true };
+        if (publish) packs.set(item.key, shared);
+        owned.set(item, shared);
+        return { shared, fresh: true, mine: true };
       }),
       ({ shared }) =>
         Effect.sync(() => {
           shared.refs -= 1;
           if (shared.refs > 0) return;
           if (packs.get(item.key) === shared) packs.delete(item.key);
+          if (owned.get(shared.owner) === shared) owned.delete(shared.owner);
           NodeFS.rmSync(shared.dir, { recursive: true, force: true });
         }),
     ).pipe(
       Effect.tap(({ shared, fresh }) =>
         fresh
-          ? item.pack(shared.dir).pipe(
-              // A full tmpfs is not the job's failure: pack again on the disk.
-              Effect.catchIf(
-                (error) =>
-                  memoryPacks !== null && shared.dir.startsWith(memoryPacks) && outOfSpace(error),
-                () =>
-                  Effect.suspend(() => {
-                    NodeFS.rmSync(shared.dir, { recursive: true, force: true });
-                    shared.dir = NodePath.join(diskPacks, NodeCrypto.randomUUID());
-                    return item.pack(shared.dir);
-                  }),
-              ),
+          ? packInto(item, shared).pipe(
               Effect.exit,
-              Effect.flatMap((exit) => Deferred.done(shared.packed, exit)),
+              Effect.flatMap((exit) => {
+                // Never hand a pack whose live files drifted mid-tar to a second caller.
+                if (
+                  Exit.isSuccess(exit) &&
+                  exit.value.key !== item.key &&
+                  packs.get(item.key) === shared
+                )
+                  packs.delete(item.key);
+                return Deferred.done(shared.packed, exit);
+              }),
               Effect.ensuring(
                 Effect.sync(() => {
                   if (shared.refs === 0)
@@ -242,7 +262,23 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
             )
           : Effect.void,
       ),
-      Effect.flatMap(({ shared }) => Deferred.await(shared.packed)),
+      Effect.flatMap(({ shared, mine }) =>
+        Deferred.await(shared.packed).pipe(Effect.map((packed) => ({ packed, mine }))),
+      ),
+    );
+  const packOnce = (item: Upload) =>
+    sharePack(item, true).pipe(
+      Effect.flatMap(({ packed, mine }) =>
+        !mine && packed.key !== item.key
+          ? sharePack(item, true).pipe(
+              Effect.flatMap((again) =>
+                !again.mine && again.packed.key !== item.key
+                  ? sharePack(item, false).pipe(Effect.map((own) => own.packed))
+                  : Effect.succeed(again.packed),
+              ),
+            )
+          : Effect.succeed(packed),
+      ),
     );
 
   /** Each key's first upload in progress, settling with what it committed, or null. */

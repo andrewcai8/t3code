@@ -13,10 +13,12 @@ import * as ProcessRunner from "../processRunner.ts";
 import type { ForkRepository } from "./worktreeForksConfig.ts";
 import {
   applyArgv,
+  captureCheckout,
   driftInstallDirs,
   inspectCheckout,
   onlyLiveFileWarnings,
   sandboxEnvironment,
+  shipCaptured,
   shipState,
 } from "./worktreeForkShip.ts";
 
@@ -266,6 +268,22 @@ it("installs again only where a manifest or lockfile changed, at its nearest loc
   expect(driftInstallDirs(["pkg/package.json"], () => false)).toEqual([]);
 });
 
+it.effect("a captured checkout keeps ignored lockfiles explicitly listed in ship", () =>
+  Effect.gen(function* () {
+    const { host, base, first } = setup();
+    write(host, ".gitignore", ".env\nignored.txt\ngen/\nnode_modules/\npkg/bun.lock\n");
+    write(host, "pkg/bun.lock", "{}\n");
+    write(host, "pkg/package.json", '{"name":"pkg","version":"2"}\n');
+    const checkout = yield* inspectCheckout(
+      host,
+      new Map([["acme/widgets", repository(["pkg/bun.lock"], base)]]),
+    );
+    const captured = yield* captureCheckout(checkout, tempDir("capture"));
+    const shipment = yield* shipCaptured(captured, first);
+    expect(shipment.driftDirs).toEqual(["pkg"]);
+  }).pipe(Effect.scoped, Effect.provide(runner)),
+);
+
 it("gives the copy the caller's environment without the host's session, home or T3 state", () => {
   const root = "/home/andrew/.t3/worktrees/widgets/feat";
   const environment = sandboxEnvironment(
@@ -278,6 +296,7 @@ it("gives the copy the caller's environment without the host's session, home or 
       T3CODE_HOME: "/home/andrew/.t3",
       T3_ACP_MCP_AUTHORIZATION: "Bearer host-session",
       T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1234/mcp",
+      T3_FORK_MEMORY_LIMIT_MIB: "65536",
       PATH: `${root}/node_modules/.bin:/home/andrew/.bun/bin:/usr/bin`,
       BUN_INSTALL: "/home/andrew/.bun",
       NODE_PATH: `/home/andrew/lib:${root}/lib`,
