@@ -4,7 +4,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -191,6 +193,105 @@ it.effect("content that changed while it was packed is used once and never cache
     expect((yield* cache.place(yield* copy(fake), item, "/tmp/input.tgz")).uploadedBytes).toBe(13);
   }).pipe(Effect.scoped);
 });
+
+it.effect("a concurrent pack whose content drifted is never shared with another caller", () => {
+  const { stateDir, fake, platform } = setup(false);
+  const key = "a".repeat(64);
+  const driftedKey = "b".repeat(64);
+  const uploaded = new Map<string, string>();
+  const recordingPort = {
+    ...fake.port,
+    upload: async (sandboxId: string, localPath: string, remotePath: string) => {
+      uploaded.set(sandboxId, NodeFS.readFileSync(localPath, "utf8"));
+      await fake.port.upload(sandboxId, localPath, remotePath);
+    },
+  };
+  return Effect.gen(function* () {
+    const cache = yield* makeUploadCache(platform, recordingPort, stateDir);
+    const livePacking = Deferred.makeUnsafe<void>();
+    const finishLive = Deferred.makeUnsafe<void>();
+    const liveArchive = NodePath.join(stateDir, "live-drifted.tgz");
+    const capturedArchive = NodePath.join(stateDir, "captured-a.tgz");
+    NodeFS.writeFileSync(liveArchive, "live-changed-to-B");
+    NodeFS.writeFileSync(capturedArchive, "captured-A");
+    const live: Upload = {
+      key,
+      pack: () =>
+        Deferred.succeed(livePacking, undefined).pipe(
+          Effect.andThen(Deferred.await(finishLive)),
+          Effect.as({ archive: liveArchive, bytes: 17, key: driftedKey }),
+        ),
+    };
+    const captured: Upload = {
+      key,
+      pack: () => Effect.succeed({ archive: capturedArchive, bytes: 10, key }),
+    };
+    const liveBox = yield* copy(fake);
+    const capturedBox = yield* copy(fake);
+    const liveFiber = yield* cache.place(liveBox, live, "/tmp/state.tar").pipe(Effect.forkChild);
+    yield* Deferred.await(livePacking);
+    const capturedFiber = yield* cache
+      .place(capturedBox, captured, "/tmp/state.tar")
+      .pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    yield* Deferred.succeed(finishLive, undefined);
+    expect((yield* Fiber.join(liveFiber)).uploadedBytes).toBe(17);
+    expect((yield* Fiber.join(capturedFiber)).uploadedBytes).toBe(10);
+    expect(uploaded.get(liveBox)).toBe("live-changed-to-B");
+    expect(uploaded.get(capturedBox)).toBe("captured-A");
+  }).pipe(Effect.scoped);
+});
+
+it.effect(
+  "a drifted prepack stays private to its own job instead of repacking at place time",
+  () => {
+    const { stateDir, fake, platform } = setup(false);
+    const key = "a".repeat(64);
+    const driftedKey = "b".repeat(64);
+    const uploaded = new Map<string, string>();
+    const recordingPort = {
+      ...fake.port,
+      upload: async (sandboxId: string, localPath: string, remotePath: string) => {
+        uploaded.set(sandboxId, NodeFS.readFileSync(localPath, "utf8"));
+        await fake.port.upload(sandboxId, localPath, remotePath);
+      },
+    };
+    return Effect.gen(function* () {
+      const cache = yield* makeUploadCache(platform, recordingPort, stateDir);
+      const firstArchive = NodePath.join(stateDir, "prepacked-B.tgz");
+      const laterArchive = NodePath.join(stateDir, "edited-later-C.tgz");
+      const otherArchive = NodePath.join(stateDir, "captured-A.tgz");
+      NodeFS.writeFileSync(firstArchive, "prepacked-B");
+      NodeFS.writeFileSync(laterArchive, "edited-later-C");
+      NodeFS.writeFileSync(otherArchive, "captured-A");
+      let livePacks = 0;
+      const live: Upload = {
+        key,
+        pack: () => {
+          livePacks += 1;
+          return Effect.succeed(
+            livePacks === 1
+              ? { archive: firstArchive, bytes: 11, key: driftedKey }
+              : { archive: laterArchive, bytes: 14, key: "c".repeat(64) },
+          );
+        },
+      };
+      const other: Upload = {
+        key,
+        pack: () => Effect.succeed({ archive: otherArchive, bytes: 10, key }),
+      };
+      yield* cache.prepack(live);
+      const otherBox = yield* copy(fake);
+      const liveBox = yield* copy(fake);
+      // Run `other` in its own scope so `live`'s later `place` would repack if its prepack was dropped.
+      yield* cache.place(otherBox, other, "/tmp/state.tar").pipe(Effect.scoped);
+      yield* cache.place(liveBox, live, "/tmp/state.tar");
+      expect(livePacks).toBe(1);
+      expect(uploaded.get(otherBox)).toBe("captured-A");
+      expect(uploaded.get(liveBox)).toBe("prepacked-B");
+    }).pipe(Effect.scoped);
+  },
+);
 
 it.effect("a platform with no directory images sends every archive directly", () => {
   const { item, fake, start } = setup(false);

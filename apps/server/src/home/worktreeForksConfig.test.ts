@@ -5,8 +5,17 @@ import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import {
+  type App,
+  AppService,
+  type Image,
+  ImageService,
+  type Sandbox,
+  SandboxService,
+} from "modal";
+import { vi } from "vite-plus/test";
 
-import { copySpec } from "./modalForkSandboxes.ts";
+import { makeModalForkSandboxes } from "./modalForkSandboxes.ts";
 import { baseKey, type ModalPlatform, readWorktreeForksConfig } from "./worktreeForksConfig.ts";
 
 const stateDirWith = (config: unknown) => {
@@ -60,9 +69,9 @@ it.effect("applies defaults and merges sizes over the built-in ones", () =>
     });
     const gib = 1024;
     expect(Object.fromEntries(host!.sizes)).toEqual({
-      default: { cpu: 8, memoryMiB: 16 * gib, cpuRequest: 2, memoryRequestMiB: 8 * gib },
-      large: { cpu: 12, memoryMiB: 24 * gib, cpuRequest: 3, memoryRequestMiB: 12 * gib },
-      xlarge: { cpu: 32, memoryMiB: 64 * gib, cpuRequest: 8, memoryRequestMiB: 32 * gib },
+      default: { cpu: 8, memoryMiB: 16 * gib, cpuRequest: 0.125, memoryRequestMiB: 128 },
+      large: { cpu: 12, memoryMiB: 24 * gib, cpuRequest: 0.125, memoryRequestMiB: 128 },
+      xlarge: { cpu: 32, memoryMiB: 64 * gib, cpuRequest: 0.125, memoryRequestMiB: 128 },
       huge: { cpu: 64, memoryMiB: 128 * gib, cpuRequest: 64, memoryRequestMiB: 100 * gib },
     });
     expect(host!.repositories.get("andrewcai8/megpt-mono")).toMatchObject({
@@ -71,6 +80,48 @@ it.effect("applies defaults and merges sizes over the built-in ones", () =>
       services: ["bash backend.sh start"],
       ship: ["aura-hono-api/.env"],
     });
+  }),
+);
+
+it.effect("a size's requests may be fractions, with memory in GiB or MiB but not both", () =>
+  Effect.gen(function* () {
+    const read = (size: object, extra: object = {}) =>
+      readWorktreeForksConfig(
+        stateDirWith({
+          modal,
+          sizes: { small: { cpu: 4, memoryGiB: 8, ...size } },
+          repositories: [],
+          ...extra,
+        }),
+      );
+    for (const [size, requests] of [
+      [{ cpuRequest: 0.5 }, { cpuRequest: 0.5, memoryRequestMiB: 128 }],
+      [{ memoryRequestMiB: 256 }, { cpuRequest: 0.125, memoryRequestMiB: 256 }],
+      [{ memoryRequestGiB: 0.5 }, { cpuRequest: 0.125, memoryRequestMiB: 512 }],
+      [
+        { cpuRequest: 4, memoryRequestGiB: 8 },
+        { cpuRequest: 4, memoryRequestMiB: 8192 },
+      ],
+    ] as const)
+      expect((yield* read(size))!.sizes.get("small")).toEqual({
+        cpu: 4,
+        memoryMiB: 8192,
+        ...requests,
+      });
+    for (const size of [
+      { memoryRequestGiB: 1, memoryRequestMiB: 1024 },
+      { cpuRequest: 0 },
+      // Modal reserves whole millicores.
+      { cpuRequest: 0.0001 },
+      { cpuRequest: 4.5 },
+      { memoryRequestMiB: 8193 },
+      { memoryRequestMiB: 0.5 },
+      { memoryRequestGiB: 0.0001 },
+      { memoryRequestGiB: 8.0001 },
+    ])
+      expect((yield* read(size).pipe(Effect.flip)).operation, JSON.stringify(size)).toBe("decode");
+    expect((yield* read({}, { maxConcurrent: 1024 }))!.maxConcurrent).toBe(1024);
+    expect((yield* read({}, { maxConcurrent: 1025 }).pipe(Effect.flip)).operation).toBe("decode");
   }),
 );
 
@@ -217,21 +268,50 @@ it.effect("baseRefreshMinutes sets how often a base is checked against origin, w
   }),
 );
 
-it.effect("a copy reserves its size's requests and may burst to its limits", () =>
+it.effect("a Modal copy bursts from its size's requests, and its tools see the limits", () =>
   Effect.gen(function* () {
-    const host = yield* readWorktreeForksConfig(stateDirWith({ modal, repositories: [megpt] }));
-    const spec = copySpec(host!.platforms[0] as ModalPlatform, {
-      imageId: "im-base",
-      size: host!.sizes.get("default")!,
-      lifetimeMs: 60_000,
-      tags: {},
-    });
-    expect(spec.sizing).toEqual({
-      cpu: 2,
+    using _app = vi.spyOn(AppService.prototype, "fromName").mockResolvedValue({} as App);
+    using _image = vi.spyOn(ImageService.prototype, "fromId").mockResolvedValue({} as Image);
+    using create = vi
+      .spyOn(SandboxService.prototype, "create")
+      .mockResolvedValue({ sandboxId: "sb-1" } as Sandbox);
+    const host = yield* readWorktreeForksConfig(
+      stateDirWith({
+        modal,
+        sizes: { reserved: { cpu: 4, memoryGiB: 8, cpuRequest: 4, memoryRequestGiB: 8 } },
+        repositories: [],
+      }),
+    );
+    const sandboxes = makeModalForkSandboxes(host!.platforms[0] as ModalPlatform);
+    const paramsOf = (size: string) =>
+      Effect.promise(async () => {
+        await sandboxes.createCopy({
+          imageId: "im-base",
+          size: host!.sizes.get(size)!,
+          lifetimeMs: 60_000,
+          tags: {},
+        });
+        return create.mock.lastCall![2]!;
+      });
+    expect(yield* paramsOf("default")).toMatchObject({
+      cpu: 0.125,
       cpuLimit: 8,
-      memoryMiB: 8 * 1024,
-      memoryLimitMiB: 16 * 1024,
+      memoryMiB: 128,
+      memoryLimitMiB: 16384,
+      env: {
+        T3_FORK_MEMORY_LIMIT_MIB: "16384",
+        OMP_NUM_THREADS: "8",
+        NODE_OPTIONS: "--max-old-space-size=8192",
+      },
     });
+    const reserved = yield* paramsOf("reserved");
+    expect(reserved).toMatchObject({
+      cpu: 4,
+      cpuLimit: 4,
+      memoryMiB: 8192,
+      memoryLimitMiB: 8192,
+    });
+    expect(reserved.env).toEqual({ T3_FORK_MEMORY_LIMIT_MIB: "8192" });
   }),
 );
 
