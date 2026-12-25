@@ -185,6 +185,7 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
    * no one job's interruption cuts it short for the others, and removed once the last lets go.
    */
   type SharedPack = {
+    readonly owner: Upload;
     readonly packed: Deferred.Deferred<Packed, CheckoutRefused>;
     dir: string;
     refs: number;
@@ -209,7 +210,7 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
     Effect.acquireRelease(
       Effect.sync(() => {
         const mine = owned.get(item);
-        if (mine !== undefined) {
+        if (mine !== undefined && mine.refs > 0) {
           mine.refs += 1;
           return { shared: mine, fresh: false, mine: true };
         }
@@ -219,6 +220,7 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
           return { shared: known, fresh: false, mine: false };
         }
         const shared: SharedPack = {
+          owner: item,
           packed: Deferred.makeUnsafe<Packed, CheckoutRefused>(),
           dir: NodePath.join(packRoot(), NodeCrypto.randomUUID()),
           refs: 1,
@@ -232,7 +234,7 @@ export const makeUploadCache = Effect.fn("WorktreeForks.makeUploadCache")(functi
           shared.refs -= 1;
           if (shared.refs > 0) return;
           if (packs.get(item.key) === shared) packs.delete(item.key);
-          if (owned.get(item) === shared) owned.delete(item);
+          if (owned.get(shared.owner) === shared) owned.delete(shared.owner);
           NodeFS.rmSync(shared.dir, { recursive: true, force: true });
         }),
     ).pipe(

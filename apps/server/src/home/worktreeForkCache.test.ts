@@ -293,6 +293,61 @@ it.effect(
   },
 );
 
+it.effect(
+  "reusing an upload after another caller released the last ref repacks instead of reading a deleted archive",
+  () => {
+    const { fake, start } = setup(false);
+    const key = "d".repeat(64);
+    return Effect.gen(function* () {
+      const cache = yield* start;
+      let packs = 0;
+      const makeUpload = (): Upload => ({
+        key,
+        pack: (dir) =>
+          Effect.sync(() => {
+            packs += 1;
+            NodeFS.mkdirSync(dir, { recursive: true });
+            const archive = NodePath.join(dir, "state.tar");
+            NodeFS.writeFileSync(archive, `pack-${packs}`);
+            return { archive, bytes: 6, key };
+          }),
+      });
+      const first = makeUpload();
+      const second = makeUpload();
+      const firstReady = Deferred.makeUnsafe<void>();
+      const secondJoined = Deferred.makeUnsafe<void>();
+      const releaseSecond = Deferred.makeUnsafe<void>();
+      const box1 = yield* copy(fake);
+      const box2 = yield* copy(fake);
+      const box3 = yield* copy(fake);
+      const secondFiber = yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* Deferred.await(firstReady);
+          yield* cache.prepack(second);
+          yield* Deferred.succeed(secondJoined, undefined);
+          yield* Deferred.await(releaseSecond);
+          yield* cache.place(box2, second, "/tmp/state.tar");
+        }),
+      ).pipe(Effect.forkChild);
+      // First owns the pack, second shares it, then first releases before second deletes it.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* cache.prepack(first);
+          yield* Deferred.succeed(firstReady, undefined);
+          yield* Deferred.await(secondJoined);
+          yield* cache.place(box1, first, "/tmp/state.tar");
+        }),
+      );
+      yield* Deferred.succeed(releaseSecond, undefined);
+      yield* Fiber.join(secondFiber);
+      expect(
+        (yield* cache.place(box3, first, "/tmp/state.tar").pipe(Effect.scoped)).uploadedBytes,
+      ).toBe(6);
+      expect(packs).toBe(2);
+    }).pipe(Effect.scoped);
+  },
+);
+
 it.effect("a platform with no directory images sends every archive directly", () => {
   const { item, fake, start } = setup(false);
   return Effect.gen(function* () {
