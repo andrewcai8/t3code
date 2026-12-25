@@ -1,26 +1,24 @@
 // oxlint-disable effecttsgo/node-builtin-import -- account fixtures use isolated temporary homes.
 import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  ProviderInstanceId,
-  ServerSettings,
-  type ServerProviderUsageWindow,
-} from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
-import * as TestClock from "effect/testing/TestClock";
-import * as Schema from "effect/Schema";
-import { afterEach, beforeEach, describe, expect } from "vite-plus/test";
 import { it } from "@effect/vitest";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import { afterEach, beforeEach, describe, expect } from "vite-plus/test";
+import { credentialSecretName } from "../provider/providerCredentialName.ts";
 import {
   resolveProvisioningProfiles,
   resolveProvisioningProviderProfile,
   resolveSwitchProfile,
 } from "./ProvisioningProviderProfile.ts";
-import { credentialSecretName } from "../provider/providerCredentialName.ts";
 
 const decodeSettings = Schema.decodeSync(ServerSettings);
 let directory: string;

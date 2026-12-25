@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 /**
  * The environments whose threads may settle: those advertising it, plus any thread's environment

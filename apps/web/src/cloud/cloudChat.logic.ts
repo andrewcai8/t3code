@@ -1,14 +1,13 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  cloneRepository,
   defaultInstanceIdForDriver,
-  type EnvironmentId,
-  type ModelSelection,
   type ProviderDriverKind,
-  type RepositoryIdentity,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import { cloneRepository } from "@t3tools/contracts/repositoryClone";
 import { createModelSelection } from "@t3tools/shared/model";
 import { mSource, msg } from "gt-react";
-
 import type { MessageResolver } from "../i18n/messages";
 import type { PendingCloudEnvironmentSend } from "./pendingCloudSendSchema";
 

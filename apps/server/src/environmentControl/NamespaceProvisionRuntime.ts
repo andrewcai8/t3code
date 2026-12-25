@@ -8,13 +8,23 @@ import { extractClaims } from "@namespacelabs/sdk/auth";
 import { ComputeService } from "@namespacelabs/sdk/proto/namespace/cloud/compute/v1beta/compute_pb";
 import { ArtifactsService } from "@namespacelabs/sdk/proto/namespace/cloud/storage/v1beta/artifact_pb";
 import { DevBoxService } from "@namespacelabs/sdk/proto/namespace/private/devbox/devbox_pb";
-import type { NamespaceDevboxResource, ProvisionOperation } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
+import type {
+  NamespaceDevboxResource,
+  ProvisionOperation,
+} from "@t3tools/contracts/environmentProvisioning";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-
-import { ProvisionRetentionError } from "./retention.ts";
+import * as Schema from "effect/Schema";
+import { warmSealHomePaths } from "./E2bProvisionRuntime.ts";
+import {
+  desiredRuntime,
+  fileDigest,
+  followedBranch,
+  type ProvisionPreparationManifest,
+} from "./ProvisionPreparation.ts";
+import type { ProvisionRuntimeArtifact } from "./config.ts";
+import { guestToolInstallCommand, withGuestProviderInstall } from "./guestProviderInstall.ts";
 import {
   namespaceResourceMatches,
   namespaceTokenSource,
@@ -22,23 +32,15 @@ import {
 } from "./namespaceAllocation.ts";
 import type { NamespaceResource as ImportedNamespaceResource } from "./namespaceProvisioner.ts";
 import { NamespaceProxyManager, type NamespaceProxyLease } from "./namespaceProxy.ts";
-import { guestToolInstallCommand, withGuestProviderInstall } from "./guestProviderInstall.ts";
+import { startProvisionPhase, type RecordProvisionPhase } from "./provisionTiming.ts";
 import {
   brokerTokenScript,
   prepareRemoteHost,
   sealWarmBase,
   type RemotePreparationPort,
 } from "./remotePreparation.ts";
+import { ProvisionRetentionError } from "./retention.ts";
 import { backUpWorkspace, type WorkspaceBackupTarget } from "./workspaceBackup.ts";
-import { warmSealHomePaths } from "./E2bProvisionRuntime.ts";
-import { startProvisionPhase, type RecordProvisionPhase } from "./provisionTiming.ts";
-import type { ProvisionRuntimeArtifact } from "./config.ts";
-import {
-  desiredRuntime,
-  fileDigest,
-  followedBranch,
-  type ProvisionPreparationManifest,
-} from "./ProvisionPreparation.ts";
 
 type NamespaceResource = NamespaceDevboxResource;
 interface CliCommand {

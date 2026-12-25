@@ -1,34 +1,40 @@
 import {
-  FleetRequestReadResult,
-  FleetRequestRespondInput,
-  FleetRequestsListResult,
-  FleetThreadOrganizeInput,
-  OrchestratorMcpEnvironmentTarget,
   ScheduledTaskId,
-  ScheduledTask,
-  OrchestrationSearchThreadsInput,
-  OrchestrationThreadSearchMatch,
-  OrchestrationV2ThreadForkSourcePoint,
-  OrchestrationV2ContextTransfer,
   TrimmedNonEmptyString,
-  ModelSelection,
-  RuntimeMode,
-  ProviderInteractionMode,
   RuntimeRequestId,
-  ProviderUserInputAnswers,
-  OrchestratorMcpFailure,
-  OrchestratorMcpModelSelection,
-  OrchestrationV2DispatchCommandResult,
-  ThreadGroup,
   ThreadId,
   RunId,
   NonNegativeInt,
   ProjectId,
+} from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  OrchestrationV2ThreadForkSourcePoint,
+  OrchestrationV2ContextTransfer,
+  OrchestrationV2DispatchCommandResult,
+  ThreadGroup,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpEnvironmentTarget,
+  OrchestratorMcpFailure,
+  OrchestratorMcpModelSelection,
   clampedPositiveInt,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import {
+  RuntimeMode,
+  ProviderInteractionMode,
+  ProviderUserInputAnswers,
+} from "@t3tools/contracts/providerPolicy";
+import { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import {
+  OrchestrationSearchThreadsInput,
+  OrchestrationThreadSearchMatch,
+} from "@t3tools/contracts/threadSearch";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
@@ -36,14 +42,21 @@ import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskServ
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { homeRoutingDependencies } from "../../homeRouting.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import {
+  FleetRequestReadResult,
+  FleetRequestRespondInput,
+  FleetRequestsListResult,
+  FleetThreadOrganizeInput,
+} from "@t3tools/contracts/home";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread, `snoozedUntil` to never wake. Settling this thread applies at turn end. A failed turn or queued message leaves it active. Home can organize threads in any environment.",
+    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread, `snoozedUntil` to never wake. This thread settles or archives at turn end; a failed turn or queued message cancels it. Home can organize threads in any environment.",
   parameters: FleetThreadOrganizeInput,
   success: Schema.Union([
     OrchestrationV2DispatchCommandResult,
     Schema.Struct({ settlesWhenTurnEnds: Schema.Literal(true) }),
+    Schema.Struct({ archivesWhenTurnEnds: Schema.Literal(true) }),
   ]),
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,

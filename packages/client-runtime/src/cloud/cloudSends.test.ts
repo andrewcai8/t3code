@@ -1,12 +1,10 @@
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   type EnvironmentProvisionResult,
-  ProjectId,
-  ProviderDriverKind,
   ProvisionRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
-
 import { type CloudSendStep, createCloudSendDriver, createTabExclusive } from "./cloudSends.ts";
 import { createProvisionRequestStore, PROVISION_IN_PROGRESS_MESSAGE } from "./provisionRequests.ts";
 import { createProvisionedSandboxLeaseStore } from "./provisionedSandboxLeases.ts";

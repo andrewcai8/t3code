@@ -3,9 +3,8 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type { CloudBackupManifest } from "@t3tools/contracts";
+import type { CloudBackupManifest } from "@t3tools/contracts/cloudBackup";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-
 import { makeBoxRestore, planRebuild } from "./chatRebuild.ts";
 import { git, type Cleanups } from "./guestTestFixture.ts";
 import type { RemotePreparationPort } from "./remotePreparation.ts";

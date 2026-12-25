@@ -5,9 +5,9 @@
  *
  * @module cloudCleanup
  */
-import type { OrchestrationV2ThreadShell, ProvisionedCleanup } from "@t3tools/contracts";
+import type { ProvisionedCleanup } from "@t3tools/contracts/environmentControl";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
-
 import type { LeaseKeep, ProvisionedLease } from "./ProvisionedLeaseRegistry.ts";
 import type { WorkspaceBackup } from "./workspaceBackup.ts";
 

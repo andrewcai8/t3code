@@ -163,7 +163,7 @@ describe("claudeRateLimitEventToUpdate", () => {
         {
           id: "seven_day_fable",
           kind: "weekly",
-          label: "Weekly · Fable",
+          label: "Fable",
           usedPercent: 40,
           windowDurationMins: 10080,
         },

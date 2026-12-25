@@ -2,24 +2,24 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerConfig from "../config.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
 import { fakeBtrfs } from "./testing/fakeBtrfs.ts";
 import { untilChanged } from "./testing/untilChanged.ts";
-import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
+import { makeWorktreeCheckoutCache, type PreparedCheckout } from "./worktreeCheckoutCache.ts";
 
 // Tests close their own scope first, so background cache builds finish before the temp folder goes.
 const layerTest = ServerConfig.layerTest(process.cwd(), {
@@ -144,7 +144,7 @@ const setup = Effect.fn(function* (
     if (ChildProcess.isStandardCommand(command)) spawned.push(command.args.map(String));
     return delegate.spawn(command);
   });
-  const clone =
+  const volumeOf =
     options.fake === undefined
       ? yield* testCloner({
           snapshots: options.snapshots ?? false,
@@ -156,6 +156,21 @@ const setup = Effect.fn(function* (
           Effect.provideService(HostProcess.Environment, options.fake.env),
           Effect.provideService(FileSystem.FileSystem, options.fake.fileSystem),
         ))!;
+  const cloneHooks = { count: 0, before: Effect.void };
+  const clone: typeof volumeOf = (directory) =>
+    volumeOf(directory).pipe(
+      Effect.map(
+        (volume): CheckoutCloner.VolumeCloner | undefined =>
+          volume && {
+            ...volume,
+            clone: (source, destination) =>
+              Effect.suspend(() => {
+                cloneHooks.count++;
+                return cloneHooks.before.pipe(Effect.andThen(volume.clone(source, destination)));
+              }),
+          },
+      ),
+    );
   const serverConfig = yield* ServerConfig.ServerConfig;
   let worktreeCheckoutCacheDir = serverConfig.worktreeCheckoutCacheDir;
   if (options.primaryThroughSymlink) {
@@ -203,11 +218,16 @@ const setup = Effect.fn(function* (
   const cache = (yield* provide(
     makeWorktreeCheckoutCache({ cacheDir: worktreeCheckoutCacheDir, execute: driver.execute }),
   ))!;
-  const create = (name: string, refName = "main", fastCheckout = true) =>
+  const create = (
+    name: string,
+    refName = "main",
+    fastCheckout = true,
+    preparedCheckout?: PreparedCheckout,
+  ) =>
     provide(
       driver.createWorktree(
         { cwd: repo, refName, newRefName: name, path: NodePath.join(worktrees, name) },
-        { fastCheckout },
+        { fastCheckout, preparedCheckout },
       ),
     ).pipe(Effect.map(({ worktree }) => worktree.path));
   // Whether the last creation of `name` checked out with Git rather than cloning.
@@ -227,6 +247,8 @@ const setup = Effect.fn(function* (
     repo,
     worktrees,
     create,
+    prepare: provide(cache.prepare(repo, "main", worktrees)),
+    cloneHooks,
     checkedOutWithGit,
     cacheDir: worktreeCheckoutCacheDir,
     // Where the cache keeps checkouts for these worktrees.
@@ -495,12 +517,12 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
           .commands()
           .some(
             (command) =>
-              command.startsWith("btrfs subvolume snapshot") && command.includes(".cow-"),
+              command.startsWith("btrfs subvolume snapshot") && command.includes(".staging-"),
           ),
       );
       yield* Fiber.interrupt(creating);
       // The snapshot command ignored SIGTERM and finished; whatever it made must be gone.
-      yield* fake.until(() => fake.snapshotted().some((copy) => copy.includes(".cow-")));
+      yield* fake.until(() => fake.snapshotted().some((copy) => copy.includes(".staging-")));
       assert.deepStrictEqual(NodeFS.readdirSync(fixture.worktrees), ["base"]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
@@ -580,6 +602,96 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       assert.deepStrictEqual(snapshot(fast), snapshot(stock));
       assert.equal(sh(fast, ["status", "--porcelain"]), "");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["with", "without"])(
+    "moves an older cached checkout to a commit %s added files",
+    (additions) =>
+      Effect.gen(function* () {
+        const fixture = yield* setup();
+        yield* fixture.build(yield* fixture.create("base", "main", false));
+        NodeFS.writeFileSync(NodePath.join(fixture.repo, "README.md"), "# newer\n");
+        if (additions === "with") {
+          NodeFS.writeFileSync(NodePath.join(fixture.repo, "added.txt"), "new file\n");
+        }
+        NodeFS.rmSync(NodePath.join(fixture.repo, "run.bat"));
+        sh(fixture.repo, ["add", "-A"]);
+        sh(fixture.repo, ["commit", "-qm", "newer"]);
+
+        const fast = yield* fixture.create("fast");
+        assert.isFalse(fixture.checkedOutWithGit("fast"));
+        const stock = yield* fixture.create("stock", "main", false);
+        assert.deepStrictEqual(snapshot(fast), snapshot(stock));
+        assert.equal(sh(fast, ["status", "--porcelain"]), "");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  // Closing the fixture's scope finishes background deletions; the cache folder outlives it.
+  const expectNoLeftoverClones = (cacheDir: string) =>
+    assert.deepStrictEqual(
+      NodeFS.readdirSync(cacheDir, { recursive: true, encoding: "utf8" }).filter((file) =>
+        /\.staging-[^/]*$/.test(file),
+      ),
+      [],
+    );
+
+  it.effect("moves a clone prepared before the commit was known, and deletes an unused one", () =>
+    Effect.gen(function* () {
+      const cacheDir = yield* Effect.gen(function* () {
+        const fixture = yield* setup();
+        yield* fixture.build(yield* fixture.create("base", "main", false));
+        yield* Effect.gen(function* () {
+          const unused = yield* fixture.prepare;
+          const prepared = yield* fixture.prepare;
+          yield* Effect.all([unused, prepared]);
+          fixture.cloneHooks.count = 0;
+          NodeFS.writeFileSync(NodePath.join(fixture.repo, "README.md"), "# newer\n");
+          NodeFS.writeFileSync(NodePath.join(fixture.repo, "added.txt"), "new file\n");
+          sh(fixture.repo, ["add", "-A"]);
+          sh(fixture.repo, ["commit", "-qm", "fetched meanwhile"]);
+
+          const fast = yield* fixture.create("fast", "main", true, prepared);
+          assert.equal(fixture.cloneHooks.count, 0);
+          assert.isFalse(fixture.checkedOutWithGit("fast"));
+          const stock = yield* fixture.create("stock", "main", false);
+          assert.deepStrictEqual(snapshot(fast), snapshot(stock));
+          assert.equal(sh(fast, ["rev-parse", "HEAD"]), sh(fixture.repo, ["rev-parse", "main"]));
+          assert.equal(sh(fast, ["status", "--porcelain"]), "");
+        }).pipe(Effect.scoped);
+        return fixture.cacheDir;
+      }).pipe(Effect.scoped);
+      expectNoLeftoverClones(cacheDir);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("cancelling during the clone leaves no worktree, branch or clone behind", () =>
+    Effect.gen(function* () {
+      const cacheDir = yield* Effect.gen(function* () {
+        const fixture = yield* setup();
+        yield* fixture.build(yield* fixture.create("base", "main", false));
+        const worktrees = sh(fixture.repo, ["worktree", "list"]);
+        const branches = sh(fixture.repo, ["branch", "--list"]);
+        const cloning = yield* Deferred.make<void>();
+        const finishClone = yield* Deferred.make<void>();
+        fixture.cloneHooks.before = Deferred.succeed(cloning, undefined).pipe(
+          Effect.andThen(Deferred.await(finishClone)),
+        );
+
+        const creation = yield* fixture.create("cancelled").pipe(Effect.forkChild);
+        yield* Deferred.await(cloning);
+        const cancel = yield* Fiber.interrupt(creation).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.succeed(finishClone, undefined);
+        yield* Fiber.join(cancel);
+
+        assert.equal(sh(fixture.repo, ["worktree", "list"]), worktrees);
+        assert.equal(sh(fixture.repo, ["branch", "--list"]), branches);
+        assert.isFalse(NodeFS.existsSync(NodePath.join(fixture.worktrees, "cancelled")));
+        return fixture.cacheDir;
+      }).pipe(Effect.scoped);
+      expectNoLeftoverClones(cacheDir);
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect("caches a far newer commit by moving the older cached checkout", () =>

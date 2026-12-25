@@ -1,6 +1,6 @@
-import type { EnvironmentId, HostResourcesSnapshot } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import { describe, expect, it } from "vite-plus/test";
-
 import {
   buildMachineRows,
   MACHINE_STALE_MS,

@@ -1,15 +1,14 @@
-import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
-
+import { ServerRuntimeStartupError } from "../serverRuntimeStartup.ts";
 import { AttachmentClaimError } from "./AttachmentClaims.ts";
-import { launchRefusedForGood } from "./hostLaunchThread.ts";
 import {
   OrchestratorCommandIdConflictError,
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorProjectionError,
 } from "./Orchestrator.ts";
 import { ThreadLaunchError } from "./ThreadLaunchService.ts";
-import { ServerRuntimeStartupError } from "../serverRuntimeStartup.ts";
+import { launchRefusedForGood } from "./hostLaunchThread.ts";
 
 const commandId = CommandId.make("first-turn:request-1");
 const threadId = ThreadId.make("thread-1");

@@ -6,32 +6,35 @@
  * @module BoxFleetClient
  */
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
+import { TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import {
-  type FleetHostRegistration,
-  type ProvisionedChat,
-  type FleetHostRequest,
-  type FleetHostResponse,
-  type FleetInvokeInput,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
-  OrchestratorMcpFailure,
-  TrimmedNonEmptyString,
-  WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environment";
+import type { ProvisionedChat } from "@t3tools/contracts/environmentControl";
+import type {
+  FleetHostRegistration,
+  FleetHostRequest,
+  FleetHostResponse,
+  FleetInvokeInput,
+} from "@t3tools/contracts/home";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Context from "effect/Context";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
-
-import { boxOrchestrationHeaders } from "./leaseActivity.ts";
 import type { RemoteAccess } from "./ProvisionedLeaseRegistry.ts";
+import { boxOrchestrationHeaders } from "./leaseActivity.ts";
 import { ownerChat } from "./provisionedChats.ts";
 
 export class BoxUnreachableError extends Schema.TaggedError<BoxUnreachableError>()(

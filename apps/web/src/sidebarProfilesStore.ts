@@ -1,8 +1,7 @@
-import type { ProjectIconColor } from "@t3tools/contracts";
-import { isObject } from "effect/Predicate";
+import type { ProjectIconColor } from "@t3tools/contracts/project";
+import * as Predicate from "effect/Predicate";
 import { msg, mSource } from "gt-react";
 import { create } from "zustand";
-
 import type { MessageResolver } from "./i18n/messages";
 import { randomUUID } from "./lib/utils";
 import { PROJECT_ICON_COLORS } from "./projectIconColors";
@@ -80,11 +79,15 @@ export function decodeSidebarProfiles(raw: string | null): PersistedProfiles {
   } catch {
     return EMPTY;
   }
-  if (!isObject(data) || !Array.isArray(data.profiles)) return EMPTY;
+  if (!Predicate.isObject(data) || !Array.isArray(data.profiles)) return EMPTY;
   const profiles: SidebarProfile[] = [];
   const ids = new Set<string>();
   for (const entry of data.profiles) {
-    if (!isObject(entry) || typeof entry.id !== "string" || typeof entry.name !== "string") {
+    if (
+      !Predicate.isObject(entry) ||
+      typeof entry.id !== "string" ||
+      typeof entry.name !== "string"
+    ) {
       continue;
     }
     const id = entry.id.trim();

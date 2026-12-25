@@ -1,19 +1,19 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ThreadId, type GuestAccountSwitchInput } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { GuestAccountSwitchInput } from "@t3tools/contracts/environmentControl";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
-
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { createProvisionedLeaseRegistry } from "./ProvisionedLeaseRegistry.ts";
 import {
   autoSwitchDue,
   switchLeaseAccount,
   type AccountSwitchPorts,
   type SwitchTarget,
 } from "./accountSwitch.ts";
-import { createProvisionedLeaseRegistry } from "./ProvisionedLeaseRegistry.ts";
 import { ownerChat } from "./provisionedChats.ts";
 import { boxShell, boxThread } from "./shellTestFixture.ts";
 

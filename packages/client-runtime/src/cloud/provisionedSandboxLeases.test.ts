@@ -1,6 +1,5 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
-
 import {
   createProvisionedSandboxLeaseStore,
   PROVISIONED_SANDBOX_LEASES_STORAGE_KEY,

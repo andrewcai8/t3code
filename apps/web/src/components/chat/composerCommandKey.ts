@@ -1,10 +1,10 @@
 import type { ChatComposerProps } from "./ChatComposer";
-import { type ComposerCommandItem } from "./ComposerCommandMenu";
+import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import {
   type ComposerDispatchMode,
   resolveComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
-import { type ComposerPromptEditorHandle } from "../ComposerPromptEditorTiptap";
+import type { ComposerPromptEditorHandle } from "../ComposerPromptEditorTiptap";
 import {
   type ComposerPromptHistory,
   type ComposerPromptHistoryMentions,
@@ -16,9 +16,13 @@ import {
   type ComposerTrigger,
   collapseExpandedComposerCursor,
   composerSubmissionIntentForKey,
+  isComposerMenuShown,
 } from "../../composer-logic";
 import { promptSuggestionToAccept } from "@t3tools/client-runtime/state/prompt-suggestion";
-import { type EnvironmentContextRecord, type ThreadContextRecord } from "@t3tools/contracts";
+import type {
+  EnvironmentContextRecord,
+  ThreadContextRecord,
+} from "@t3tools/contracts/composerContext";
 import { composerTargetKey } from "../../composerDraftStore";
 import {
   type ComposerListEdit,
@@ -266,7 +270,7 @@ export function composerCommandKeyHandler(input: {
         key === "ArrowRight")
         ? resolveActiveComposerTrigger().trigger
         : null;
-    const menuIsActive = trigger !== null;
+    const menuIsActive = isComposerMenuShown(trigger, composerMenuItemsRef.current.length);
     if (key === "Escape") {
       if (event.isComposing || event.keyCode === 229) return false;
       if (!menuIsActive && promptSuggestion !== null && promptRef.current.length === 0) {

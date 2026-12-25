@@ -5,18 +5,17 @@
  *
  * @module provider/Drivers/claudeHostProbe
  */
-import type { ClaudeSettings } from "@t3tools/contracts";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
-import type { ChildProcessSpawner } from "effect/process";
-
-import { type ClaudeAuthStatusProbe, orClaudeAuthStatus } from "../claudeColdProbe.ts";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import {
   type ClaudeCapabilitiesProbe,
   runClaudeCommand,
   withClaudeProbeSlot,
 } from "../ClaudeProvider.ts";
+import { type ClaudeAuthStatusProbe, orClaudeAuthStatus } from "../claudeColdProbe.ts";
 import { makeClaudeUsageTurnReader, resolveClaudeProbeUsage } from "../claudeSetupTokenUsage.ts";
 import { resolveClaudeSdkExecutablePath } from "./ClaudeExecutable.ts";
 import { makeClaudeEnvironment } from "./ClaudeHome.ts";

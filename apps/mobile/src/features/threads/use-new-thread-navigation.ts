@@ -1,5 +1,6 @@
 import { useNavigation } from "@react-navigation/native";
 import { newChatProject } from "@t3tools/client-runtime/cloud";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   deriveLogicalProjectKeyFromSettings,
   type ProjectGroupingSettings,
@@ -8,10 +9,8 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { useCallback, useLayoutEffect, useRef } from "react";
-
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { readProjects } from "../../state/cloud-entities";

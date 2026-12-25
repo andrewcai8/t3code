@@ -1,13 +1,7 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import {
-  type EnvironmentId,
-  type HomeSettings,
-  type HomeWatchEvent,
-  isHomeThreadId,
-  type ThreadId,
-} from "@t3tools/contracts";
-
 import { resolveThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type HomeSettings, type HomeWatchEvent, isHomeThreadId } from "@t3tools/contracts/home";
 
 export interface WatchedThreadState {
   readonly environmentId: EnvironmentId;

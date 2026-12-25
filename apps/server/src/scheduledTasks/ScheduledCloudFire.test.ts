@@ -1,10 +1,10 @@
 import { assert, it } from "@effect/vitest";
 import {
   ProvisionRequestId,
-  ScheduledTask,
   type EnvironmentProvisionInput,
   type EnvironmentProvisionResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -12,7 +12,6 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-
 import { EnvironmentControl } from "../environmentControl/EnvironmentControl.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";

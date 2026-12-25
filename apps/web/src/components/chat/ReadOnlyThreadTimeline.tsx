@@ -5,13 +5,12 @@ import {
   deriveThreadStructureRuntime,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { createQuestionHistoryProjector } from "@t3tools/client-runtime/state/thread-requests";
-import {
-  EnvironmentId,
-  type RunId,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts";
-import { useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { EnvironmentId, type RunId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { useRef, useState, type ReactNode, type ComponentProps } from "react";
 
 import { useIncrementalTimelineEntries } from "~/hooks/useIncrementalTimelineEntries";
 import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
@@ -117,7 +116,9 @@ export function ReadOnlyThreadTimeline(
     activeThreadKey: threadKey,
     // Not a server thread: new turns follow the end instead of anchoring near the top.
     isServerThread: false,
-    serverProjection: null,
+    detailLoaded: false,
+    conversationRows: [],
+    workRows: [],
     threadStatus: "live",
     activeActivityRun: activityRun,
     activeRunningTurnId: runningRunId,

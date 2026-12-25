@@ -2,7 +2,7 @@ import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { minuteTick } from "@t3tools/client-runtime/clock";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   collectHttpQuotaSources,
   collectLimitAccounts,
@@ -19,11 +19,10 @@ import {
   collectLimitNotices,
   cursorUsageWindowDetails,
 } from "@t3tools/shared/usageLimitsCopy";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
 import { memo, type ReactNode, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useNavigation } from "nitro-ui-navigation";
-import type { StackNavigationProp } from "nitro-ui-navigation";
+import { useNavigation, type StackNavigationProp } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
 import { type MessageResolver, useMessages } from "../../i18n/messages.ts";

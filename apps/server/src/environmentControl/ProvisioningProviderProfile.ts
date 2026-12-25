@@ -1,14 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- portable credentials are resolved at the provisioning boundary.
 import * as NodePath from "node:path";
 import {
-  ClaudeSettings,
-  CodexSettings,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderInstanceEnvironment,
-  type ServerProvider,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { ClaudeSettings, CodexSettings, type ServerSettings } from "@t3tools/contracts/settings";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { CursorSettings } from "@t3tools/provider-cursor/settings";
 import { isAccountSpent, rankAccounts, type AccountLoad } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
@@ -16,7 +15,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { CLAUDE_TOKEN_VARIABLES, resolveClaudeHomePath } from "../provider/Drivers/ClaudeHome.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
+import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import {
   CODEX_LOGIN_COPY_MIN_LIFETIME_MS,
   codexLoginExpiredMessage,
@@ -24,9 +25,6 @@ import {
   codexLoginRefreshDue,
   parseCodexLogin,
 } from "../provider/codexLoginCopy.ts";
-import { CLAUDE_TOKEN_VARIABLES, resolveClaudeHomePath } from "../provider/Drivers/ClaudeHome.ts";
-import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { credentialSecretName } from "../provider/providerCredentialName.ts";
 import type { Provisioning } from "./config.ts";
 import { cursorGuestLoginDestination } from "./credentialDestinations.ts";

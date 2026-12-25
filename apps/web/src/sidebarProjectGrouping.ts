@@ -1,10 +1,6 @@
-import type { NewChatEnvironmentState } from "@t3tools/client-runtime/cloud";
-import { placeNewChatProject } from "./cloud/newChatPlacement.logic";
-import type {
-  EnvironmentId,
-  ScopedProjectRef,
-  SidebarProjectGroupingMode,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { SidebarProjectGroupingMode } from "@t3tools/contracts/settings";
 import {
   buildProjectGroups,
   derivePhysicalProjectKey,
@@ -14,10 +10,13 @@ import {
   selectGroupDefaultProject,
   type ProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
+import { selectProjectWithProvider } from "@t3tools/client-runtime/state/new-thread-project";
 import { msg, mSource, type Msg } from "gt-react";
 
 import type { MessageResolver } from "./i18n/messages";
 import type { Project } from "./types";
+import type { NewChatEnvironmentState } from "@t3tools/client-runtime/cloud";
+import { placeNewChatProject } from "./cloud/newChatPlacement.logic";
 
 export const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string | Msg> = {
   repository: msg({ context: "sidebar project grouping mode" })`Group by repository`,
@@ -298,6 +297,8 @@ export function buildSidebarProjectSnapshots(
 export function buildSidebarProjectPickerEntries(input: {
   groups: ReadonlyArray<SidebarProjectSnapshot>;
   preferredProjectRef: ScopedProjectRef | null;
+  /** Moves an entry off a machine that has no provider when another of its machines has one. */
+  hasReadyProvider?: (project: SidebarProjectGroupMember) => boolean | null;
   /** Places each entry like a new chat; see `placeNewChatProject`. */
   environmentState?: (environmentId: EnvironmentId) => NewChatEnvironmentState | null | undefined;
 }) {
@@ -321,14 +322,17 @@ export function buildSidebarProjectPickerEntries(input: {
           members.filter((project) => project.environmentId === preferredProjectRef.environmentId),
         ))
       : null;
-    const requestedProject =
+    const defaultProject =
       preferredProject ??
       members.find(
         (project) => project.environmentId === group.environmentId && project.id === group.id,
       ) ??
       members[0];
+    if (!defaultProject) return [];
     const targetProject = placeNewChatProject(
-      requestedProject,
+      input.hasReadyProvider
+        ? selectProjectWithProvider(defaultProject, members, input.hasReadyProvider)
+        : defaultProject,
       { memberProjects: members, projectKey: group.projectKey },
       input.environmentState,
     );

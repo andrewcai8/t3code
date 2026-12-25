@@ -4,16 +4,15 @@ import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
-import { ProvisionOperation } from "@t3tools/contracts";
+import { ProvisionOperation } from "@t3tools/contracts/environmentProvisioning";
 import * as Schema from "effect/Schema";
 import { type ContainerProcess, SandboxFilesystem } from "modal";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-
+import { makeModalRuntime, modalEgress, type ModalBoxes, uploadFile } from "./ModalRuntime.ts";
+import { ProvisionPreparationManifest } from "./ProvisionPreparation.ts";
 import { ProvisionedSandboxMissing } from "./driver.ts";
 import { makeModalChatStore, type ModalChatRecord } from "./modalChatStore.ts";
-import { makeModalRuntime, modalEgress, type ModalBoxes, uploadFile } from "./ModalRuntime.ts";
 import { NamespaceProxyManager } from "./namespaceProxy.ts";
-import { ProvisionPreparationManifest } from "./ProvisionPreparation.ts";
 
 const chatId = "6f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f";
 const environmentId = "env-modal-1";

@@ -13,14 +13,13 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  AuthFilesystemReadScope,
-  guestSharePermission,
-  AuthOrchestrationOperateScope,
-  type GuestSharePermission,
-} from "@t3tools/contracts";
 import { threadErrorText } from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId, ThreadGuestShare, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  type ThreadGuestShare,
+  guestSharePermission,
+  type GuestSharePermission,
+} from "@t3tools/contracts/guestShare";
 import { msg, useGT, useMessages } from "gt-react-native";
 import * as DateTime from "effect/DateTime";
 import { useMemo, useState } from "react";
@@ -42,6 +41,7 @@ import { serverEnvironment, environmentServerConfigsAtom } from "../../state/ser
 import { environmentThreadDetails } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useThreadGuestShare } from "./ThreadGuestShareBar";
+import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 
 const TITLE = msg("Share with guest");
 const COPY_FEEDBACK_DURATION_MS = 1200;

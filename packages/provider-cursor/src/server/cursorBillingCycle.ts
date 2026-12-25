@@ -1,4 +1,4 @@
-import type { ServerProviderUsageLimits } from "@t3tools/contracts";
+import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsageLimits";
 
 /**
  * Give each Cursor pool the billing cycle's length as its window. Account

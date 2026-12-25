@@ -1,13 +1,15 @@
 import {
-  GUEST_FULL_MESSAGE_MAX_TOTAL_ATTACHMENT_BYTES,
-  GUEST_MESSAGE_MAX_ATTACHMENT_BYTES,
-  GUEST_MESSAGE_MAX_ATTACHMENTS,
   getProviderAttachmentLimitError,
-  type GuestSharePermission,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/chatAttachment";
+import {
+  GUEST_MESSAGE_MAX_ATTACHMENT_BYTES,
+  GUEST_MESSAGE_MAX_ATTACHMENTS,
+  GUEST_FULL_MESSAGE_MAX_TOTAL_ATTACHMENT_BYTES,
+  type GuestSharePermission,
+} from "@t3tools/contracts/guestShare";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { imageMimeType } from "@t3tools/shared/image";
 import { markdownDestinationHostPath } from "@t3tools/shared/markdownLinks";

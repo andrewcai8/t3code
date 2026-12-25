@@ -1,8 +1,10 @@
-import type { E2bProvisionResource, ProvisionOperation } from "@t3tools/contracts";
+import type {
+  E2bProvisionResource,
+  ProvisionOperation,
+} from "@t3tools/contracts/environmentProvisioning";
 import { E2B, Sandbox, type E2BClientOpts, type SandboxInfo, type SandboxNetworkOpts } from "e2b";
 import * as Effect from "effect/Effect";
 import { ProvisionProviderError, type ProvisionProviderPorts } from "./Provisioning.ts";
-
 import {
   isProvisionRetentionError,
   retentionTimeoutMs,

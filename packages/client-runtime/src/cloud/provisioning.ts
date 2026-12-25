@@ -1,24 +1,18 @@
+import { EnvironmentId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
-  EnvironmentId,
   type EnvironmentProvisionAttachResult,
   type EnvironmentProvisionClaimInput,
   type DiscoveredProvisionedEnvironment,
   type EnvironmentProvisionInput,
   type EnvironmentProvisionResult,
   type EnvironmentProvisionSwitchAccountResult,
-  type ProjectId,
   type ProvisionedChat,
   ProvisionProvider,
-  type ScheduledTaskTarget,
-  scheduledTaskTargets,
-  type ScopedProjectRef,
-  type ScopedThreadRef,
-  type ServerConfig,
-  type ThreadId,
-} from "@t3tools/contracts";
-import { mSource, msg } from "gt-i18n";
-import type { M } from "gt-i18n";
-
+} from "@t3tools/contracts/environmentControl";
+import { type ScheduledTaskTarget, scheduledTaskTargets } from "@t3tools/contracts/scheduledTask";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { mSource, msg, type M } from "gt-i18n";
 import type { EnvironmentConnectionPresentation } from "../connection/presentation.ts";
 import { joinProvisionedEnvironment } from "../connection/provisioned.ts";
 import { scopeProjectRef } from "../environment/scoped.ts";

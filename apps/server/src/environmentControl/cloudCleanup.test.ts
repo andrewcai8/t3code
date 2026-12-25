@@ -1,9 +1,8 @@
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
-
-import { cleanupPlan, createCleanupSweep, type CleanupCandidate } from "./cloudCleanup.ts";
 import type { LeaseKeep, ProvisionedLease } from "./ProvisionedLeaseRegistry.ts";
+import { cleanupPlan, createCleanupSweep, type CleanupCandidate } from "./cloudCleanup.ts";
 import type { WorkspaceBackup } from "./workspaceBackup.ts";
 
 const PAUSED_AT = "2026-03-01T12:00:00.000Z";

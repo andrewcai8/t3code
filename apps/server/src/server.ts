@@ -1,253 +1,71 @@
-import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
-import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
-import * as Random from "effect/Random";
-import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
-import * as AssetSigner from "./assets/AssetSigner.ts";
-import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
-import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
-import * as StorageCleanup from "./storageCleanup.ts";
-import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
-import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
-import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
-import * as MilestoneHub from "./milestones/MilestoneHub.ts";
-import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
-// Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
-// oxlint-disable effecttsgo/node-builtin-import
+// oxlint-disable effecttsgo/node-builtin-import -- Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 import * as NodeHttp from "node:http";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as BoxFleetClient from "./environmentControl/BoxFleetClient.ts";
-import * as CloudFleetHost from "./environmentControl/CloudFleetHost.ts";
-import * as EnvironmentControl from "./environmentControl/EnvironmentControl.ts";
-import * as ForkMachines from "./environmentControl/ForkMachines.ts";
-import * as WorkerForks from "./environmentControl/WorkerForks.ts";
-import {
-  environmentControlBodyLimitLayer,
-  environmentControlHttpApiLayer,
-} from "./environmentControl/http.ts";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
-import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
+import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
+import * as MuseUsageHome from "@t3tools/provider-muse/server/MuseUsageHome";
+import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
+import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
+import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
+import * as RelayClient from "@t3tools/shared/relayClient";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import { manageTailscaleServe } from "@t3tools/tailscale";
 import * as Cause from "effect/Cause";
-import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
-import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Random from "effect/Random";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
+import * as AssetSigner from "./assets/AssetSigner.ts";
+import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
+import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
+import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
+import * as McpOAuth from "./auth/McpOAuth.ts";
+import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import * as AuthHttp from "./auth/http.ts";
+import * as McpOAuthHttp from "./auth/mcpOAuthHttp.ts";
+import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
-import * as ServerConfig from "./config.ts";
-import packageJson from "../package.json" with { type: "json" };
-import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
-import * as ServerHttp from "./http.ts";
-import * as NodeHttpServer from "./nodeHttpServer.ts";
-import {
-  exemptLongUploadsFromRequestTimeout,
-  guardHttpResponseWriteErrors,
-  keepIdleConnections,
-  rejectRequestsUntilServing,
-} from "./httpResponseErrorGuard.ts";
-import { pointServicePathAtRuntime, resolveLauncherPath } from "./cloud/pinnedRuntime.ts";
-import { claimLoopback, needsLoopbackClaim } from "./loopbackClaim.ts";
-import { fixPath } from "./os-jank.ts";
-import * as Ws from "./ws.ts";
-import * as AgentScopeLive from "./process/agentScope.ts";
-import * as ExternalLauncher from "./process/externalLauncher.ts";
-import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
-import * as ProcessLauncher from "./process/ProcessLauncher.ts";
-import * as SpawnWorker from "./process/SpawnWorker.ts";
-import { layerNodeServices } from "./fileWatch/WatchWorker.ts";
-import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
-import * as PullRequestHttp from "./pullRequest/http.ts";
-import * as PreviewHttp from "./preview/http.ts";
-import * as ThreadBrowser from "./preview/ThreadBrowser.ts";
-import * as SpeechCleanupTagger from "./speech/cleanup/CleanupTagger.ts";
-import * as SpeechModelStore from "./speech/SpeechModelStore.ts";
-import * as LocalSpeechSynthesis from "./speech/LocalSpeechSynthesis.ts";
-import * as MathSpeech from "./speech/MathSpeech.ts";
-import * as SpeechAligner from "./speech/SpeechAligner.ts";
-import * as SpeechService from "./speech/SpeechService.ts";
-import * as CloudSpeech from "./speech/CloudSpeech.ts";
-import { speechHttpApiLayer } from "./speech/http.ts";
-import * as OpenRouterSignIn from "./speech/OpenRouterSignIn.ts";
-import { speechStreamRouteLayer } from "./speech/stream.ts";
-import * as SpeechSynthesisStreams from "./speech/synthesisStreams.ts";
-import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
-import * as PullRequestService from "./pullRequest/PullRequestService.ts";
-import * as IssueService from "./issue/IssueService.ts";
-import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
-import * as IssueTrackerBindings from "./persistence/IssueTrackerBindings.ts";
-import * as IssueTrackerRegistry from "./issue/IssueTrackerRegistry.ts";
-import * as SqlitePersistence from "./persistence/Sqlite.ts";
-import * as PullRequestFilesViewed from "./persistence/PullRequestFilesViewed.ts";
-import * as PullRequestReviewGuides from "./persistence/PullRequestReviewGuides.ts";
-import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
-import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
-import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
-import * as DelegatedTaskAnalytics from "./telemetry/DelegatedTaskAnalytics.ts";
-import * as ProviderUsageAnalytics from "./telemetry/ProviderUsageAnalytics.ts";
-import * as ModelManifest from "./provider/ModelManifest.ts";
-import * as ResetCreditCoordinator from "./provider/resetCreditCoordinator.ts";
-import * as EventNdjsonLogger from "./provider/EventNdjsonLogger.ts";
-import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
-import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
-import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
-import * as ProviderAutoUpdate from "./provider/ProviderAutoUpdate.ts";
-import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
-import * as DocumentText from "./provider/DocumentText.ts";
-import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
-import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
-import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
-import * as SourceControlBuiltInDrivers from "./sourceControl/builtInDrivers.ts";
-import * as SourceControlSignIn from "./sourceControl/SourceControlSignIn.ts";
-import { sourceControlDefinitions } from "./sourceControl/sourceControlDefinitions.ts";
-import * as TextGeneration from "./textGeneration/TextGeneration.ts";
-import * as SecretCheck from "./secrets/SecretCheck.ts";
-import * as SecretResolver from "./secrets/SecretResolver.ts";
-import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceRegistryHydration.ts";
-import * as ProviderHostPathWatcher from "./provider/ProviderHostPathWatcher.ts";
-import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
-import * as TerminalManager from "./terminal/Manager.ts";
-import * as McpHttpServer from "./mcp/McpHttpServer.ts";
-import * as HostPlacement from "./peer/HostPlacement.ts";
-import * as PeerForwarding from "./peer/PeerForwarding.ts";
-import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
-import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
-import * as PeerClientPairingHttp from "./peer/http.ts";
-import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
-import * as HandoffGit from "./peer/handoff/HandoffGit.ts";
-import * as HandoffImport from "./peer/handoff/HandoffImport.ts";
-import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
-import * as PeerLinks from "./peer/PeerLinks.ts";
-import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
-import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
-import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
-import * as McpClientOAuth from "./mcp/McpClientOAuth.ts";
-import * as McpGateway from "./mcp/McpGateway.ts";
-import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
-import * as McpServerIcons from "./mcp/McpServerIcons.ts";
-import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
-import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
-import * as UserMcpProxy from "./mcp/UserMcpProxy.ts";
-import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
-import * as ForkExec from "./home/ForkExec.ts";
-import { HomeLayer } from "./home/HomeLayer.ts";
-import * as DeviceService from "./device/DeviceService.ts";
-import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
-import { provisionedEnvironmentGatewayRouteLayer } from "./environmentControl/ProvisionedEnvironmentGateway.ts";
-import * as PreviewManager from "./preview/Manager.ts";
-import * as PortScanner from "./preview/PortScanner.ts";
-import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
-import * as ServerBrowser from "./preview/ServerBrowser.ts";
-import * as PreviewAgentActivity from "./preview/PreviewAgentActivity.ts";
-import * as DesktopBrowserChannel from "./preview/DesktopBrowserChannel.ts";
-import * as ServerBrowserStream from "./preview/ServerBrowserStream.ts";
-import * as PreviewBrowser from "./preview/PreviewBrowser.ts";
-import * as ProcessRunner from "./processRunner.ts";
-import * as GitManager from "./git/GitManager.ts";
-import * as EnvironmentTheme from "./environmentTheme.ts";
-import * as HomeWidgets from "./homeWidgets.ts";
-import * as Keybindings from "./keybindings.ts";
-import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
-import * as ServerOwnership from "./serverOwnership.ts";
-import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
-import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
-import * as ServerSettings from "./serverSettings.ts";
-import * as ManagedLimits from "./policy/managedLimits.ts";
-import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
-import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
-import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
-import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
-import * as ProviderInstallation from "./provider/providerInstallation.ts";
-import * as VendorCliInstallation from "./provider/VendorCliInstallation.ts";
-import * as CodexInstallation from "./provider/CodexInstallation.ts";
-import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
-import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
-import * as ProviderAccountSwitch from "./provider/ProviderAccountSwitch.ts";
-import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
-import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
-import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
-import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
-import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
-import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
-import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
-import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
-import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
-import * as LayoutCommandApprovals from "./workspace/LayoutCommandApprovals.ts";
-import * as LayoutCommandApprovalWrites from "./workspace/LayoutCommandApprovalWrites.ts";
-import * as TaskFolders from "./workspace/TaskFolders.ts";
-import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
-import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
-import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
-import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
-import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
-import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
-import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
-import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
-import * as VcsProcess from "./vcs/VcsProcess.ts";
-import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
-import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
-import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
-import * as GitWorkflowService from "./git/GitWorkflowService.ts";
-import * as ReviewService from "./review/ReviewService.ts";
-import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
-import * as PullRequestReadCache from "./pullRequest/PullRequestReadCache.ts";
-import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
-import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
-import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
-import * as Observability from "./observability/Observability.ts";
-import * as HeapSnapshot from "./observability/HeapSnapshot.ts";
-import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
-import * as ThreadpoolWatchdog from "./observability/ThreadpoolWatchdog.ts";
-import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
-import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
-import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
-import * as AuthHttp from "./auth/http.ts";
-import * as ReplayMarkers from "./auth/replayMarkers.ts";
-import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
-import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
-import * as WebhookRoute from "./scheduledTasks/webhookRoute.ts";
-import * as RelayDeliveryProof from "./scheduledTasks/RelayDeliveryProof.ts";
-import * as HeldHooksWaker from "./relay/HeldHooksWaker.ts";
-import * as McpOAuth from "./auth/McpOAuth.ts";
-import * as McpOAuthHttp from "./auth/mcpOAuthHttp.ts";
-import {
-  relayHookBaseUrl,
-  ScheduledTaskWebhookOrigin,
-} from "./scheduledTasks/ScheduledTaskService.ts";
+import * as CloudCliState from "./cloud/CliState.ts";
+import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
+import * as CloudLink from "./cloud/CloudLink.ts";
+import * as ConnectReachability from "./cloud/ConnectReachability.ts";
+import * as HostEnrollment from "./cloud/HostEnrollment.ts";
+import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
+import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
 import {
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   decodeRuntimeConfig,
   RELAY_URL_SECRET,
 } from "./cloud/config.ts";
-import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
-import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
+import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
 import * as CloudHttp from "./cloud/http.ts";
-import * as GuestHttp from "./guest/http.ts";
-import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
-import * as CloudLink from "./cloud/CloudLink.ts";
-import * as HostEnrollment from "./cloud/HostEnrollment.ts";
-import * as ConnectReachability from "./cloud/ConnectReachability.ts";
-import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
-import * as RelayTracing from "./cloud/relayTracing.ts";
-import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
-import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
 import {
   MANAGED_TUNNEL_FIRST_REGISTRATION_JITTER,
   makeManagedTunnelRecovery,
@@ -256,56 +74,239 @@ import {
   retryManagedTunnelRegistration,
   watchManagedTunnelOrigin,
 } from "./cloud/managedTunnelStartup.ts";
-import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
-import * as CloudCliState from "./cloud/CliState.ts";
+import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
+import * as RelayTracing from "./cloud/relayTracing.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
-import * as DesktopAppUpdate from "./desktopUpdate/DesktopAppUpdate.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
-import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
+import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
+import * as ServerConfig from "./config.ts";
+import * as DesktopAppUpdate from "./desktopUpdate/DesktopAppUpdate.ts";
+import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
+import * as DeviceService from "./device/DeviceService.ts";
 import * as HistoryReads from "./diagnostics/HistoryReads.ts";
-import * as HostResources from "./resourceTelemetry/HostResources.ts";
+import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
-import * as TriageService from "./triage/TriageService.ts";
+import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
+import * as PrivateNetworkListener from "./environment/PrivateNetworkListener.ts";
+import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
+import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as BoxFleetClient from "./environmentControl/BoxFleetClient.ts";
+import * as CloudFleetHost from "./environmentControl/CloudFleetHost.ts";
+import * as EnvironmentControl from "./environmentControl/EnvironmentControl.ts";
+import * as ForkMachines from "./environmentControl/ForkMachines.ts";
+import { provisionedEnvironmentGatewayRouteLayer } from "./environmentControl/ProvisionedEnvironmentGateway.ts";
+import * as WorkerForks from "./environmentControl/WorkerForks.ts";
+import {
+  environmentControlBodyLimitLayer,
+  environmentControlHttpApiLayer,
+} from "./environmentControl/http.ts";
+import * as EnvironmentTheme from "./environmentTheme.ts";
+import { layerNodeServices } from "./fileWatch/WatchWorker.ts";
+import * as GitManager from "./git/GitManager.ts";
+import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import * as GuestHttp from "./guest/http.ts";
+import * as ForkExec from "./home/ForkExec.ts";
+import { HomeLayer } from "./home/HomeLayer.ts";
+import * as HomeWidgets from "./homeWidgets.ts";
+import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
+import * as ServerHttp from "./http.ts";
+import {
+  exemptLongUploadsFromRequestTimeout,
+  guardHttpResponseWriteErrors,
+  keepIdleConnections,
+  rejectRequestsUntilServing,
+} from "./httpResponseErrorGuard.ts";
+import * as IssueService from "./issue/IssueService.ts";
+import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
+import * as IssueTrackerRegistry from "./issue/IssueTrackerRegistry.ts";
+import * as Keybindings from "./keybindings.ts";
+import { claimLoopback, needsLoopbackClaim } from "./loopbackClaim.ts";
+import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
+import * as CommandRelay from "./mcp/CommandRelay.ts";
+import * as McpClientOAuth from "./mcp/McpClientOAuth.ts";
+import * as McpGateway from "./mcp/McpGateway.ts";
+import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
+import * as McpHttpServer from "./mcp/McpHttpServer.ts";
+import * as McpServerIcons from "./mcp/McpServerIcons.ts";
+import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
+import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
+import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
+import * as UserMcpProxy from "./mcp/UserMcpProxy.ts";
+import * as MilestoneHub from "./milestones/MilestoneHub.ts";
+import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
+import * as NodeHttpServer from "./nodeHttpServer.ts";
+import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
+import * as HeapSnapshot from "./observability/HeapSnapshot.ts";
+import * as Observability from "./observability/Observability.ts";
+import * as ThreadpoolWatchdog from "./observability/ThreadpoolWatchdog.ts";
+import * as AgentPullRequestEnds from "./orchestration-v2/AgentPullRequestEnds.ts";
+import * as BackgroundCompactionService from "./orchestration-v2/BackgroundCompactionService.ts";
+import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
+import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
+import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
+import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
+import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.ts";
+import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
+import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance.ts";
+import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
+import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
+import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
+import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
+import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
+import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
+import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
+import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
+import * as TurnBlobStore from "./orchestration-v2/TurnBlobStore.ts";
+import * as OrchestrationHttp from "./orchestration-v2/http.ts";
+import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
+import * as HostPlacement from "./peer/HostPlacement.ts";
+import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
+import * as PeerForwarding from "./peer/PeerForwarding.ts";
+import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
+import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
+import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
+import * as HandoffGit from "./peer/handoff/HandoffGit.ts";
+import * as HandoffImport from "./peer/handoff/HandoffImport.ts";
+import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
+import * as PeerClientPairingHttp from "./peer/http.ts";
+import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
+import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
+import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
+import * as IssueTrackerBindings from "./persistence/IssueTrackerBindings.ts";
+import * as PullRequestFilesViewed from "./persistence/PullRequestFilesViewed.ts";
+import * as PullRequestReviewGuides from "./persistence/PullRequestReviewGuides.ts";
+import * as SqlitePersistence from "./persistence/Sqlite.ts";
+import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import * as ManagedLimits from "./policy/managedLimits.ts";
+import * as DesktopBrowserChannel from "./preview/DesktopBrowserChannel.ts";
+import * as PreviewManager from "./preview/Manager.ts";
+import * as PortScanner from "./preview/PortScanner.ts";
+import * as PreviewAgentActivity from "./preview/PreviewAgentActivity.ts";
+import * as PreviewBrowser from "./preview/PreviewBrowser.ts";
+import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
+import * as ServerBrowser from "./preview/ServerBrowser.ts";
+import * as ServerBrowserStream from "./preview/ServerBrowserStream.ts";
+import * as ThreadBrowser from "./preview/ThreadBrowser.ts";
+import * as PreviewHttp from "./preview/http.ts";
+import * as ProcessLauncher from "./process/ProcessLauncher.ts";
+import * as SpawnWorker from "./process/SpawnWorker.ts";
+import * as AgentScopeLive from "./process/agentScope.ts";
+import * as ExternalLauncher from "./process/externalLauncher.ts";
+import * as ProcessRunner from "./processRunner.ts";
+import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
+import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
+import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
+import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
+import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
+import * as ProjectHttp from "./project/http.ts";
+import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
+import * as CodexInstallation from "./provider/CodexInstallation.ts";
+import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
+import * as DocumentText from "./provider/DocumentText.ts";
+import * as AntigravityUsage from "./provider/Drivers/AntigravityUsage.ts";
+import * as EventNdjsonLogger from "./provider/EventNdjsonLogger.ts";
+import * as ModelManifest from "./provider/ModelManifest.ts";
+import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
+import * as ProviderAccountSwitch from "./provider/ProviderAccountSwitch.ts";
+import * as ProviderAutoUpdate from "./provider/ProviderAutoUpdate.ts";
+import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
+import * as ProviderHostPathWatcher from "./provider/ProviderHostPathWatcher.ts";
+import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceRegistryHydration.ts";
+import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
+import * as VendorCliInstallation from "./provider/VendorCliInstallation.ts";
+import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
+import * as ResetCreditCoordinator from "./provider/resetCreditCoordinator.ts";
+import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
+import * as PullRequestReadCache from "./pullRequest/PullRequestReadCache.ts";
+import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
+import * as PullRequestService from "./pullRequest/PullRequestService.ts";
+import * as PullRequestHttp from "./pullRequest/http.ts";
+import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
+import * as HeldHooksWaker from "./relay/HeldHooksWaker.ts";
 import * as DesktopTelemetryReceiver from "./resourceTelemetry/DesktopTelemetryReceiver.ts";
+import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as NativeTelemetryClient from "./resourceTelemetry/NativeTelemetryClient.ts";
+import * as ProcessGroupMetrics from "./resourceTelemetry/ProcessGroupMetrics.ts";
 import * as ResourceAttribution from "./resourceTelemetry/ResourceAttribution.ts";
 import * as ResourceMonitorBinary from "./resourceTelemetry/ResourceMonitorBinary.ts";
-import * as ProcessGroupMetrics from "./resourceTelemetry/ProcessGroupMetrics.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
-import * as AntigravityUsage from "./provider/Drivers/AntigravityUsage.ts";
-import * as MuseUsageHome from "@t3tools/provider-muse/server/MuseUsageHome";
-import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
-import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
-import * as UsageService from "./usage/UsageService.ts";
-import * as CodexUsageHistory from "./usage/CodexUsageHistory.ts";
-import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
-import * as TurnBlobStore from "./orchestration-v2/TurnBlobStore.ts";
-import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
-import * as WorkflowForge from "./workflows/WorkflowForge.ts";
-import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
-import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
-import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.ts";
-import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
-import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
-import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
-import * as BackgroundCompactionService from "./orchestration-v2/BackgroundCompactionService.ts";
-import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
-import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
-import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
-import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance.ts";
-import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
-import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
-import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
-import * as OrchestrationHttp from "./orchestration-v2/http.ts";
-import { usageHttpApiLayer, usageImportBodyLimitLayer } from "./usage/http.ts";
-import * as ProjectHttp from "./project/http.ts";
-import * as NetService from "@t3tools/shared/Net";
-import * as RelayClient from "@t3tools/shared/relayClient";
-import { manageTailscaleServe } from "@t3tools/tailscale";
+import * as ReviewService from "./review/ReviewService.ts";
+import * as RelayDeliveryProof from "./scheduledTasks/RelayDeliveryProof.ts";
+import {
+  relayHookBaseUrl,
+  ScheduledTaskWebhookOrigin,
+} from "./scheduledTasks/ScheduledTaskService.ts";
+import * as WebhookRoute from "./scheduledTasks/webhookRoute.ts";
+import * as HostTimeZone from "./scheduling/HostTimeZone.ts";
+import * as SecretCheck from "./secrets/SecretCheck.ts";
+import * as SecretResolver from "./secrets/SecretResolver.ts";
 import * as ServerActivation from "./serverActivation.ts";
+import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
+import * as ServerOwnership from "./serverOwnership.ts";
+import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
+import * as ServerSettings from "./serverSettings.ts";
+import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
+import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
+import * as SourceControlSignIn from "./sourceControl/SourceControlSignIn.ts";
+import * as SourceControlBuiltInDrivers from "./sourceControl/builtInDrivers.ts";
+import { sourceControlDefinitions } from "./sourceControl/sourceControlDefinitions.ts";
+import * as CloudSpeech from "./speech/CloudSpeech.ts";
+import * as LocalSpeechSynthesis from "./speech/LocalSpeechSynthesis.ts";
+import * as MathSpeech from "./speech/MathSpeech.ts";
+import * as OpenRouterSignIn from "./speech/OpenRouterSignIn.ts";
+import * as SpeechAligner from "./speech/SpeechAligner.ts";
+import * as SpeechModelStore from "./speech/SpeechModelStore.ts";
+import * as SpeechService from "./speech/SpeechService.ts";
+import * as SpeechCleanupTagger from "./speech/cleanup/CleanupTagger.ts";
+import { speechHttpApiLayer } from "./speech/http.ts";
+import { speechStreamRouteLayer } from "./speech/stream.ts";
+import * as SpeechSynthesisStreams from "./speech/synthesisStreams.ts";
+import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
+import * as StorageCleanup from "./storageCleanup.ts";
+import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
+import * as DelegatedTaskAnalytics from "./telemetry/DelegatedTaskAnalytics.ts";
+import * as HealthTelemetry from "./telemetry/HealthTelemetry.ts";
+import * as ProviderUsageAnalytics from "./telemetry/ProviderUsageAnalytics.ts";
+import * as TerminalManager from "./terminal/Manager.ts";
+import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
+import * as TextGeneration from "./textGeneration/TextGeneration.ts";
+import * as TriageService from "./triage/TriageService.ts";
+import * as CodexUsageHistory from "./usage/CodexUsageHistory.ts";
+import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
+import * as UsageService from "./usage/UsageService.ts";
+import { usageHttpApiLayer, usageImportBodyLimitLayer } from "./usage/http.ts";
+import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
+import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
+import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
+import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
+import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
+import * as WorkflowForge from "./workflows/WorkflowForge.ts";
+import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
+import * as LayoutCommandApprovalWrites from "./workspace/LayoutCommandApprovalWrites.ts";
+import * as LayoutCommandApprovals from "./workspace/LayoutCommandApprovals.ts";
+import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
+import * as TaskFolders from "./workspace/TaskFolders.ts";
+import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
+import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
+import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
+import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
+import * as Ws from "./ws.ts";
+// Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 
 // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
 const HTTP_ROUTER_CONFIG = {
@@ -318,10 +319,10 @@ const HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS = 0;
 // left. systemd allows 90 s; the service launcher kills an updating server after 5 s anyway.
 const SHUTDOWN_BACKSTOP = Duration.seconds(5);
 const layerResourceAttribution = ResourceAttribution.layer;
-const layerApplicationObservability = Layer.merge(
-  EventLoopMonitor.layer,
-  ThreadpoolWatchdog.layer,
-).pipe(Layer.provideMerge(Observability.layer), Layer.provideMerge(layerResourceAttribution));
+const layerApplicationObservability = ThreadpoolWatchdog.layer.pipe(
+  Layer.provideMerge(Observability.layer),
+  Layer.provideMerge(layerResourceAttribution),
+);
 
 // Share rotation state so driver loggers cannot race.
 const layerProviderEventLoggers = Layer.effect(
@@ -433,7 +434,6 @@ const layerRelayClient = Layer.unwrap(
 
 // NodeServices and NodeHttpServer each output Node's own spawner and file system, so each is
 // followed by these.
-const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
 const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(layerNodeServices));
 
 const layerHttpServer = Layer.unwrap(
@@ -481,7 +481,11 @@ const layerHttpServer = Layer.unwrap(
           Layer.provideMerge(layerListen),
         )
       : layerListen;
-    return layerServe.pipe(Layer.merge(layerSpawner), Layer.merge(layerFileSystem));
+    return PrivateNetworkListener.layer(() => httpServer!).pipe(
+      Layer.provideMerge(layerServe),
+      Layer.merge(SpawnWorker.layerServer),
+      Layer.merge(layerFileSystem),
+    );
   }),
 ).pipe(
   Layer.provide(ManagedPolicy.layer),
@@ -492,7 +496,7 @@ const layerHttpServer = Layer.unwrap(
 const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(ProcessLauncher.layerServer),
   Layer.provideMerge(
-    Layer.mergeAll(layerNodeServices, NodeCrypto.layer, layerSpawner, layerFileSystem),
+    Layer.mergeAll(layerNodeServices, NodeCrypto.layer, SpawnWorker.layerServer, layerFileSystem),
   ),
 );
 
@@ -833,11 +837,19 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.provide(ForkMachines.layer),
     Layer.provide(BoxFleetClient.layer),
   ),
+  HostTimeZone.layer,
   layerThreadSettlementWorker,
   layerIdleCompactionWorker,
   StorageCleanup.layer.pipe(
     Layer.provide(EffectOutbox.layer),
-    Layer.provide(Layer.merge(ProjectionStoreV2.layer, ThreadCommandExecutor.layer)),
+    Layer.provide(
+      Layer.mergeAll(
+        ProjectionStoreV2.layer,
+        ThreadCommandExecutor.layer,
+        RuntimeLayer.layerEventSink,
+        IdAllocator.layer,
+      ),
+    ),
     Layer.provide(ProcessRunner.layer),
   ),
   DatabaseStorage.layer.pipe(
@@ -864,6 +876,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     }),
   ).pipe(
     Layer.provide(PullRequestWatchReactor.layer),
+    Layer.provide(AgentPullRequestEnds.layer),
     Layer.provide(layerPullRequestService),
     Layer.provide(ProjectionStoreV2.layer),
   ),
@@ -1011,10 +1024,31 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(TraceDiagnostics.layer),
   Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
   // Layers memoize by reference, so this is the same policy the settings layer reads.
-  Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(ManagedPolicy.layer))),
+  // The event loop monitor reports stalls to analytics, so it is built over it.
+  Layer.provideMerge(
+    Layer.merge(
+      EventLoopMonitor.layer,
+      // The receiver is the one the other layers share: a layer is built once per reference.
+      HealthTelemetry.layer.pipe(Layer.provide(layerDesktopTelemetryReceiver)),
+    ).pipe(
+      Layer.provideMerge(
+        // The secret store lets analytics read the linked account again after an opt-in.
+        AnalyticsService.layer.pipe(
+          Layer.provide(ManagedPolicy.layer),
+          Layer.provide(layerServerSettings),
+          Layer.provide(ServerSecretStore.layer),
+        ),
+      ),
+    ),
+  ),
   Layer.provideMerge(layerExternalLauncher),
   Layer.provideMerge(RemoteOpenTargets.layer.pipe(Layer.provide(ProcessRunner.layer))),
-  Layer.provideMerge(DirectEndpoints.layer.pipe(Layer.provide(layerServerEnvironment))),
+  Layer.provideMerge(
+    DirectEndpoints.layer.pipe(
+      Layer.provide(layerServerEnvironment),
+      Layer.provide(layerCloudManagedEndpointRuntime.pipe(Layer.provide(ManagedPolicy.layer))),
+    ),
+  ),
   Layer.provideMerge(ServerLifecycleEvents.layer),
   // GitVcsDriver.layer is memoized and some of its build sites live outside this file, so the
   // fetch interval goes in context here, before the first build captures it.
@@ -1166,7 +1200,12 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(HomeLayer),
   )
   .pipe(
-    Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
+    Layer.provide(
+      ServerSelfUpdate.layer.pipe(
+        Layer.provide(layerDesktopAppUpdate),
+        Layer.provide(ServerSecretStore.layer),
+      ),
+    ),
     Layer.provide(ProviderMaintenanceRunner.layer),
     Layer.provide(layerCommandReadiness),
     Layer.provide(Layer.merge(environmentControlBodyLimitLayer, usageImportBodyLimitLayer)),
@@ -1174,12 +1213,11 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ServerHttp.layerHttpCompression),
   );
 
-const layerMakeServer = Layer.unwrap(
+/** `serverStartup.ts` provides the ownership and prepares the environment these services copy. */
+export const layerApplication = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    // Before anything opens the database: one server per T3 home.
-    const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
-    yield* ServerOwnership.claimServerOwnerMachine(config.serverRuntimeStatePath);
+    const ownership = yield* ServerOwnership.ServerOwnership;
     // Registered before any service, so it runs after every one of them has closed.
     yield* Effect.addFinalizer(() => Effect.logInfo("Shutdown: finished"));
     const activation = yield* Deferred.make<void>();
@@ -1196,11 +1234,6 @@ const layerMakeServer = Layer.unwrap(
     const routesReady = yield* Deferred.make<void>();
     const layerLauncher = ServiceLauncherClient.layer;
 
-    // fixPath rewrites PATH, so pin the launcher the shell chose before it does.
-    const invokedAs = (yield* resolveLauncherPath) ?? (yield* HostProcess.InvokedAs);
-    // Before fixPath: its login shell probe inherits PATH.
-    yield* pointServicePathAtRuntime(config.baseDir, packageJson.version);
-    yield* fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
     // Agents and the scripts they run find this server's home, and its fork.sock, through
     // T3CODE_HOME. Provider adapters copy this environment when they are created, so it is set
     // here, before any exists, and to the home this server resolved, not an ambient one. Terminals
@@ -1337,8 +1370,10 @@ const layerMakeServer = Layer.unwrap(
                 CloudLink.shouldRetryCloudLink(error) &&
                 error._tag !== "CloudLinkEndpointUnavailableError",
             });
-            const recoverManagedTunnel = (config: RelayManagedEndpointRuntimeConfig) =>
-              runManagedTunnelRecovery(config).pipe(
+            const recoverManagedTunnel = (
+              request: CloudManagedEndpointRuntime.CloudManagedEndpointRecoveryRequest,
+            ) =>
+              runManagedTunnelRecovery(request.config, request).pipe(
                 Effect.tap((recovered) =>
                   recovered ? Effect.logInfo("T3 Connect managed tunnel recovered") : Effect.void,
                 ),
@@ -1568,7 +1603,8 @@ const layerMakeServer = Layer.unwrap(
       Layer.merge(layerTailscaleServe),
       // One gateway for the sessions that route through it and the /mcp/up route that serves them.
       Layer.provideMerge(
-        McpGateway.layer.pipe(
+        CommandRelay.layer.pipe(
+          Layer.provideMerge(McpGateway.layer),
           Layer.provideMerge(McpClientOAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
         ),
       ),
@@ -1577,7 +1613,10 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
       Layer.provide(layerActivation),
       Layer.provideMerge(
-        RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),
+        RelayTracing.layerServerRelayBroker.pipe(
+          Layer.provide(ManagedPolicy.layer),
+          Layer.provide(layerServerSettings),
+        ),
       ),
       Layer.provideMerge(
         Layer.merge(layerHttpServer, ServiceLauncherClient.layerReportTrialMigrations),
@@ -1589,14 +1628,6 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),
-      Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );
   }),
-).pipe(Layer.provide(ProcessRunner.layer));
-
-export const runServer = Layer.launch(
-  // For the layers above whose spawner requirement is not met by one of them.
-  layerMakeServer.pipe(
-    Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
-  ),
 );

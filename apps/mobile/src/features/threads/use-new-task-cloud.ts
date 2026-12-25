@@ -1,8 +1,7 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useEffect, useMemo } from "react";
-
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useBoxDemand } from "../../state/box-demand";
 import { useServerConfigs } from "../../state/entities";

@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { selectLimitPresentations } from "@t3tools/client-runtime/state/presentation";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { useLocale, useMessages } from "gt-react-native";
 import * as Linking from "expo-linking";
 import { useEffect, useEffectEvent } from "react";

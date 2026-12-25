@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -7,9 +8,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
-
-import * as HostPlacement from "./HostPlacement.ts";
 import { hostMocks, load, REPOSITORY, type Peer, type PeerCall } from "./HostPlacement.testkit.ts";
+import * as HostPlacement from "./HostPlacement.ts";
 
 type Calls = ReadonlyArray<PeerCall>;
 const GiB = 1024 ** 3;

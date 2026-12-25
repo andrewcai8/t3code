@@ -9,13 +9,13 @@ import {
   type EnvironmentConnectionPhase,
   type EnvironmentConnectionPresentation,
 } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { useCloudMachine } from "../../state/cloud-machine";
 import type { MessageResolver } from "../../i18n/messages";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 function noticeTitle(
   phase: EnvironmentConnectionPhase,

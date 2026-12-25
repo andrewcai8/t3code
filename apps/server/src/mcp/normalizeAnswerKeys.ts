@@ -1,4 +1,4 @@
-import type { ProviderUserInputAnswers } from "@t3tools/contracts";
+import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

@@ -1,23 +1,25 @@
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   FleetEnvironmentChat,
   FleetForkBatch,
   FleetForkCancelInput,
   FleetForkRunInput,
   FleetForkStatusInput,
   HomeWatch,
+} from "@t3tools/contracts/home";
+import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
-
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as WorktreeForks from "../../../home/WorktreeForks.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
-import { homeRoutingDependencies } from "../../homeRouting.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { homeRoutingDependencies } from "../../homeRouting.ts";
 
 const shared = {
   failure: OrchestratorMcpFailure,

@@ -14,18 +14,16 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeStream from "node:stream";
 import * as NodeUtil from "node:util";
 import * as NodeZlib from "node:zlib";
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CloudBackupManifest, cloudBackupUri } from "@t3tools/contracts/cloudBackup";
+import { ProvisionRequestId } from "@t3tools/contracts/environmentControl";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import {
-  CloudBackupManifest,
-  cloudBackupUri,
-  CommandId,
   defaultInstanceIdForDriver,
-  MessageId,
-  ModelSelection,
-  type OrchestrationV2ThreadProjection,
   ProviderDriverKind,
-  ProvisionRequestId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import { planCloudRestore } from "@t3tools/shared/cloudRestore";
 import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import { Sandbox } from "e2b";
 import * as Effect from "effect/Effect";
@@ -33,8 +31,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient } from "effect/http";
-
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import {
   type CarryPlan,
   type CarryProbe,
@@ -48,7 +45,6 @@ import {
   SNAPSHOT_SCRIPT,
   snapshotCheckout,
 } from "./moveChat.ts";
-import { planCloudRestore } from "@t3tools/shared/cloudRestore";
 import { childPairingUrl, exchangePairingToken, type T3Client, withRpc } from "./t3Rpc.ts";
 import { advanceTurn, initialProgress, type TurnProgress } from "./turnProgress.ts";
 

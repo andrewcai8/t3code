@@ -1,10 +1,7 @@
-import {
-  OrchestratorMcpThreadReadResult,
-  ScheduledTaskError,
-  type EnvironmentId,
-  type ScheduledTask,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpThreadReadResult } from "@t3tools/contracts/orchestratorMcp";
+import { ScheduledTaskError, type ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -12,8 +9,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as HostPlacement from "../peer/HostPlacement.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";

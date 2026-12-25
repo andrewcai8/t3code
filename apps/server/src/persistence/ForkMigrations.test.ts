@@ -208,6 +208,15 @@ const expectedUpstreamAbove51: ReadonlyArray<readonly [number, string]> = [
   [171, "DeletedThreadWorktreeIndex"],
   [172, "PullRequestWatchCandidateIndex"],
   [173, "RemoteResultIndex"],
+  [174, "DeletedThreadIndex"],
+  [175, "RunProviderInstanceIndex"],
+  [176, "WorkflowStepThreadIndexes"],
+  [177, "ProviderAutoUpdateReleases"],
+  [178, "ScheduledTaskCreatedFrom"],
+  [179, "ContextHandoffWindowIndex"],
+  [180, "ScopedMessageSearchThreadTriggers"],
+  [181, "RefreshEscapeSearchText"],
+  [182, "WorkflowStepMessage"],
 ];
 /** Upstream migrations newer than any fork-era ledger, which a moved ledger still runs. */
 const upstreamAfterForkEra = expectedUpstreamAbove51.filter(([id]) => id > 56);

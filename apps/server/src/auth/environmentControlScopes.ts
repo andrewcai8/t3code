@@ -1,8 +1,5 @@
-import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  WS_METHODS,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 
 /** Cloud machine RPCs: reading the list needs read scope, anything that runs or changes one operate. */
 export const ENVIRONMENT_CONTROL_REQUIRED_SCOPES = {

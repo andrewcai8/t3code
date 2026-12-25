@@ -2,7 +2,7 @@ import { usageLimitsShowUsedAtom } from "../../state/preferences";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { selectLimitPresentations } from "@t3tools/client-runtime/state/presentation";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
@@ -110,6 +110,7 @@ function AccountSegment({
     >
       {size.width > 0 && size.height > 0 ? (
         // Numeric canvas dimensions clear Android SVG geometry cached before a segment resized.
+        // The shapes are numeric too: iOS resolves percentages against the canvas size it first drew.
         <Svg width={size.width} height={size.height} accessible={false}>
           <Defs>
             <Pattern id={patternId} width={6} height={6} patternUnits="userSpaceOnUse">
@@ -117,16 +118,22 @@ function AccountSegment({
             </Pattern>
           </Defs>
           <Rect
-            width={`${usageLimitDisplayPercent(remaining, showUsed)}%`}
-            height="100%"
+            width={(size.width * usageLimitDisplayPercent(remaining, showUsed)) / 100}
+            height={size.height}
             fill={color}
             opacity={solid ? 0.85 : 0.35}
           />
           {refillPercent > 0 ? (
             <Rect
-              x={`${showUsed ? Math.max(0, 100 - remaining - refillPercent) : 100 - Math.min(100 - remaining, refillPercent)}%`}
-              width={`${Math.min(100 - remaining, refillPercent)}%`}
-              height="100%"
+              x={
+                (size.width *
+                  (showUsed
+                    ? Math.max(0, 100 - remaining - refillPercent)
+                    : 100 - Math.min(100 - remaining, refillPercent))) /
+                100
+              }
+              width={(size.width * Math.min(100 - remaining, refillPercent)) / 100}
+              height={size.height}
               fill={`url(#${patternId})`}
             />
           ) : null}

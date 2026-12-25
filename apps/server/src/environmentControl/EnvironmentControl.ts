@@ -1,27 +1,20 @@
-// oxlint-disable effecttsgo/global-date, effecttsgo/global-timers, effecttsgo/crypto-random-uuid -- provider control crosses a Promise boundary, a box is probed twice a few seconds apart, and a rebuild mints its own request id.
 // oxlint-disable effecttsgo/node-builtin-import -- provider control resolves state in a Node filesystem boundary.
-import { isProvisionRetentionError } from "./retention.ts";
 import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { cloudBackupUri } from "@t3tools/contracts/cloudBackup";
 import {
-  cloudBackupUri,
   EnvironmentControlError,
-  ProviderInstanceId,
   ProvisionRequestId,
   readableProvisionProviders,
-  ThreadId,
   type ComputeState,
-  type EnvironmentId,
   type EnvironmentControlResult,
   type EnvironmentControlPresenceInput,
   type EnvironmentControlPresenceResult,
   type EnvironmentProvisionAttachInput,
   type EnvironmentProvisionAttachResult,
   type EnvironmentProvisionInput,
-  type ProvisionOperation,
-  type ProvisionOperationState,
-  type ProvisionResource,
   type EnvironmentProvisionResult,
   type EnvironmentProvisionDisposeInput,
   type EnvironmentProvisionDisposeResult,
@@ -46,22 +39,50 @@ import {
   type SavedEnvironmentAddress,
   type ProvisionProvider,
   type ProvisionedChat,
-  type ServerProvisionedSkills,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import type {
+  ProvisionOperation,
+  ProvisionOperationState,
+  ProvisionResource,
+} from "@t3tools/contracts/environmentProvisioning";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvisionedSkills } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import { ALL_TRAFFIC } from "e2b";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
-import { FetchHttpClient } from "effect/http";
-import { ALL_TRAFFIC } from "e2b";
+import * as ServerConfig from "../config.ts";
+import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { BoxUsageStore } from "../usage/boxUsage.ts";
+import { openBoxRpc } from "./BoxFleetClient.ts";
+import { makeE2bAllocationPorts } from "./E2bProvisionAllocation.ts";
+import { makeE2bProvisionRuntime, makeProvisionResolution } from "./E2bProvisionRuntime.ts";
+import {
+  makeModalBoxes,
+  makeModalRuntime,
+  type ModalBoxes,
+  type ModalCopySpec,
+} from "./ModalRuntime.ts";
+import { makeNamespaceMacRuntime } from "./NamespaceMacRuntime.ts";
+import {
+  makeNamespaceAccountSession,
+  makeNamespaceProvisionRuntime,
+} from "./NamespaceProvisionRuntime.ts";
+import { makeProvisionControl } from "./ProvisionControl.ts";
+import { boxMachine, listProvisionedEnvironments } from "./ProvisionDiscovery.ts";
 import { ProvisionOperationStore } from "./ProvisionOperationStore.ts";
-import { Provisioning, ProvisionProviderPorts, ProvisionProviderError } from "./Provisioning.ts";
 import {
   configuredRuntimeArtifact,
   currentMacTemplate,
@@ -75,42 +96,16 @@ import {
   withCurrentSetup,
 } from "./ProvisionPreparation.ts";
 import {
-  makeSpareClaims,
-  makeWarmBaseStore,
-  makeWarmBaseUpkeep,
-  selectSpare,
-  selectWarmTemplate,
-  settleSpare,
-  warmBasePolicy,
-} from "./warmBases.ts";
-import { boxMachine, listProvisionedEnvironments } from "./ProvisionDiscovery.ts";
-import { makeProvisionControl } from "./ProvisionControl.ts";
-import { deliverFirstTurn } from "./firstTurn.ts";
-import { makeNamespaceAllocationPorts } from "./namespaceAllocation.ts";
-import {
-  makeNamespaceAccountSession,
-  makeNamespaceProvisionRuntime,
-} from "./NamespaceProvisionRuntime.ts";
-import { makeNamespaceMacRuntime } from "./NamespaceMacRuntime.ts";
-import {
-  makeModalBoxes,
-  makeModalRuntime,
-  type ModalBoxes,
-  type ModalCopySpec,
-} from "./ModalRuntime.ts";
-import { makeE2bAllocationPorts } from "./E2bProvisionAllocation.ts";
-import { makeE2bProvisionRuntime, makeProvisionResolution } from "./E2bProvisionRuntime.ts";
-import { isE2bPlacementUnavailable, type E2bResumeRetry } from "./e2bResume.ts";
-import { provisionFailureMessage } from "./provisionFailure.ts";
-import { logProvisionPhases, type ProvisionPhase } from "./provisionTiming.ts";
-import * as Path from "effect/Path";
-import * as FileSystem from "effect/FileSystem";
-import { ServerSettingsService } from "../serverSettings.ts";
-import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
-import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
-import { readAccountLoad } from "./accountLoad.ts";
-import { readProvisionedSkills } from "./provisionedSkills.ts";
-import { refreshSkillBundle } from "./skillBundleSync.ts";
+  firstTurnOverdue,
+  createProvisionedLeaseRegistry,
+  decodeLegacyLeases,
+  keepsRemovedBox,
+  leaseAccounts,
+  restorableUntil,
+  type ProvisionedLease,
+  type ProvisionedLeaseRegistry,
+} from "./ProvisionedLeaseRegistry.ts";
+import { Provisioning, ProvisionProviderPorts, ProvisionProviderError } from "./Provisioning.ts";
 import {
   credentialVariables,
   ProvisionRefused,
@@ -118,13 +113,29 @@ import {
   resolveSwitchProfile,
   type ProvisioningProviderProfile,
 } from "./ProvisioningProviderProfile.ts";
+import { readAccountLoad } from "./accountLoad.ts";
 import {
   makeAccountRotation,
   sendAccountSwitch,
   type AccountSwitchPorts,
   type SwitchTarget,
 } from "./accountSwitch.ts";
-import * as ServerConfig from "../config.ts";
+import {
+  repositoryIsPrivate,
+  withinBudget,
+  workTarget,
+  type BoxBackupResult,
+} from "./boxBackup.ts";
+import type { BoxHealth } from "./boxHealth.ts";
+import {
+  continueChatOnBox,
+  decodeModelSelection as decodeRebuildModel,
+  sendChatMessage,
+  makeBoxRestore,
+  planRebuild,
+} from "./chatRebuild.ts";
+import { createCleanupSweep, type CleanupCandidate } from "./cloudCleanup.ts";
+import { tryCloudPromise } from "./cloudPromiseError.ts";
 import {
   readConfig,
   resolveControlConfigPath,
@@ -137,17 +148,8 @@ import {
   ProvisionedSandboxMissing,
   type CloudDriver,
 } from "./driver.ts";
-import {
-  firstTurnOverdue,
-  createProvisionedLeaseRegistry,
-  decodeLegacyLeases,
-  keepsRemovedBox,
-  leaseAccounts,
-  restorableUntil,
-  type ProvisionedLease,
-  type ProvisionedLeaseRegistry,
-} from "./ProvisionedLeaseRegistry.ts";
-import { NamespaceProxyManager, type NamespaceProxyLease } from "./namespaceProxy.ts";
+import { isE2bPlacementUnavailable, type E2bResumeRetry } from "./e2bResume.ts";
+import { deliverFirstTurn } from "./firstTurn.ts";
 import {
   observeLease,
   pullLeaseUsage,
@@ -156,27 +158,26 @@ import {
   wakeNeedsUpgrade,
   type LeaseObservation,
 } from "./leaseActivity.ts";
-import { makeWakeAhead } from "./wakeAhead.ts";
-import { createProvisionedChatStore, type ProvisionedChatStore } from "./provisionedChats.ts";
 import { runLeaseUpkeep } from "./leaseUpkeep.ts";
-import { tryCloudPromise } from "./cloudPromiseError.ts";
-import { createCleanupSweep, type CleanupCandidate } from "./cloudCleanup.ts";
-import type { BoxHealth } from "./boxHealth.ts";
-import { openBoxRpc } from "./BoxFleetClient.ts";
+import { makeNamespaceAllocationPorts } from "./namespaceAllocation.ts";
+import { NamespaceProxyManager, type NamespaceProxyLease } from "./namespaceProxy.ts";
+import { provisionFailureMessage } from "./provisionFailure.ts";
+import { logProvisionPhases, type ProvisionPhase } from "./provisionTiming.ts";
+import { createProvisionedChatStore, type ProvisionedChatStore } from "./provisionedChats.ts";
+import { readProvisionedSkills } from "./provisionedSkills.ts";
+// oxlint-disable effecttsgo/global-date, effecttsgo/global-timers, effecttsgo/crypto-random-uuid -- provider control crosses a Promise boundary, a box is probed twice a few seconds apart, and a rebuild mints its own request id.
+import { isProvisionRetentionError } from "./retention.ts";
+import { refreshSkillBundle } from "./skillBundleSync.ts";
+import { makeWakeAhead } from "./wakeAhead.ts";
 import {
-  continueChatOnBox,
-  decodeModelSelection as decodeRebuildModel,
-  sendChatMessage,
-  makeBoxRestore,
-  planRebuild,
-} from "./chatRebuild.ts";
-import {
-  repositoryIsPrivate,
-  withinBudget,
-  workTarget,
-  type BoxBackupResult,
-} from "./boxBackup.ts";
-import { BoxUsageStore } from "../usage/boxUsage.ts";
+  makeSpareClaims,
+  makeWarmBaseStore,
+  makeWarmBaseUpkeep,
+  selectSpare,
+  selectWarmTemplate,
+  settleSpare,
+  warmBasePolicy,
+} from "./warmBases.ts";
 
 const isProvisionRequestId = Schema.is(ProvisionRequestId);
 /** How long a lease whose proxy could not be reconnected waits before the gateway tries again. */

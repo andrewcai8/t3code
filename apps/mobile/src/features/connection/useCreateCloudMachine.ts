@@ -8,23 +8,24 @@ import {
   isOffDeviceReachablePairingUrl,
   provisionedGatewayPairingUrl,
 } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId, ProvisionProvider, ScopedProjectRef } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ProvisionProvider } from "@t3tools/contracts/environmentControl";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { mSource, msg } from "gt-react-native";
 import { useCallback, useRef, useState } from "react";
-
+import { connectBoxPairing } from "../../connection/box-onboarding";
 import { environmentCatalog } from "../../connection/catalog";
 import type { MessageResolver } from "../../i18n/messages";
-import { connectBoxPairing } from "../../connection/box-onboarding";
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { holdBoxDemand } from "../../state/box-demand";
 import { waitForEnvironmentProject } from "../../state/cloud-entities";
+import { hydrateProvisionStorage } from "../../state/provision-storage";
+import { provisionRequests, provisionedSandboxLeases } from "../../state/provision-stores";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { hydrateProvisionStorage } from "../../state/provision-storage";
-import { provisionRequests, provisionedSandboxLeases } from "../../state/provision-stores";
 import type { CloudMachineAccountOption } from "./cloudMachineOptions";
 
 export type CreateCloudMachineState =

@@ -1,5 +1,5 @@
 import { runsLocalAgents } from "@t3tools/client-runtime/cloud";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { CloudComputeControls } from "./CloudComputeControls";
 import { ProvisionedEnvironmentConnections } from "./ProvisionedEnvironmentConnections";

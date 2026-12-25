@@ -1,6 +1,5 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
-
 import { resolveHomeEnvironmentId } from "./home";
 
 const id = (value: string) => EnvironmentId.make(value);

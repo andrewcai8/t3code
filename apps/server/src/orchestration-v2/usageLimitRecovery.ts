@@ -1,9 +1,6 @@
-import {
-  CommandId,
-  DEFAULT_CONTINUATION_PROMPT,
-  MessageId,
-  type OrchestrationV2Command,
-} from "@t3tools/contracts";
+import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import { DEFAULT_CONTINUATION_PROMPT } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import type * as ProjectionStore from "./ProjectionStore.ts";
 

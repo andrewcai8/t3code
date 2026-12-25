@@ -1,13 +1,15 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { ResourceTelemetryProcess, ResourceTelemetrySnapshot } from "@t3tools/contracts";
+import type {
+  ResourceTelemetryProcess,
+  ResourceTelemetrySnapshot,
+} from "@t3tools/contracts/resourceTelemetry";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
-import * as References from "effect/References";
 import * as Ref from "effect/Ref";
+import * as References from "effect/References";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as ServerConfig from "../config.ts";
 import * as ProcessGroupMetrics from "./ProcessGroupMetrics.ts";
 import * as ResourceTelemetry from "./ResourceTelemetry.ts";

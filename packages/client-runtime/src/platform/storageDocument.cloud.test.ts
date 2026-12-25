@@ -1,7 +1,6 @@
-import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
-
 import * as TokenStore from "../authorization/tokenStore.ts";
 import {
   BearerConnectionCredential,

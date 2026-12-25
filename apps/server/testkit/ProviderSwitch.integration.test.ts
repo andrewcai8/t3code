@@ -1,22 +1,27 @@
-import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
-  type ChatAttachment,
   MessageId,
-  type ModelSelection,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurnTokenUsage,
   ProjectId,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   ThreadId,
   TurnItemId,
-  ProviderDriverKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurnTokenUsage,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -27,15 +32,11 @@ import {
   ClaudeBackgroundWorkBlocksQueryReplacementError,
   ClaudeProviderCapabilities,
 } from "../src/orchestration-v2/Adapters/ClaudeAdapter.ts";
-import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as EffectWorker from "../src/orchestration-v2/EffectWorker.ts";
+import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
-import { CLAUDE_MODEL_SELECTION } from "./fixtures/shared.ts";
 import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
-import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
-import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as EffectAcpErrors from "effect-acp/errors";
+import { CLAUDE_MODEL_SELECTION } from "./fixtures/shared.ts";
 
 const threadId = ThreadId.make("thread:provider-switch");
 const projectId = ProjectId.make("project:provider-switch");

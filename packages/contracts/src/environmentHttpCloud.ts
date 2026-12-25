@@ -27,8 +27,8 @@ import type {
   EnvironmentAuthenticatedAuth,
   EnvironmentInternalError,
   EnvironmentRequestInvalidError,
-  EnvironmentScopeRequiredError,
 } from "./environmentHttp.ts";
+import type { EnvironmentScopeRequiredError } from "./environmentConnectHttp.ts";
 import { OrchestrationV2ThreadLaunchInput } from "./orchestrationV2.ts";
 import { UsageSummary } from "./usage.ts";
 import { UsageHistoryInput, UsageImportInput, UsageImportResult } from "./usageHistory.ts";

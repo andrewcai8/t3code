@@ -1,5 +1,4 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
-
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import type { QueuedThreadMessage } from "./thread-outbox-model";
 

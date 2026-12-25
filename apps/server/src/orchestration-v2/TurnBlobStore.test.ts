@@ -1,17 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the test checks the digest against node:crypto.
 import * as NodeCrypto from "node:crypto";
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { NodeId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
-  NodeId,
   OrchestrationV2TurnItemJson,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-  TurnItemId,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -22,7 +18,6 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TurnBlobStore from "./TurnBlobStore.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";

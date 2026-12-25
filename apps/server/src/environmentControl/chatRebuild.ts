@@ -5,23 +5,20 @@
  *
  * @module chatRebuild
  */
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CloudBackupManifest } from "@t3tools/contracts/cloudBackup";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2ProviderSession } from "@t3tools/contracts/orchestrationV2";
 import {
-  CloudBackupManifest,
-  CommandId,
-  MessageId,
-  ModelSelection,
-  type OrchestrationV2ProviderSession,
   ProviderDriverKind,
-  ThreadId,
   defaultInstanceIdForDriver,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
 import { planCloudRestore, type CloudRestorePlan } from "@t3tools/shared/cloudRestore";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-
 import type { BoxRpc } from "./BoxFleetClient.ts";
 import { agentEnvironmentPython } from "./guestAgentEnvironment.ts";
 import type { RemotePreparationPort } from "./remotePreparation.ts";

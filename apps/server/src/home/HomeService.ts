@@ -1,10 +1,9 @@
 /**
  * @module HomeService
  */
+import { CommandId, type EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
   DEFAULT_HOME_SETTINGS,
-  type EnvironmentId,
   HOME_REPORT_MESSAGE_ID_PREFIX,
   HOME_THREAD_ID_PREFIX,
   type HomeEnableInput,
@@ -14,16 +13,13 @@ import {
   type HomeWatch,
   type HomeWatchEvent,
   type HomeWatchReport,
-  MessageId,
-  type ModelSelection,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/home";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
-
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ServerConfig from "../config.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";

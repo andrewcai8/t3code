@@ -1,11 +1,8 @@
-import { expect, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import {
-  type DiscoveredProvisionedEnvironment,
-  EnvironmentId,
-  type FleetForkRunInput,
-  ThreadId,
-} from "@t3tools/contracts";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DiscoveredProvisionedEnvironment } from "@t3tools/contracts/environmentControl";
+import type { FleetForkRunInput } from "@t3tools/contracts/home";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -15,7 +12,6 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ForkMachines from "./ForkMachines.ts";
 import * as WorkerForks from "./WorkerForks.ts";

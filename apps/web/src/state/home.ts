@@ -1,9 +1,9 @@
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import { createHomeEnvironmentAtoms } from "@t3tools/client-runtime/state/home";
-import type { EnvironmentId, ServerConfig, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
-
+import * as Atom from "effect/reactivity/Atom";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import type { HomeWorkspaceRoots } from "../lib/homeFolder";

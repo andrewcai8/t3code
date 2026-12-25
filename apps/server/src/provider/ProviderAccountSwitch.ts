@@ -5,19 +5,22 @@
  *
  * @module provider/ProviderAccountSwitch
  */
+import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
+import type {
+  GuestAccountSwitchInput,
+  GuestAccountSwitchResult,
+} from "@t3tools/contracts/environmentControl";
 import {
-  ClaudeSettings,
-  CodexSettings,
-  CommandId,
   defaultInstanceIdForDriver,
-  type GuestAccountSwitchInput,
-  type GuestAccountSwitchResult,
-  MessageId,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   ProviderDriverKind,
   type ProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import { ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -29,20 +32,16 @@ import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-
-import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { credentialVariables } from "../environmentControl/ProvisioningProviderProfile.ts";
-import { accountSwitchContinuation } from "../orchestration-v2/accountSwitchContinuation.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { accountSwitchContinuation } from "../orchestration-v2/accountSwitchContinuation.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import { resolveClaudeHomePath } from "./Drivers/ClaudeHome.ts";
 import { resolveCodexHomeLayout } from "./Drivers/CodexHomeLayout.ts";
-import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
-import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
+import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 
 export class ProviderAccountSwitchError extends Schema.TaggedError<ProviderAccountSwitchError>()(
   "ProviderAccountSwitchError",

@@ -1,6 +1,6 @@
-import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Schema from "effect/Schema";
-
 import type { ProvisionStorage } from "./storage.ts";
 
 export interface ProvisionedSandboxLease {

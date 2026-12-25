@@ -1,21 +1,20 @@
+import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DiscoveredProvisionedEnvironment,
-  EnvironmentId,
   type EnvironmentProvisionAttachResult,
-} from "@t3tools/contracts";
-import { describe, expect, it } from "@effect/vitest";
+} from "@t3tools/contracts/environmentControl";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-
 import { type BoxPairingPorts, pairBoxThroughHost, reachablePairingUrl } from "./boxPairing.ts";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
   BearerConnectionRegistration,
 } from "./catalog.ts";
-import type { PairingConnectionInput } from "./onboarding.ts";
 import { BearerConnectionTarget } from "./model.ts";
+import type { PairingConnectionInput } from "./onboarding.ts";
 
 const HOST_ID = EnvironmentId.make("host");
 const BOX_ID = EnvironmentId.make("box");

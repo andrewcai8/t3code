@@ -1,15 +1,14 @@
+import type { SessionGrantInput } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   DiscoveredProvisionedEnvironment,
-  EnvironmentId,
   EnvironmentProvisionAttachResult,
   ProvisionRequestId,
-  SessionGrantInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-
 import type { BearerConnectionRegistration } from "./catalog.ts";
 import { workspaceMissingError } from "./errors.ts";
 import {

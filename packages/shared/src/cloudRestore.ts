@@ -4,7 +4,7 @@
  *
  * @module cloudRestore
  */
-import type { CloudBackupManifest } from "@t3tools/contracts";
+import type { CloudBackupManifest } from "@t3tools/contracts/cloudBackup";
 
 /** `owner/name` of a GitHub remote URL, or null for any other host. */
 export function githubRepository(remoteUrl: string): string | null {

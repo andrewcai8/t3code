@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { CommandId, ThreadId } from "@t3tools/contracts";
+import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 
@@ -67,7 +67,7 @@ test(
       document.dispatchEvent(new Event("scenario-offline"));
       return null;
     });
-    await screen.getByRole("button", "Environment disconnected", { exact: true }).waitFor();
+    await screen.getByRole("button", "Retry now", { exact: true }).waitFor();
     await row.hover();
     await row.getByRole("button", "Settle thread", { exact: true }).tap();
     const pending = row.getByText("Pending", { exact: true });

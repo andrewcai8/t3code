@@ -1,20 +1,19 @@
-import {
-  type OrchestrationV2ServerCommand,
-  type OrchestrationV2AppThread,
-  ThreadId,
-  type ThreadMetadataMcpUpdateInput,
-} from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { ThreadId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ServerCommand,
+  OrchestrationV2AppThread,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadMetadataMcpUpdateInput } from "@t3tools/contracts/threadMetadataMcp";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { expect, it } from "vite-plus/test";
-
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
-import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 
 const threadId = ThreadId.make("thread:brief-status");
 const scope: McpInvocationScope = {

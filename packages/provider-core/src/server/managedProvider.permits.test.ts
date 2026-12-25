@@ -1,20 +1,16 @@
 import { describe, it, assert } from "@effect/vitest";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
-
-import { makeManagedServerProvider } from "./managedProvider.ts";
+import * as TestClock from "effect/testing/TestClock";
 import * as ProviderHost from "./ProviderHost.ts";
+import { makeManagedServerProvider } from "./managedProvider.ts";
 import { ProviderCheckPermits } from "./providerCheckPermits.ts";
 
 const snapshot = (status: ServerProvider["status"]): ServerProvider => ({

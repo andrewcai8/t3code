@@ -1,14 +1,12 @@
 import { PROVISIONED_ENVIRONMENT_GATEWAY_PREFIX } from "@t3tools/shared/remote";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import {
-  HttpClient,
-  HttpClientRequest,
-  HttpMethod,
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerResponse,
-} from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpMethod from "effect/http/HttpMethod";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { proxyWebSocket } from "../httpWebSocketProxy.ts";
 import * as EnvironmentControl from "./EnvironmentControl.ts";
 

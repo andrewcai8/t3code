@@ -2,13 +2,13 @@ import {
   mcpServerVariableRecord,
   type McpServerTransport,
   type ResolvedMcpServer,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/agentTools";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   type McpProviderSessionConfig,
   withAgentDeviceEnvironment,
 } from "@t3tools/provider-core/server/mcpSession";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveSpawnCommand, SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -27,10 +27,14 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
-import { McpClient, McpClientError, McpProtocol, McpSchema } from "effect/ai";
-import { FetchHttpClient, HttpClient } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-
+import * as McpClient from "effect/ai/McpClient";
+import * as McpClientError from "effect/ai/McpClientError";
+import * as McpProtocol from "effect/ai/McpProtocol";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import packageJson from "../../package.json" with { type: "json" };
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";

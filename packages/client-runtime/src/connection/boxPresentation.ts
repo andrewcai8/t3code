@@ -1,7 +1,5 @@
-import type { CloudMachineKind, CloudMachineState } from "@t3tools/contracts";
-import { mSource, msg } from "gt-i18n";
-import type { M } from "gt-i18n";
-
+import type { CloudMachineKind, CloudMachineState } from "@t3tools/contracts/environmentControl";
+import { mSource, msg, type M } from "gt-i18n";
 import { cloudProviderVendor } from "../cloud/provisioning.ts";
 import { workspaceMissingError } from "./boxErrors.ts";
 import { type ConnectionTarget, connectionBox } from "./model.ts";

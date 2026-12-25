@@ -1,16 +1,14 @@
+import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProvisionedChat } from "@t3tools/contracts/environmentControl";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import {
-  EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
-  type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadShell,
-  ProjectId,
-  type ProvisionedChat,
-  ThreadId,
-  type ThreadPullRequestLink,
-} from "@t3tools/contracts";
-import { describe, expect, it } from "@effect/vitest";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -21,7 +19,6 @@ import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
-
 import type { HostChat } from "../connection/hostBoxSync.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -34,12 +31,12 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import * as RpcSession from "../rpc/session.ts";
-import { v2Project, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   EMPTY_SHELL_STATE,
   type EnvironmentShellState,
   makeEnvironmentShellState,
 } from "./environmentShells.ts";
+import { v2Project, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { followHostChat } from "./shellHostChat.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 

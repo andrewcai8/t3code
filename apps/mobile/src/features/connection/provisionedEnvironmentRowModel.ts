@@ -3,7 +3,7 @@ import {
   describeCloudCleanup,
   describeRestorable,
 } from "@t3tools/client-runtime/cloud";
-import type { DiscoveredProvisionedEnvironment } from "@t3tools/contracts";
+import type { DiscoveredProvisionedEnvironment } from "@t3tools/contracts/environmentControl";
 
 /** What a row is doing on the user's behalf. */
 export type ProvisionedRowAction =

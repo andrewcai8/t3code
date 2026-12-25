@@ -1,6 +1,6 @@
-import type { EnvironmentId, OrchestrationV2ThreadShell } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
-
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import * as Atom from "effect/reactivity/Atom";
 import type { ProvisionedBox } from "../cloud/provisioning.ts";
 import { isUnpairedBox } from "../connection/catalog.ts";
 import { connectionBox } from "../connection/model.ts";

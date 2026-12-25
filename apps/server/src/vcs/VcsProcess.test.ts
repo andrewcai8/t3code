@@ -1,11 +1,11 @@
-import { serverGitConfigEnv } from "./gitConfigEnv.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
+import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -14,12 +14,11 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
-import { ChildProcessSpawner } from "effect/process";
-
-import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import { serverGitConfigEnv } from "./gitConfigEnv.ts";
 
 const encodeExitError = Schema.encodeEffect(Schema.fromJsonString(VcsProcessExitError));
 
@@ -161,16 +160,18 @@ describe("VcsProcess.run", () => {
 
   it("appends server Git config after inherited entries and updates every count spelling", () => {
     expect(serverGitConfigEnv({ GIT_CONFIG_COUNT: "1", Git_Config_Count: "1" }, "win32")).toEqual({
-      GIT_CONFIG_COUNT: "5",
-      Git_Config_Count: "5",
+      GIT_CONFIG_COUNT: "6",
+      Git_Config_Count: "6",
       GIT_CONFIG_KEY_1: "safe.bareRepository",
       GIT_CONFIG_VALUE_1: "explicit",
       GIT_CONFIG_KEY_2: "maintenance.auto",
       GIT_CONFIG_VALUE_2: "false",
       GIT_CONFIG_KEY_3: "gc.auto",
       GIT_CONFIG_VALUE_3: "0",
-      GIT_CONFIG_KEY_4: "core.fsmonitor",
-      GIT_CONFIG_VALUE_4: "false",
+      GIT_CONFIG_KEY_4: "fetch.hideRefs",
+      GIT_CONFIG_VALUE_4: "worktrees",
+      GIT_CONFIG_KEY_5: "core.fsmonitor",
+      GIT_CONFIG_VALUE_5: "false",
     });
     expect(serverGitConfigEnv({ GIT_CONFIG_COUNT: "x" }, "linux")).toEqual({});
   });

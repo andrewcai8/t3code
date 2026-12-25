@@ -8,31 +8,33 @@
 import {
   CommandId,
   type EnvironmentId,
+  MessageId,
+  type ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type FleetActor,
   type FleetInput,
   type FleetInvokeInput,
   type FleetOperation,
   type FleetResult,
   isHomeLaunchedThreadId,
-  ProviderRequestKind,
-  MessageId,
-  type ProjectId,
-  type OrchestrationV2Command,
-  type OrchestrationV2ThreadShell,
-  OrchestratorMcpFailure,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/home";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
-import { defaultLaunchBase } from "../mcp/launchWorkspace.ts";
-import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as Clock from "effect/Clock";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   listItemFromShell,
   providerCapabilities,
@@ -40,10 +42,9 @@ import {
   threadManagementFailure,
   threadSettlement,
 } from "../mcp/OrchestratorMcpService.ts";
-import { normalizeAnswerKeys } from "../mcp/normalizeAnswerKeys.ts";
 import { resultFromThread } from "../mcp/ThreadMetadataMcpService.ts";
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { FleetService } from "./FleetServiceTag.ts";
+import { defaultLaunchBase } from "../mcp/launchWorkspace.ts";
+import { normalizeAnswerKeys } from "../mcp/normalizeAnswerKeys.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -52,6 +53,8 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { FleetService } from "./FleetServiceTag.ts";
 
 const DEFAULT_LIST_LIMIT = 50;
 

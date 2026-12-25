@@ -1,7 +1,6 @@
-import { DiscoveredProvisionedEnvironment } from "@t3tools/contracts";
+import { DiscoveredProvisionedEnvironment } from "@t3tools/contracts/environmentControl";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
-
 import { presentProvisionedEnvironment } from "./provisionedEnvironmentRowModel";
 
 const decodeMachine = Schema.decodeUnknownSync(DiscoveredProvisionedEnvironment);

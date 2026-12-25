@@ -6,7 +6,9 @@ import {
   threadRuntimeIsActive,
 } from "@t3tools/client-runtime/state/models";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { type EnvironmentId, isHomeThreadId, isListedThreadLineage } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { isHomeThreadId } from "@t3tools/contracts/home";
+import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import {
   isFresherPullRequest,
   threadNeedsYou,

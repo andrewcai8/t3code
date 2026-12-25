@@ -5,11 +5,12 @@
  * Flags: --dry-run, --reopen, --cut-host-mid-wake, --second-client, --lease <id> (see parseArgs).
  * Tokens and pairing URLs never reach stdout or the report; the box is disposed on every path.
  */
-import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import { TokenStore, bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
+import { provisionedBox } from "@t3tools/client-runtime/cloud";
 import {
   Connection,
   ConnectionBlockedError,
@@ -30,6 +31,7 @@ import {
   deriveWsBaseUrl,
   fetchRemoteEnvironmentDescriptor,
 } from "@t3tools/client-runtime/environment";
+import { startThreadTurn } from "@t3tools/client-runtime/operations";
 import {
   ClientCapabilities,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
@@ -50,23 +52,20 @@ import {
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import { request, subscribe } from "@t3tools/client-runtime/rpc";
 import * as RpcHttp from "@t3tools/client-runtime/rpc";
-import { provisionedBox } from "@t3tools/client-runtime/cloud";
-import { startThreadTurn } from "@t3tools/client-runtime/operations";
+import { type EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
-  MessageId,
-  ORCHESTRATION_V2_WS_METHODS,
-  type OrchestrationV2ShellSnapshot,
   type ProvisionedEnvironment,
   ProvisionRequestId,
-  ThreadId,
-  WS_METHODS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2ShellSnapshot,
+} from "@t3tools/contracts/orchestrationV2";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -83,8 +82,9 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { Command, Flag } from "effect/cli";
-
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import { advanceTurn, initialProgress } from "./turnProgress.ts";
 
 const MANAGER_CONNECT_TIMEOUT = "1 minute";

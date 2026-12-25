@@ -1,6 +1,6 @@
 import { newChatProject, type NewChatEnvironmentState } from "@t3tools/client-runtime/cloud";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 
 /**
  * A project picker entry's target, placed like a new chat when the picker knows the environments'

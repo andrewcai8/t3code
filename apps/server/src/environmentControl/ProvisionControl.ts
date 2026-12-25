@@ -1,6 +1,5 @@
 import {
   EnvironmentControlError,
-  ProvisionRequestConflict,
   ProvisionRequestId,
   type EnvironmentProvisionAttachInput,
   type EnvironmentProvisionAttachResult,
@@ -13,25 +12,21 @@ import {
   type EnvironmentProvisionUpgradeInput,
   type EnvironmentProvisionUpgradeResult,
   type ProvisionFirstTurn,
-  type ProvisionOperation,
   type ProvisionProvider,
+} from "@t3tools/contracts/environmentControl";
+import {
+  ProvisionRequestConflict,
+  type ProvisionOperation,
   provisionSandboxId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentProvisioning";
 import * as DateTime from "effect/DateTime";
-import { isProvisionRetentionError, retentionExpired } from "./retention.ts";
-import { isE2bPlacementUnavailable } from "./e2bResume.ts";
-import * as Effect from "effect/Effect";
 import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { ProvisionRefused } from "./ProvisioningProviderProfile.ts";
-
-const isProvisionRefused = Schema.is(ProvisionRefused);
 import type { ProvisionOperationStore } from "./ProvisionOperationStore.ts";
-import type { Provisioning, ProvisionProviderPorts } from "./Provisioning.ts";
-import type { ProvisionRuntimeArtifact } from "./config.ts";
 import type { ProvisionPreparationManifest } from "./ProvisionPreparation.ts";
 import {
   firstTurnOverdue,
@@ -39,14 +34,21 @@ import {
   type ProvisionedLeaseRegistry,
   type RemoteAccess,
 } from "./ProvisionedLeaseRegistry.ts";
-import type { NamespaceProxyLease } from "./namespaceProxy.ts";
+import type { Provisioning, ProvisionProviderPorts } from "./Provisioning.ts";
+import { ProvisionRefused } from "./ProvisioningProviderProfile.ts";
+import type { ProvisionRuntimeArtifact } from "./config.ts";
+import { isE2bPlacementUnavailable } from "./e2bResume.ts";
 import type { FirstTurnDelivery } from "./firstTurn.ts";
+import type { NamespaceProxyLease } from "./namespaceProxy.ts";
 import {
   logProvisionPhases,
   timeProvisionPhase,
   type ProvisionPhase,
   type RecordProvisionPhase,
 } from "./provisionTiming.ts";
+import { isProvisionRetentionError, retentionExpired } from "./retention.ts";
+
+const isProvisionRefused = Schema.is(ProvisionRefused);
 
 export interface ProvisionControlPorts {
   readonly freeze: (input: EnvironmentProvisionInput) => Promise<ProvisionPreparationManifest>;

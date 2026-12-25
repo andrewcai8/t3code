@@ -3,9 +3,8 @@ import {
   createAtomCommandScheduler,
   createRuntimeCommand,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
-
 import { connectionAtomRuntime } from "./runtime";
 
 /** Pairs a cloud box this phone started, saving it as its host's box rather than a user machine. */

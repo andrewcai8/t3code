@@ -9,48 +9,49 @@ import {
   nextDraftEnvironment,
   type ProvisionedSandboxLease,
 } from "@t3tools/client-runtime/cloud";
+import {
+  removeInlineContextReference,
+  stripInlineContextReferences,
+} from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { connectionBox } from "@t3tools/client-runtime/connection";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
-  cloneRepository,
-  EnvironmentId,
-  MessageId,
-  type ModelSelection,
-  type PreviewAnnotationPayload,
-  type ProviderDriverKind,
-  type ProviderInteractionMode,
-  type ProvisionChat,
-  type RuntimeMode,
-  type ScopedProjectRef,
-  type ScopedThreadRef,
-  type ServerConfig,
-  type ServerProvider,
-  type ThreadContextRecord,
-  type ThreadId,
-} from "@t3tools/contracts";
-import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
-import { applyClaudePromptEffortPrefix, resolvePromptInjectedEffort } from "@t3tools/shared/model";
+  deriveLogicalProjectKeyFromSettings,
+  type ProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { EnvironmentId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadContextRecord } from "@t3tools/contracts/composerContext";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ProvisionChat } from "@t3tools/contracts/environmentControl";
+import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { cloneRepository } from "@t3tools/contracts/repositoryClone";
+import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
 import { truncate } from "@t3tools/shared/String";
-import { AsyncResult } from "effect/reactivity";
+import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import { applyClaudePromptEffortPrefix, resolvePromptInjectedEffort } from "@t3tools/shared/model";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { SendIcon } from "lucide-react";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
-
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
+import {
+  cloneComposerImageForRetry,
+  collectUserMessageBlobPreviewUrls,
+} from "../components/ChatView.logic";
+import type { CloudBaseBranch, CloudRunOn } from "../components/CloudRunOn";
 import type { ChatComposerHandle } from "../components/chat/ChatComposer";
 import type { ComposerBannerStackItem } from "../components/chat/ComposerBannerStack";
 import {
   type CloudEnvironmentSetupSnapshot,
   EnvironmentSetupFooter,
 } from "../components/chat/EnvironmentSetupCard";
-import type { CloudBaseBranch, CloudRunOn } from "../components/CloudRunOn";
-import {
-  cloneComposerImageForRetry,
-  collectUserMessageBlobPreviewUrls,
-} from "../components/ChatView.logic";
 import { Button } from "../components/ui/button";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { collapseExpandedComposerCursor, type ComposerSubmissionIntent } from "../composer-logic";
@@ -63,27 +64,17 @@ import {
 import { environmentCatalog } from "../connection/catalog";
 import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import { buildMessageContext, terminalContextReference } from "../lib/composerContextRecords";
-import {
-  removeInlineContextReference,
-  stripInlineContextReferences,
-} from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import type { TerminalContextDraft } from "../lib/terminalContext";
 import { newMessageId } from "../lib/utils";
-import {
-  deriveLogicalProjectKeyFromSettings,
-  type ProjectGroupingSettings,
-} from "@t3tools/client-runtime/state/project-grouping";
+import type { ProviderInstanceEntry } from "../providerInstances";
 import { getProviderModelCapabilities } from "../providerModels";
-import { type ProviderInstanceEntry } from "../providerInstances";
 import type { ReviewCommentContext } from "../reviewCommentContext";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { type EnvironmentPresentation, useEnvironment } from "../state/environments";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 import type { ChatMessage } from "../types";
-import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import { useBoxDemand } from "./CloudBoxes";
-import { cloudProviderEntries } from "./cloudProviderEntries";
 import {
   buildCloudHandoff,
   cloudCloneSource,
@@ -93,6 +84,7 @@ import {
   pendingCloudSendPreview,
 } from "./cloudChat.logic";
 import { refreshProvisionedEnvironments } from "./cloudHosts";
+import { cloudProviderEntries } from "./cloudProviderEntries";
 import { cloudSends } from "./cloudSends";
 import {
   patchDraftPendingEnvironmentSend,

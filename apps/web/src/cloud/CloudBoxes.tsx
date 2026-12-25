@@ -1,9 +1,8 @@
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { createRunningBoxDemandAtom } from "@t3tools/client-runtime/state/boxDemand";
-import type { EnvironmentId } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as Atom from "effect/reactivity/Atom";
 import { useEffect } from "react";
-
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "../state/server";

@@ -1,4 +1,3 @@
-import { ProvisionRetentionError } from "./retention.ts";
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- these tests execute the uploaded Python files, SDK HTTP requests and loopback proxy probes locally, and broker tokens expire against the guest wall clock.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
@@ -7,23 +6,23 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
-import { ProvisionOperation, ProvisionResource } from "@t3tools/contracts";
+import { ProvisionOperation, ProvisionResource } from "@t3tools/contracts/environmentProvisioning";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-
 import {
   makeNamespaceAccountSession,
   makeNamespaceProvisionRuntime,
   mintNamespacePairing,
   namespacePythonPort,
 } from "./NamespaceProvisionRuntime.ts";
-import { git, localPort } from "./guestTestFixture.ts";
-import { prepareRemoteHost } from "./remotePreparation.ts";
-import { NamespaceProxyManager } from "./namespaceProxy.ts";
-import { namespaceMacImage } from "./namespaceAllocation.ts";
 import { ProvisionPreparationManifest, provisionDigest } from "./ProvisionPreparation.ts";
+import { git, localPort } from "./guestTestFixture.ts";
+import { namespaceMacImage } from "./namespaceAllocation.ts";
+import { NamespaceProxyManager } from "./namespaceProxy.ts";
+import { prepareRemoteHost } from "./remotePreparation.ts";
+import { ProvisionRetentionError } from "./retention.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));

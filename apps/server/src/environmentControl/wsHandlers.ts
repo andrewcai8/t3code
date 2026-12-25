@@ -1,7 +1,7 @@
-import { type EnvironmentControlRpcs, WS_METHODS } from "@t3tools/contracts";
+import type { EnvironmentControlRpcs } from "@t3tools/contracts/environmentControlRpc";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
-
 import type { EnvironmentControl } from "./EnvironmentControl.ts";
 
 /** What `server.getConfig` tells clients about this host's cloud machines. */

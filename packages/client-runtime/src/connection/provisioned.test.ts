@@ -1,8 +1,8 @@
-import { DiscoveredProvisionedEnvironment, EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { DiscoveredProvisionedEnvironment } from "@t3tools/contracts/environmentControl";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-
 import { BearerConnectionProfile, type ConnectionCatalogEntry, holdsPairing } from "./catalog.ts";
 import { BearerConnectionTarget } from "./model.ts";
 import {

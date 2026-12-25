@@ -1,29 +1,30 @@
 import { APP_DISPLAY_NAME } from "~/branding";
 import { useBroadcastModeEnabled } from "~/hooks/useBroadcastMode";
 import {
-  GUEST_ACTION_ROUTE,
-  guestSharePermission,
-  formatGuestAttributedMessage,
-  type GuestSharePermission,
+  GuestMessageId,
+  type GuestShareId,
+  type RunId,
+  type RuntimeRequestId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   GUEST_HISTORY_ROUTE,
   GUEST_NAME_MAX_LENGTH,
   GUEST_ROUTE_PREFIX,
   GUEST_SHARE_PARAM,
-  GuestMessageId,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  type GuestAction,
-  type GuestActionRequest,
-  type GuestShareId,
-  type ProviderApprovalDecision,
-  type RunId,
-  type RuntimeRequestId,
   type GuestRedeemRequest,
-  type GuestShareView,
-  OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadProjection,
   type ThreadGuestMessage,
   type ThreadGuestMessageStatus,
-} from "@t3tools/contracts";
+  GUEST_ACTION_ROUTE,
+  guestSharePermission,
+  formatGuestAttributedMessage,
+  type GuestSharePermission,
+} from "@t3tools/contracts/guestShare";
+import type { GuestShareView, GuestActionRequest } from "@t3tools/contracts/guestStream";
+import {
+  OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadProjection,
+  type GuestAction,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -40,22 +41,22 @@ import {
   nextEarlierHistoryContinuationBudget,
 } from "@t3tools/client-runtime/state/thread-history-merge";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
-import { ArrowUpIcon, PaperclipIcon, SquareIcon, XIcon } from "lucide-react";
+import { ArrowUpIcon, PaperclipIcon, XIcon, SquareIcon } from "lucide-react";
 import {
-  lazy,
-  Suspense,
   useEffect,
   useReducer,
   useRef,
   useState,
-  type ReactNode,
   type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
+  lazy,
+  Suspense,
+  type ReactNode,
 } from "react";
 import { getMessages, msg, T, useGT, useMessages, type Msg } from "gt-react";
-
 import type { ToolCallDiffTarget } from "~/diffPanelStore";
+
 import { useDeadlinePassed } from "~/hooks/useDeadline";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -96,6 +97,8 @@ import {
 } from "./guestStream.logic";
 import { useGuestSkillMenu } from "./useGuestSkillMenu";
 import { guestTurnItemSource } from "./guestTurnItemSource";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 
 const GuestDiff = lazy(() => import("./GuestDiff"));
 
@@ -417,10 +420,10 @@ function GuestSession({ shareId }: { readonly shareId: string }) {
 
 function Notice({ title, detail }: { readonly title: string; readonly detail?: string }) {
   return (
-    <div className="m-auto flex max-w-sm flex-col gap-1 p-6 text-center">
+    <main className="m-auto flex max-w-sm flex-col gap-1 p-6 text-center">
       <p className="text-sm font-medium">{title}</p>
       {detail ? <p className="text-xs text-muted-foreground">{detail}</p> : null}
-    </div>
+    </main>
   );
 }
 
@@ -446,34 +449,35 @@ function NameForm({
     else setError(failure);
   };
   return (
-    <form className="m-auto flex w-full max-w-xs flex-col gap-3 p-6" onSubmit={submit}>
-      <h1 className="text-base font-medium">
-        <T>Join a shared thread</T>
-      </h1>
-      <label className="flex flex-col gap-1.5 text-sm" htmlFor="guest-name">
-        {gt`Your name`}
-        <Input
-          id="guest-name"
-          autoFocus
-          autoComplete="name"
-          dir="auto"
-          maxLength={GUEST_NAME_MAX_LENGTH}
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-        />
-      </label>
-      {error !== null ? (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
+    <main className="m-auto w-full max-w-xs">
+      <form className="flex flex-col gap-3 p-6" onSubmit={submit}>
+        <h1 className="text-base font-medium">
+          <T>Join a shared thread</T>
+        </h1>
+        <label className="flex flex-col gap-1.5 text-sm" htmlFor="guest-name">
+          {gt`Your name`}
+          <Input
+            id="guest-name"
+            autoFocus
+            autoComplete="name"
+            maxLength={GUEST_NAME_MAX_LENGTH}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </label>
+        {error !== null ? (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
+        <Button type="submit" disabled={submitting || name.trim() === ""}>
+          <T context="verb, join a shared thread">Join</T>
+        </Button>
+        <p className="text-xs text-muted-foreground">
+          <T>The owner sees your name when you join.</T>
         </p>
-      ) : null}
-      <Button type="submit" disabled={submitting || name.trim() === ""}>
-        <T context="verb, join a shared thread">Join</T>
-      </Button>
-      <p className="text-xs text-muted-foreground">
-        <T>The owner sees your name when you join.</T>
-      </p>
-    </form>
+      </form>
+    </main>
   );
 }
 
@@ -548,81 +552,83 @@ function GuestThread({
         ) : null}
         {expiresAt !== null ? <ExpiryLabel expiresAt={expiresAt} /> : null}
       </header>
-      <HostImageUrlContext value={hostImageUrl}>
-        <ReadOnlyThreadTimeline
-          // No ":" so the timeline finds no environment thread behind the key.
-          threadKey={`guest-${shareId}`}
-          projection={projection}
-          historyControls={historyControls}
-          turnItemSource={turnItemSource}
-          attachmentUrls={attachmentUrls}
-          onImageExpand={openExpandedImage}
-          onFileOpen={openFile}
-          renderHtmlRender={renderHtmlRender}
-          {...(isFull
-            ? {
-                pendingApprovals: approvals,
-                respondingRequestIds,
-                canOperateThread: true,
-                onRespondToApproval: respondToApproval,
-                onOpenToolDiff: setDiff,
-                awaitingUser: approvals.length > 0 ? "approval" : prompt ? "input" : null,
-                awaitingRequestId: approvals[0]?.requestId ?? prompt?.requestId ?? null,
-              }
-            : {})}
-          renderFooter={(items) => {
-            if (isFull || permission === "view") return null;
-            const unplaced = unplacedGuestMessages(messages, items, awaitingRowIds);
-            return unplaced.length === 0 ? null : (
-              <ol className="chat-content-lane flex flex-col gap-4 pb-4">
-                {unplaced.map((message) => (
-                  <li key={message.id}>
-                    <UnplacedGuestMessage shareId={shareId} message={message} />
-                  </li>
-                ))}
-              </ol>
-            );
-          }}
-        >
-          {({ scrollToEnd, activeRunId }) =>
-            permission === "view" ? null : (
-              <div className={cn(LANE, "shrink-0 pb-4")}>
-                {isFull ? (
-                  <GuestQueuedRuns
-                    projection={projection}
-                    shareId={shareId}
-                    activeRunId={activeRunId}
-                    onAction={onAction}
-                  />
-                ) : null}
-                {actionError !== null ? (
-                  <p role="alert" className="mb-2 text-xs text-destructive">
-                    {actionError}
-                  </p>
-                ) : null}
-                <GuestComposer
-                  permission={permission}
-                  view={view}
-                  thread={projection.thread}
-                  activeRunId={isFull ? activeRunId : null}
-                  onAction={onAction}
-                  onSent={scrollToEnd}
-                >
-                  {prompt ? (
-                    <GuestQuestion
-                      key={prompt.requestId}
-                      threadId={projection.thread.id}
-                      prompt={prompt}
-                      respondingRequestIds={respondingRequestIds}
+      <main className="flex min-h-0 flex-1 flex-col">
+        <HostImageUrlContext value={hostImageUrl}>
+          <ReadOnlyThreadTimeline
+            // No ":" so the timeline finds no environment thread behind the key.
+            threadKey={`guest-${shareId}`}
+            projection={projection}
+            historyControls={historyControls}
+            turnItemSource={turnItemSource}
+            attachmentUrls={attachmentUrls}
+            onImageExpand={openExpandedImage}
+            onFileOpen={openFile}
+            renderHtmlRender={renderHtmlRender}
+            {...(isFull
+              ? {
+                  pendingApprovals: approvals,
+                  respondingRequestIds,
+                  canOperateThread: true,
+                  onRespondToApproval: respondToApproval,
+                  onOpenToolDiff: setDiff,
+                  awaitingUser: approvals.length > 0 ? "approval" : prompt ? "input" : null,
+                  awaitingRequestId: approvals[0]?.requestId ?? prompt?.requestId ?? null,
+                }
+              : {})}
+            renderFooter={(items) => {
+              if (isFull || permission === "view") return null;
+              const unplaced = unplacedGuestMessages(messages, items, awaitingRowIds);
+              return unplaced.length === 0 ? null : (
+                <ol className="chat-content-lane flex flex-col gap-4 pb-4">
+                  {unplaced.map((message) => (
+                    <li key={message.id}>
+                      <UnplacedGuestMessage shareId={shareId} message={message} />
+                    </li>
+                  ))}
+                </ol>
+              );
+            }}
+          >
+            {({ scrollToEnd, activeRunId }) =>
+              permission === "view" ? null : (
+                <div className={cn(LANE, "shrink-0 pb-4")}>
+                  {isFull ? (
+                    <GuestQueuedRuns
+                      projection={projection}
+                      shareId={shareId}
+                      activeRunId={activeRunId}
                       onAction={onAction}
                     />
                   ) : null}
-                </GuestComposer>
-              </div>
-            )
-          }
-        </ReadOnlyThreadTimeline>
-      </HostImageUrlContext>
+                  {actionError !== null ? (
+                    <p role="alert" className="mb-2 text-xs text-destructive">
+                      {actionError}
+                    </p>
+                  ) : null}
+                  <GuestComposer
+                    permission={permission}
+                    view={view}
+                    thread={projection.thread}
+                    activeRunId={isFull ? activeRunId : null}
+                    onAction={onAction}
+                    onSent={scrollToEnd}
+                  >
+                    {prompt ? (
+                      <GuestQuestion
+                        key={prompt.requestId}
+                        threadId={projection.thread.id}
+                        prompt={prompt}
+                        respondingRequestIds={respondingRequestIds}
+                        onAction={onAction}
+                      />
+                    ) : null}
+                  </GuestComposer>
+                </div>
+              )
+            }
+          </ReadOnlyThreadTimeline>
+        </HostImageUrlContext>
+      </main>
       {isFull && diff !== null ? (
         <Dialog
           open

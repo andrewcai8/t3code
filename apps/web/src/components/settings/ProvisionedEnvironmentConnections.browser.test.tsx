@@ -1,9 +1,8 @@
+import { DiscoveredProvisionedEnvironment } from "@t3tools/contracts/environmentControl";
+import * as Schema from "effect/Schema";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { DiscoveredProvisionedEnvironment } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
-import { AsyncResult } from "effect/reactivity";
-
 import { act, render } from "../../../test/render";
 import { ProvisionedEnvironmentConnections } from "./ProvisionedEnvironmentConnections";
 

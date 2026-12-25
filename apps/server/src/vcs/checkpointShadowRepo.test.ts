@@ -1,8 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { VcsCheckpointStorageError, VcsProcessExitError } from "@t3tools/contracts";
-import * as Digest from "effect/crypto/Digest";
+import { VcsCheckpointStorageError, VcsProcessExitError } from "@t3tools/contracts/vcs";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -13,13 +13,12 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
-
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Digest from "effect/crypto/Digest";
 import * as ServerConfig from "../config.ts";
-import * as CheckpointShadowRepo from "./checkpointShadowRepo.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import * as CheckpointShadowRepo from "./checkpointShadowRepo.ts";
 
 const layer = GitVcsDriver.layerVcs.pipe(
   Layer.provideMerge(

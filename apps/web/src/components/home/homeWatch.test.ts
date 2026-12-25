@@ -1,7 +1,7 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { EnvironmentId, type HomeSettings, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { HomeSettings } from "@t3tools/contracts/home";
 import { describe, expect, it } from "vite-plus/test";
-
 import { diffWatchedThreads, homeWatchKey, type WatchedThreadState } from "./homeWatch";
 
 const studio = EnvironmentId.make("studio");

@@ -7,8 +7,9 @@ import {
 } from "@t3tools/client-runtime/cloud";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { cloneRepository, type EnvironmentId, type ServerConfig } from "@t3tools/contracts";
-
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { cloneRepository } from "@t3tools/contracts/repositoryClone";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import type { HomeProjectScope } from "../home/homeThreadList";
 import { getProjectScopeSelectionTarget } from "./new-task-project-selection";
 

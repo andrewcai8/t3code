@@ -1,44 +1,40 @@
 import {
+  CommandId,
+  GuestMessageId,
+  GuestShareId,
+  ThreadId,
+  TurnItemId,
+  MessageId,
+  type ProjectId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type ChatAttachment,
   ChatAttachmentId,
-  CommandId,
-  type GuestActionRequest,
-  formatGuestAttributedMessage,
-  guestSharePermission,
-  type GuestSharePermission,
-  GuestMessageId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+} from "@t3tools/contracts/chatAttachment";
+import {
   GuestShareCreateError,
   type GuestShareCreateInput,
   type GuestShareCreateResult,
-  GuestShareId,
   type GuestRedeemRequest,
-  type GuestSkills,
-  type GuestStreamEvent,
   type GuestSubmitRequest,
+  formatGuestAttributedMessage,
+  guestSharePermission,
+  type GuestSharePermission,
+  type GuestSkills,
   isGuestShareExpired,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2CommandOutputFrame,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2GetTurnItemResult,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadStreamItem,
-  type OrchestrationV2TurnItem,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  type ProjectId,
   type ThreadGuestShare,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
-import { applyThreadToolOverrides, isSkillDisabled } from "@t3tools/shared/agentTools";
-import {
-  dedupeProviderSkillsByName,
-  isProviderSkillUserInvocable,
-  resolveProviderSkillsForCwd,
-} from "@t3tools/shared/inlineSkills";
-import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@t3tools/contracts/guestShare";
+import type { GuestStreamEvent, GuestActionRequest } from "@t3tools/contracts/guestStream";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2CommandOutputFrame,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2GetTurnItemResult,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -86,6 +82,7 @@ import {
 import {
   compactHistoryPageForWire,
   compactThreadStreamItemForWire,
+  isToolOutputExpired,
   makeLiveBodyDeduper,
   projectThreadProjectionForWire,
   projectTurnItemForDetail,
@@ -105,6 +102,15 @@ import {
   matchesImageSignature,
   repliesShowImage,
 } from "./guestAttachments.ts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { applyThreadToolOverrides, isSkillDisabled } from "@t3tools/shared/agentTools";
+import {
+  dedupeProviderSkillsByName,
+  isProviderSkillUserInvocable,
+  resolveProviderSkillsForCwd,
+} from "@t3tools/shared/inlineSkills";
+import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 const SIGNING_SECRET_NAME = "guest-share-signing-key";
 const SHARE_ID_BYTES = 16;
@@ -315,14 +321,23 @@ const threadOf = (event: OrchestrationV2DomainEvent): OrchestrationV2AppThread |
   }
 };
 
-const withoutFileText = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
+/** Guests never see host log paths. Only full access sees the text of a file change. */
+const guestTurnItem = (
+  item: OrchestrationV2TurnItem,
+  permission: GuestSharePermission,
+): OrchestrationV2TurnItem => {
+  if (item.type === "command_execution" && item.savedOutputPath) {
+    return { ...item, savedOutputPath: null };
+  }
+  if (permission === "full") return item;
   if (item.type !== "file_change") return item;
   const { diffStr: _diff, oldStr: _old, newStr: _new, ...shown } = item;
   return shown;
 };
-const rowWithoutFileText = <Row extends { readonly item: OrchestrationV2TurnItem }>(
+const guestTurnItemRow = <Row extends { readonly item: OrchestrationV2TurnItem }>(
   row: Row,
-): Row => ({ ...row, item: withoutFileText(row.item) });
+  permission: GuestSharePermission,
+): Row => ({ ...row, item: guestTurnItem(row.item, permission) });
 
 const make = Effect.gen(function* () {
   const observe = yield* HistoryReads.HistoryReads;
@@ -856,8 +871,11 @@ const make = Effect.gen(function* () {
         Stream.map((item) => {
           if (endsShare(item.event)) return item;
           if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
-          return permission !== "full" && item.event.type === "turn-item.updated"
-            ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
+          return item.event.type === "turn-item.updated"
+            ? {
+                ...item,
+                event: { ...item.event, payload: guestTurnItem(item.event.payload, permission) },
+              }
             : item;
         }),
         // A failed read closes the response without `ended`: the browser reconnects, and
@@ -867,15 +885,13 @@ const make = Effect.gen(function* () {
     const untilExpiry = share.expiresAt === null ? null : waitForExpiry(share.expiresAt);
     const bounded = buildBoundedThreadProjection({
       snapshotSequence: snapshot.snapshotSequence,
-      projection: projectThreadProjectionForWire(
-        permission === "full"
-          ? snapshot.projection
-          : {
-              ...snapshot.projection,
-              turnItems: snapshot.projection.turnItems.map(withoutFileText),
-              visibleTurnItems: snapshot.projection.visibleTurnItems.map(rowWithoutFileText),
-            },
-      ),
+      projection: projectThreadProjectionForWire({
+        ...snapshot.projection,
+        turnItems: snapshot.projection.turnItems.map((item) => guestTurnItem(item, permission)),
+        visibleTurnItems: snapshot.projection.visibleTurnItems.map((row) =>
+          guestTurnItemRow(row, permission),
+        ),
+      }),
       pruneOffWindowMessages,
     });
     const openingSnapshot: OrchestrationV2ThreadStreamItem = {
@@ -1004,9 +1020,8 @@ const make = Effect.gen(function* () {
 
   const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
     const { item, share } = yield* threadItem(session, itemId);
-    const detail = projectTurnItemForDetail(
-      guestSharePermission(share) === "full" ? item : withoutFileText(item),
-    );
+    if (isToolOutputExpired(item)) return yield* unavailable;
+    const detail = projectTurnItemForDetail(guestTurnItem(item, guestSharePermission(share)));
     observe?.("guestDetail", [detail]);
     return { item: detail };
   });
@@ -1025,8 +1040,10 @@ const make = Effect.gen(function* () {
       page.items.map((row) => row.item),
     );
     observe?.("guestHistory", page.items);
-    const visible =
-      permission === "full" ? page : { ...page, items: page.items.map(rowWithoutFileText) };
+    const visible = {
+      ...page,
+      items: page.items.map((row) => guestTurnItemRow(row, permission)),
+    };
     return options?.compactItemBodies === true ? compactHistoryPageForWire(visible) : visible;
   });
 
@@ -1052,6 +1069,7 @@ const make = Effect.gen(function* () {
       );
     const untilExpiry = share.expiresAt === null ? null : waitForExpiry(share.expiresAt);
     return commandOutputs.subscribe({ threadId: item.threadId, itemId: item.id }).pipe(
+      Stream.map((frame) => (frame.savedOutputPath ? { ...frame, savedOutputPath: null } : frame)),
       // A lost hub stream ends the output; the row reloads it when reopened.
       Stream.catchCause(() => Stream.empty),
       Stream.interruptWhen(

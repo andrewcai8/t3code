@@ -1,15 +1,15 @@
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { connectionBox } from "@t3tools/client-runtime/connection";
 import { createRunningBoxDemandAtom } from "@t3tools/client-runtime/state/boxDemand";
-import { EnvironmentId, type ServerConfig } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { useEffect, useMemo } from "react";
-
 import { environmentCatalog } from "../../connection/catalog";
 import { useServerConfigs } from "../../state/entities";
-import { serverEnvironment } from "../../state/server";
-import { environmentThreadShells } from "../../state/threads";
 import { hydrateProvisionStorage } from "../../state/provision-storage";
 import { provisionedSandboxLeases } from "../../state/provision-stores";
+import { serverEnvironment } from "../../state/server";
+import { environmentThreadShells } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useRemoteConnectionStatus } from "../../state/use-remote-environment-registry";
 import { useThreadLifecycleOverlaySync } from "../../state/use-thread-lifecycle-overlay-sync";

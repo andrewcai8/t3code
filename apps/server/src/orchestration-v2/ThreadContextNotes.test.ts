@@ -1,16 +1,12 @@
 import { assert, describe, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  MessageId,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadShell,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-
 import { threadContextNotes, type ThreadContextNoteReads } from "./ThreadContextNotes.ts";
 
 const environmentId = EnvironmentId.make("environment:notes");

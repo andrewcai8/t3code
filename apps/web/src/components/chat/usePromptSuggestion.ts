@@ -1,14 +1,15 @@
-import type { EnvironmentId, OrchestrationV2Run } from "@t3tools/contracts";
-import {
-  offeredPromptSuggestion,
-  promptSuggestionToShow,
-} from "@t3tools/client-runtime/state/prompt-suggestion";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
 import { useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
+import {
+  offeredPromptSuggestion,
+  promptSuggestionToShow,
+} from "@t3tools/client-runtime/state/prompt-suggestion";
 
 // Dismissed suggestions, shared by every mounted composer and kept across remounts.
 let dismissedKeys: ReadonlySet<string> = new Set();

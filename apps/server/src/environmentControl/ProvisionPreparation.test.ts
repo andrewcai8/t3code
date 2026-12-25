@@ -1,26 +1,27 @@
 // oxlint-disable effecttsgo/node-builtin-import -- tests exercise private immutable filesystem inputs.
-import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
-import * as NodeUtil from "node:util";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
-import { expect, it } from "vite-plus/test";
 import {
   EnvironmentProvisionInput,
-  ProviderInstanceId,
-  ProvisionRequestConflict,
   ProvisionRequestId,
-} from "@t3tools/contracts";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
-import * as TestClock from "effect/testing/TestClock";
+} from "@t3tools/contracts/environmentControl";
+import { ProvisionRequestConflict } from "@t3tools/contracts/environmentProvisioning";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
   resolveProviderInstanceEnabled,
   ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import { stableStringify } from "@t3tools/shared/relaySigning";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import { expect, it } from "vite-plus/test";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import {
   inheritedHostSettings,
@@ -34,13 +35,12 @@ import {
   warmBaseKey,
   withCurrentSetup,
 } from "./ProvisionPreparation.ts";
-import { stableStringify } from "@t3tools/shared/relaySigning";
-import type { EnvironmentControlConfig } from "./config.ts";
-import { guestProviderInstallCommand, withGuestProviderInstall } from "./guestProviderInstall.ts";
 import {
   resolveProvisioningProfiles,
   type ProvisioningProviderProfile,
 } from "./ProvisioningProviderProfile.ts";
+import type { EnvironmentControlConfig } from "./config.ts";
+import { guestProviderInstallCommand, withGuestProviderInstall } from "./guestProviderInstall.ts";
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const evidence = {
   destination: ".repair/evidence.txt",

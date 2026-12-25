@@ -5,14 +5,13 @@
  *
  * @module provider/Layers/claudeColdProbe
  */
-import type { ServerProviderSlashCommand } from "@t3tools/contracts";
+import type { ServerProviderSlashCommand } from "@t3tools/contracts/server";
+import { AUTH_PROBE_TIMEOUT_MS } from "@t3tools/provider-core/server/snapshotProbe";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
-
-import { AUTH_PROBE_TIMEOUT_MS } from "@t3tools/provider-core/server/snapshotProbe";
 
 // `get_usage` is a network round trip on the CLI the probe just spawned. The
 // generic 4 s CLI budget expires after a cold init and the UI then shows

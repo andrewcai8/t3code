@@ -1,11 +1,9 @@
 import type {
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ThreadShell,
-  ThreadPullRequestWireLink,
-} from "@t3tools/contracts";
-
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestWireLink } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
-
 import {
   backgroundWorkHoldsCompletion,
   backgroundWorkNeedsUserAction,

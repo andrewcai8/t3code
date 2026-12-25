@@ -1,7 +1,6 @@
-import type { NamespaceDeviceHostConfig } from "@t3tools/contracts";
+import type { NamespaceDeviceHostConfig } from "@t3tools/contracts/device";
 import { T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
-
 import { Button } from "../ui/button";
 import {
   Dialog,

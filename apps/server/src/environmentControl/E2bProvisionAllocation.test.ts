@@ -1,23 +1,23 @@
 // oxlint-disable effecttsgo/global-date -- the HTTP provider fixture stamps deadlines from the frozen Date.
 // oxlint-disable effecttsgo/node-builtin-import -- the actual SDK talks to an isolated HTTP provider fixture.
 import * as NodeHttp from "node:http";
-import { expect, it } from "@effect/vitest";
-import { afterEach, beforeEach, vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DurableProvisionRequest,
-  EnvironmentId,
   type ProvisionOperation,
   type ProvisionReadiness,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentProvisioning";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { afterEach, beforeEach, vi } from "vite-plus/test";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { makeE2bProvisionRuntime } from "./E2bProvisionRuntime.ts";
 import { makeE2bAllocationPorts } from "./E2bProvisionAllocation.ts";
+import { makeE2bProvisionRuntime } from "./E2bProvisionRuntime.ts";
 import { ProvisionOperationStore } from "./ProvisionOperationStore.ts";
 import { Provisioning, ProvisionProviderError, ProvisionProviderPorts } from "./Provisioning.ts";
 

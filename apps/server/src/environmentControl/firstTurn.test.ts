@@ -1,15 +1,14 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the box is a real local HTTP server.
 // oxlint-disable effecttsgo/global-date-in-effect -- a lease is registered at a past time.
 import * as NodeHttp from "node:http";
-import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   EnvironmentProvisionInput,
-  ProviderDriverKind,
-  ProviderInstanceId,
   type ProvisionFirstTurn,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -23,10 +22,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { makeProvisionControl } from "./ProvisionControl.ts";
-import { ProvisionPreparationManifest, provisionDigest } from "./ProvisionPreparation.ts";
 import { ProvisionOperationStore } from "./ProvisionOperationStore.ts";
-import { Provisioning, ProvisionProviderPorts } from "./Provisioning.ts";
+import { ProvisionPreparationManifest, provisionDigest } from "./ProvisionPreparation.ts";
 import { createProvisionedLeaseRegistry } from "./ProvisionedLeaseRegistry.ts";
+import { Provisioning, ProvisionProviderPorts } from "./Provisioning.ts";
 import { deliverFirstTurn } from "./firstTurn.ts";
 
 const turn = {

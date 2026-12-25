@@ -1,14 +1,14 @@
+import { sessionHasLegacyPermissions } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type CloudMachineKind,
   type CloudMachineState,
-  type EnvironmentId,
-  type OrchestrationV2ShellSnapshot,
   type ProviderStartFailure,
   type ProvisionedChat,
   ProvisionProvider,
-  sessionHasLegacyPermissions,
-  WS_METHODS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrationV2";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -20,7 +20,6 @@ import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-
 import type { ProvisionedBox } from "../cloud/provisioning.ts";
 import type * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRpc from "../rpc/client.ts";
@@ -236,14 +235,14 @@ export const makeRegistryBoxes = Effect.fn("EnvironmentRegistry.makeRegistryBoxe
   // A saved connection whose workspace is gone is not dialed again until it is paired anew.
   const driver = ConnectionDriver.ConnectionDriver.of({
     ...dialer,
-    connect: Effect.fn("EnvironmentRegistry.connect")(function* (entry, reportProgress) {
+    connect: Effect.fn("EnvironmentRegistry.connect")(function* (entry, reportProgress, options) {
       if (
         entry.target._tag === "BearerConnectionTarget" &&
         entry.target.workspaceStatus === "missing"
       ) {
         return yield* workspaceMissingError();
       }
-      return yield* dialer.connect(entry, reportProgress);
+      return yield* dialer.connect(entry, reportProgress, options);
     }),
   });
   const presence = yield* UserPresence;
@@ -742,41 +741,46 @@ export const makeRegistryBoxes = Effect.fn("EnvironmentRegistry.makeRegistryBoxe
   const boxDriver = (environmentId: EnvironmentId, managerId: EnvironmentId) =>
     ConnectionDriver.ConnectionDriver.of({
       ...driver,
-      connect: Effect.fn("EnvironmentRegistry.connect")(function* (captured, reportProgress) {
-        const entry = (yield* SubscriptionRef.get(entries)).get(environmentId) ?? captured;
-        if (
-          entry.target._tag === "BearerConnectionTarget" &&
-          entry.target.workspaceStatus === "missing"
-        )
-          return yield* driver.connect(entry, reportProgress);
-        const pairThroughHost = pairBoxThroughHost(
-          { environmentId, managerId },
-          hostPairingPorts(environmentId, managerId),
-        );
-        if (isUnpairedBox(entry)) {
-          yield* reportProgress({ stage: "preparing" });
-          return yield* driver.connect(
-            yield* savePairing(environmentId, yield* pairThroughHost),
-            reportProgress,
+      connect: Effect.fn("EnvironmentRegistry.connect")(
+        function* (captured, reportProgress, options) {
+          const entry = (yield* SubscriptionRef.get(entries)).get(environmentId) ?? captured;
+          if (
+            entry.target._tag === "BearerConnectionTarget" &&
+            entry.target.workspaceStatus === "missing"
+          )
+            return yield* driver.connect(entry, reportProgress, options);
+          const pairThroughHost = pairBoxThroughHost(
+            { environmentId, managerId },
+            hostPairingPorts(environmentId, managerId),
           );
-        }
-        if ((yield* Ref.get(grantsChecked)).has(environmentId))
-          return yield* driver.connect(entry, reportProgress);
-        const legacyDial = yield* Scope.fork(yield* Scope.Scope);
-        const lease = yield* driver.connect(entry, reportProgress).pipe(Scope.provide(legacyDial));
-        const grant = yield* pairing.sessionGrant(lease.prepared);
-        if (Option.isNone(grant)) return lease;
-        // Checked before pairing again, so a host that still mints the legacy grant is asked once.
-        yield* Ref.update(grantsChecked, (checked) => new Set(checked).add(environmentId));
-        if (!sessionHasLegacyPermissions(grant.value)) return lease;
-        const repaired = yield* pairThroughHost.pipe(
-          Effect.flatMap((registration) => savePairing(environmentId, registration, true)),
-          Effect.option,
-        );
-        if (Option.isNone(repaired)) return lease;
-        yield* Scope.close(legacyDial, Exit.void);
-        return yield* driver.connect(repaired.value, reportProgress);
-      }),
+          if (isUnpairedBox(entry)) {
+            yield* reportProgress({ stage: "preparing" });
+            return yield* driver.connect(
+              yield* savePairing(environmentId, yield* pairThroughHost),
+              reportProgress,
+              options,
+            );
+          }
+          if ((yield* Ref.get(grantsChecked)).has(environmentId))
+            return yield* driver.connect(entry, reportProgress, options);
+          const legacyDial = yield* Scope.fork(yield* Scope.Scope);
+          const lease = yield* driver
+            .connect(entry, reportProgress, options)
+            .pipe(Scope.provide(legacyDial));
+          const grant = yield* pairing.sessionGrant(lease.prepared);
+          if (Option.isNone(grant)) return lease;
+          // Checked before pairing again, so a host that still mints the legacy grant is asked once.
+          yield* Ref.update(grantsChecked, (checked) => new Set(checked).add(environmentId));
+          if (!sessionHasLegacyPermissions(grant.value)) return lease;
+          const repaired = yield* pairThroughHost.pipe(
+            Effect.flatMap((registration) => savePairing(environmentId, registration, true)),
+            Effect.option,
+          );
+          if (Option.isNone(repaired)) return lease;
+          yield* Scope.close(legacyDial, Exit.void);
+          return yield* driver.connect(repaired.value, reportProgress, options);
+        },
+      ),
     });
 
   /**

@@ -1,7 +1,6 @@
 // oxlint-disable effecttsgo/global-date -- cleanup times are ISO timestamps compared with the caller's clock.
-import type { ProvisionedCleanup } from "@t3tools/contracts";
-import { mSource, msg, part, plural } from "gt-i18n";
-import type { M } from "gt-i18n";
+import type { ProvisionedCleanup } from "@t3tools/contracts/environmentControl";
+import { mSource, msg, part, plural, type M } from "gt-i18n";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;

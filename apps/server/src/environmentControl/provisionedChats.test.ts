@@ -1,8 +1,8 @@
+import { it as effectIt } from "@effect/vitest";
 // oxlint-disable effecttsgo/global-date-in-effect -- these tests pin read times.
-import type { ProvisionedChat } from "@t3tools/contracts";
+import type { ProvisionedChat } from "@t3tools/contracts/environmentControl";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import { it as effectIt } from "@effect/vitest";
 import { describe, expect, it } from "vite-plus/test";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { createProvisionedChatStore, ownerChat } from "./provisionedChats.ts";

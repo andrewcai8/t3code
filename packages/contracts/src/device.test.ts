@@ -1,15 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import { AuthProvidersManageScope, AuthSettingsWriteScope } from "./auth.ts";
 import {
   DeviceServiceState,
   EasDeviceHostConfig,
-  NamespaceDeviceHostConfigs,
   SimlockDeviceHostConfig,
+  NamespaceDeviceHostConfigs,
 } from "./device.ts";
 import {
-  requiredScopesForServerSettingsPatch,
   secretSettingsFields,
+  requiredScopesForServerSettingsPatch,
   ServerSettings,
 } from "./settings.ts";
 const encodeState = Schema.encodeSync(DeviceServiceState);

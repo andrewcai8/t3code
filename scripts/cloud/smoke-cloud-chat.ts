@@ -4,31 +4,26 @@
  * URLs never reach stdout or the report.
  * Usage: node scripts/cloud/smoke-cloud-chat.ts --origin <url> --pairing-token-file <file> --provider e2b --agents codex,claudeAgent --report <file>
  */
-import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+import type { EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
+import { CommandId, MessageId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
-  type EnvironmentAuthorizationError,
-  MessageId,
-  type OrchestrationV2DispatchCommandError,
-  type OrchestrationV2ThreadLaunchError,
-  type ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProvisionProvider,
   ProvisionRequestId,
   type ProvisionedEnvironment,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+} from "@t3tools/contracts/environmentControl";
+import type {
+  OrchestrationV2DispatchCommandError,
+  OrchestrationV2ThreadLaunchError,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
-import * as Digest from "effect/crypto/Digest";
-import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Hex from "effect/encoding/Hex";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -39,11 +34,16 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { Command, Flag } from "effect/cli";
-import { FetchHttpClient, HttpClient } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import type { RpcClientError } from "effect/rpc";
-
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Hex from "effect/encoding/Hex";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import type * as RpcClientError from "effect/rpc/RpcClientError";
 import {
   childPairingUrl,
   exchangePairingToken as exchangePairingTokenOnce,

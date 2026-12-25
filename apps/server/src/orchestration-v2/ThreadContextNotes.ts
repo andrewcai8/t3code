@@ -1,19 +1,17 @@
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
-  EnvironmentId,
   isCompactionCommandMessage,
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
-  type ScopedThreadRef,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import { formatThreadLink, threadLinkRefs } from "@t3tools/shared/threadLinks";
 import { formatAge, pullRequestStatusText, threadStatusDigest } from "@t3tools/shared/threadStatus";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-
 import type { ShellSnapshotOptions } from "./ProjectionStore.ts";
 import { readThreadStatus, type ThreadStatusReads } from "./ThreadStatusReader.ts";
 

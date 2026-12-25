@@ -1,9 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- independent Node processes exercise the SQLite ownership boundary.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
-import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { DurableProvisionRequest } from "@t3tools/contracts";
+import { expect, it } from "@effect/vitest";
+import { DurableProvisionRequest } from "@t3tools/contracts/environmentProvisioning";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -23,7 +23,7 @@ import * as Layer from 'effect/Layer';
 import * as Schema from 'effect/Schema';
 import * as SqlClient from 'effect/sql/SqlClient';
 import { createProvisionedLeaseRegistry } from './src/environmentControl/ProvisionedLeaseRegistry.ts';
-import { ProvisionRequestId } from '@t3tools/contracts';
+import { ProvisionRequestId } from '@t3tools/contracts/environmentControl';
 import { ProvisionOperationStore } from './src/environmentControl/ProvisionOperationStore.ts';
 import * as SqlitePersistence from './src/persistence/Sqlite.ts';
 const layer = ProvisionOperationStore.layer.pipe(

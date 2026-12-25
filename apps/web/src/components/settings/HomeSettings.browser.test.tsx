@@ -1,8 +1,8 @@
 import { RegistryProvider } from "@effect/atom-react";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect, it, vi } from "vite-plus/test";
-
 import { render } from "../../../test/render";
+import { HomeSettings } from "./HomeSettings";
 
 const environmentId = EnvironmentId.make("hub");
 const model = { instanceId: "codex", model: "gpt-5" };
@@ -18,7 +18,7 @@ const state = vi.hoisted(() => ({
 
 vi.mock(import("../../state/home"), async () => {
   const { Atom } = await import("effect/reactivity");
-  const hub = (await import("@t3tools/contracts")).EnvironmentId.make("hub");
+  const hub = (await import("@t3tools/contracts/baseSchemas")).EnvironmentId.make("hub");
   return {
     homeEnvironment: { enable: "enable", startFresh: "startFresh", disable: "disable" },
     homeEnvironmentIdAtom: Atom.make(hub),
@@ -46,8 +46,6 @@ vi.mock(import("../../providerInstances"), async (original) => ({
 vi.mock(import("../chat/ProviderModelPicker"), () => ({
   ProviderModelPicker: (() => <span>model picker</span>) as never,
 }));
-
-import { HomeSettings } from "./HomeSettings";
 
 function setup(threadId: ThreadId | null) {
   state.threadId = threadId;

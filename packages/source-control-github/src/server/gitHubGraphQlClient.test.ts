@@ -4,15 +4,12 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
-import {
-  HttpClient,
-  HttpClientError,
-  HttpClientResponse,
-  type HttpClientRequest,
-} from "effect/http";
-import { GraphQLClient, GraphQLResolver } from "effect/graphql";
-import { VcsProcessExitError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import type * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as GraphQLClient from "effect/graphql/GraphQLClient";
+import * as GraphQLResolver from "effect/graphql/GraphQLResolver";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -29,6 +26,8 @@ import { PullRequestMutationsGraphQLGroup } from "./pullRequestMutations.graphql
 import { PullRequestReadsGraphQLGroup } from "./pullRequestReads.graphql.ts";
 import { PullRequestReviewsGraphQLGroup } from "./pullRequestReviews.graphql.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
+import * as HttpClientError from "effect/http/HttpClientError";
 
 const appSignedOut = Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
   enabled: false,
@@ -537,7 +536,7 @@ const searchPullRequests = Effect.gen(function* () {
     PullRequestListingsGraphQLGroup.middleware(GitHubGraphQlClient.GitHubGraphQlAuth),
   ).pipe(Effect.provide(GitHubGraphQlClient.layer));
   return yield* client
-    .PullRequestSearch({ q: "is:pr repo:acme/web", first: 10, stats: false })
+    .PullRequestSearch({ q: "is:pr repo:acme/web", first: 10, stats: false, brief: false })
     .pipe(GitHubGraphQlClient.call(github));
 });
 const reviewsClient = GraphQLClient.make(

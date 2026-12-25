@@ -1,12 +1,11 @@
+import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
 import {
   guestSharePermission,
-  managedCapabilityDenial,
-  type ExecutionEnvironmentCapabilities,
   type GuestSharePermission,
   type ThreadGuestShare,
-  type ServerConfig,
-} from "@t3tools/contracts";
-
+} from "@t3tools/contracts/guestShare";
+import { managedCapabilityDenial } from "@t3tools/contracts/managedPolicy";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { type M, msg, mSource } from "gt-i18n";
 
 export const guestLinksDescription = msg(

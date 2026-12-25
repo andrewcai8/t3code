@@ -1,15 +1,8 @@
-import { assert, describe, it } from "vite-plus/test";
-import {
-  CommandId,
-  NodeId,
-  type OrchestrationV2Subagent,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
-
+import { assert, describe, it } from "vite-plus/test";
 import {
   delegatedTaskLifecycle,
   hasStoppedDelegatedTasks,
