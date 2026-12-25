@@ -77,6 +77,7 @@ it.effect("saving a file refreshes uncommitted diffs of the repositories that co
         Layer.succeed(
           EnvironmentRegistry.EnvironmentRegistry,
           EnvironmentRegistry.EnvironmentRegistry.of({
+            entries: yield* SubscriptionRef.make(new Map()),
             run,
             followStream,
             stateChanges: () => SubscriptionRef.changes(supervisor.state),
