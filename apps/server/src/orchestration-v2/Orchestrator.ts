@@ -1405,7 +1405,10 @@ function deliveryModelSelection(
     : selection;
 }
 
-/** Queued text that can share a turn: not a command, fresh session, continuation, task, or schedule. */
+/**
+ * Queued text that can share a turn: not a command, fresh session, continuation, task, schedule,
+ * typed result, or answer to a scheduled run's question, which runs on that run's own session.
+ */
 function isPlainQueuedPrompt(
   run: OrchestrationV2Run,
   message: OrchestrationV2ConversationMessage,
@@ -1415,7 +1418,9 @@ function isPlainQueuedPrompt(
     run.restartContinuationOfRunId === undefined &&
     run.usageLimitContinuationOfRunId === undefined &&
     run.delegatedTaskId === undefined &&
+    run.outputSchema === undefined &&
     message.scheduledTaskId === undefined &&
+    message.askingProviderThreadId === undefined &&
     message.creationSource !== "provider" &&
     !message.text.trimStart().startsWith("/")
   );

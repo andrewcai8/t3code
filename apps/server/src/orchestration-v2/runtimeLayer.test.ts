@@ -4815,6 +4815,38 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("an agent message never joins the answer to a scheduled run's question", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-layer-answer-takes-no-riders");
+      const thread = yield* queueTestThread(threadId);
+      yield* thread.send("active", "agent", true);
+      yield* thread.send("answer", "user", false);
+      yield* thread.send("wake", "agent", false);
+      const answer = yield* thread.runFor("answer");
+      const { messages } = yield* orchestrator.getThreadProjection(threadId);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:asked`),
+            type: "message.updated",
+            threadId,
+            runId: answer.id,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...messages.find((message) => message.id === answer.userMessageId)!,
+              askingProviderThreadId: ProviderThreadId.make(`${threadId}:scheduled-session`),
+            },
+          },
+        ],
+      });
+      yield* thread.end("active", "completed");
+      assert.equal(yield* Queue.take(thread.startedRunIds), answer.id);
+      assert.equal((yield* thread.runFor("wake")).status, "queued");
+    }),
+  );
+
   it.effect("holds the queue so no queued run starts when the active run ends", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
