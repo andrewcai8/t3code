@@ -1,5 +1,7 @@
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { RuntimeMode } from "@t3tools/contracts";
+import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { useNewThreadHandler } from "./useHandleNewThread";
 
 const testState = vi.hoisted(() => {
   let completeProjectFileRead: (value: null) => void = () => undefined;
@@ -115,9 +117,8 @@ vi.mock("@t3tools/client-runtime/environment", () => ({
   scopeProjectRef: (environmentId: string, projectId: string) => ({ environmentId, projectId }),
   scopeThreadRef: (environmentId: string, threadId: string) => ({ environmentId, threadId }),
 }));
-vi.mock("@t3tools/contracts", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@t3tools/contracts")>()),
-  DEFAULT_RUNTIME_MODE: "default",
+vi.mock("@t3tools/contracts/settings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/contracts/settings")>()),
   DEFAULT_SERVER_SETTINGS: { fallbackModelSelections: [] },
 }));
 vi.mock("@t3tools/shared/projectSettings", () => ({
@@ -220,9 +221,6 @@ vi.mock("../uiStateStore", () => ({
   useUiStateStore: () => [],
 }));
 vi.mock("./useSettings", () => ({ getClientSettings: () => ({}) }));
-
-import { startNewThreadFromContext } from "../lib/chatThreadActions";
-import { useNewThreadHandler } from "./useHandleNewThread";
 
 describe("a new chat started from a page with no chat in view", () => {
   // The host runs no agents itself; every chat runs on a fresh cloud box it provisions, and each

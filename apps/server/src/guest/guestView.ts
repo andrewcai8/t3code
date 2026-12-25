@@ -1,12 +1,12 @@
+import { guestSharePermission } from "@t3tools/contracts/guestShare";
 import {
   type GuestShareView,
-  guestSharePermission,
   type GuestThreadModel,
   GuestThreadProvider,
-  type RuntimeMode,
-  type OrchestrationV2AppThread,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/guestStream";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Schema from "effect/Schema";
 
 /** The thread's model as the owner's composer labels it, from the configured providers. */

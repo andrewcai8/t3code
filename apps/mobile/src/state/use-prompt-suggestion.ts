@@ -4,9 +4,9 @@ import {
   promptSuggestionToShow,
 } from "@t3tools/client-runtime/state/prompt-suggestion";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
-
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { orchestrationEnvironment } from "./orchestration";
 import { mobilePreferencesAtom } from "./preferences";
 import { useEnvironmentQuery } from "./query";

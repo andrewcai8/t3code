@@ -1,8 +1,6 @@
-import {
-  GitRefName,
-  OrchestratorMcpFailure,
-  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
-} from "@t3tools/contracts";
+import { GitRefName } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 

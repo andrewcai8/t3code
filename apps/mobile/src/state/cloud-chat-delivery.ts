@@ -1,9 +1,8 @@
 import { claimFirstTurnBox } from "@t3tools/client-runtime/cloud";
 import { connectionBox } from "@t3tools/client-runtime/connection";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
-
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "./atom-registry";
 import { holdBoxDemand } from "./box-demand";

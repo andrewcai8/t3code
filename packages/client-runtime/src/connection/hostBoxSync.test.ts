@@ -1,18 +1,14 @@
-import {
-  EnvironmentId,
-  type OrchestrationProjectShell,
-  type OrchestrationV2ThreadShell,
-  ProjectId,
-  type ProvisionedChat,
-  ThreadId,
-  type ThreadPullRequestLink,
-} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProvisionedChat } from "@t3tools/contracts/environmentControl";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-
 import type { ProvisionedBox } from "../cloud/provisioning.ts";
+import { v2ShellSnapshot, v2ThreadShell } from "../state/orchestrationV2TestFixtures.ts";
 import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
 import {
   chatShellSnapshot,
@@ -22,7 +18,6 @@ import {
   withPullRequestsLoaded,
 } from "./hostBoxSync.ts";
 import { BearerConnectionTarget } from "./model.ts";
-import { v2ShellSnapshot, v2ThreadShell } from "../state/orchestrationV2TestFixtures.ts";
 
 const HOST = EnvironmentId.make("host");
 const OTHER_HOST = EnvironmentId.make("other-host");

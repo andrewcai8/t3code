@@ -2,25 +2,28 @@ import { expect, it } from "@effect/vitest";
 import {
   type EnvironmentId,
   EnvironmentId as makeEnvironmentId,
-  type ExecutionEnvironmentDescriptor,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import {
   type FleetInvokeInput,
   type HomeSettings,
   type HomeWatch,
   type HomeWatchEvent,
   HomeUnavailableError,
+} from "@t3tools/contracts/home";
+import {
   OrchestratorMcpFailure,
   type OrchestratorMcpThreadListItem,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";

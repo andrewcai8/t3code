@@ -7,8 +7,8 @@
  */
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-
-import { FleetForkJobState, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { FleetForkJobState } from "@t3tools/contracts/home";
 import * as Schema from "effect/Schema";
 
 export const JobRecord = Schema.Struct({

@@ -6,14 +6,12 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  type EnvironmentId,
-  type EnvironmentProvisionSwitchAccountInput,
-  type OrchestrationV2LimitRecovery,
-  type OrchestrationV2LimitRecoveryUpdate,
-  type RunId,
-} from "@t3tools/contracts";
-import { type TimestampFormat } from "@t3tools/contracts/settings";
+import type { RunId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2LimitRecovery,
+  OrchestrationV2LimitRecoveryUpdate,
+} from "@t3tools/contracts/orchestrationV2";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
 import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -32,6 +30,7 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { toastManager } from "../ui/toast";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { copyAdminRequest } from "./ThreadErrorBanner";
+import type { EnvironmentProvisionSwitchAccountInput } from "@t3tools/contracts/environmentControl";
 
 type RecoveryProps = {
   runId: RunId;

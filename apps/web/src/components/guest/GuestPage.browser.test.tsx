@@ -1,36 +1,36 @@
 import {
-  GUEST_COMMAND_OUTPUT_ROUTE,
-  GUEST_HISTORY_ROUTE,
-  GUEST_ITEM_ROUTE,
-  OrchestrationV2GetTurnItemResult,
-  GUEST_RENDER_ROUTE,
-  GUEST_SKILLS_ROUTE,
-  ProviderInstanceId,
   GuestShareId,
-  GuestStreamEvent,
   MessageId,
+  RunId,
+  TurnItemId,
   NodeId,
   ProviderSessionId,
   RuntimeRequestId,
-  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  GUEST_COMMAND_OUTPUT_ROUTE,
+  GUEST_HISTORY_ROUTE,
+  GUEST_RENDER_ROUTE,
+  GUEST_ITEM_ROUTE,
+  GUEST_SKILLS_ROUTE,
+} from "@t3tools/contracts/guestShare";
+import { GuestStreamEvent, type GuestShareView } from "@t3tools/contracts/guestStream";
+import {
   OrchestrationV2ThreadHistoryPage,
-  ProviderDriverKind,
-  RunId,
-  TurnItemId,
-  type GuestShareView,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
+  OrchestrationV2GetTurnItemResult,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
-
+import { userEvent, page } from "vite-plus/test/browser";
 import "~/index.css";
-
+import { isMacPlatform } from "~/lib/utils";
 import { act, render } from "../../../test/render";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
-import { isMacPlatform } from "~/lib/utils";
 import { GuestPage } from "./GuestPage";
 
 const SHARE_ID = "share-1";

@@ -1,13 +1,12 @@
 import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect, it, vi } from "vite-plus/test";
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { resolveThreadStatusPill } from "./components/Sidebar.logic";
 import { resolveProfileBadges } from "./components/sidebar/SidebarProfileBar";
 import {
   resolveSidebarRouteReveal,
   type SidebarRouteReveal,
 } from "./components/sidebar/routeReveal";
-import { resolveThreadStatusPill } from "./components/Sidebar.logic";
-import { makeThreadFixture } from "./test-fixtures";
 import {
   decodeSidebarProfiles,
   effectiveSidebarProjectScopeKeys,
@@ -16,6 +15,7 @@ import {
   useSidebarProfilesStore,
   type SidebarProfile,
 } from "./sidebarProfilesStore";
+import { makeThreadFixture } from "./test-fixtures";
 import { useUiStateStore } from "./uiStateStore";
 
 const work: SidebarProfile = { id: "work", name: "Work", color: "blue", projectKeys: ["api"] };
@@ -203,7 +203,7 @@ it("settles a pending route reveal when the user switches profiles explicitly", 
       scopedProjectKeys: null,
       profileSelectionVersion: 0,
     }),
-  ).toEqual({ pendingKey: routeKey, widensScope: false });
+  ).toEqual({ pendingKey: routeKey, hiddenThread: null });
 
   expect(
     resolveSidebarRouteReveal({
@@ -212,7 +212,7 @@ it("settles a pending route reveal when the user switches profiles explicitly", 
       scopedProjectKeys: narrowScope,
       profileSelectionVersion: 1,
     }),
-  ).toEqual({ pendingKey: null, widensScope: false });
+  ).toEqual({ pendingKey: null, hiddenThread: null });
 
   expect(
     resolveSidebarRouteReveal({
@@ -221,5 +221,5 @@ it("settles a pending route reveal when the user switches profiles explicitly", 
       scopedProjectKeys: narrowScope,
       profileSelectionVersion: 1,
     }),
-  ).toEqual({ pendingKey: otherKey, widensScope: true });
+  ).toEqual({ pendingKey: otherKey, hiddenThread: other });
 });

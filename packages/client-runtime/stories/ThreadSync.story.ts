@@ -1,4 +1,4 @@
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, it } from "@effect/vitest";
 
 import { v2ExecutionNode } from "../src/state/orchestrationV2TestFixtures.ts";

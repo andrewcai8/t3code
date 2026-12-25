@@ -2,14 +2,16 @@
 import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as Layer from "effect/Layer";
-import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
-import { FetchHttpClient } from "effect/http";
 import { assert, expect, it } from "@effect/vitest";
-import { ComposerContextId, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ComposerContextId } from "@t3tools/contracts/composerContext";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
-
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
+import { briefRoute, gradeDevice } from "./device-grading.ts";
 import {
   answerToolCall,
   buildBase,
@@ -31,8 +33,6 @@ import {
   t3SystemAppend,
   withDevices,
 } from "./run.ts";
-import { briefRoute, gradeDevice } from "./device-grading.ts";
-import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 
 it("grades Codex shell and subagent calls with the shared rules", () => {
   const calls = [

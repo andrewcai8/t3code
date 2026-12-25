@@ -1,4 +1,4 @@
-import { OrchestrationV2ShellSnapshot } from "@t3tools/contracts";
+import { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 
 const ShellWire = Schema.toCodecJson(OrchestrationV2ShellSnapshot);

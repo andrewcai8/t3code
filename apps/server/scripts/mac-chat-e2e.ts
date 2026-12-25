@@ -9,7 +9,6 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import { createClient, createGlobalTransport } from "@namespacelabs/sdk/api";
 import { createComputeClient } from "@namespacelabs/sdk/api/compute";
@@ -21,17 +20,19 @@ import {
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
   AuthWebSocketTicketResult,
-  defaultInstanceIdForDriver,
-  EnvironmentId,
-  MessageId,
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-  type OrchestrationV2Run,
+} from "@t3tools/contracts/environment";
+import { ProvisionRequestId } from "@t3tools/contracts/environmentControl";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import {
+  defaultInstanceIdForDriver,
   ProviderDriverKind,
-  ProvisionRequestId,
-  ThreadId,
-  WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import {
   PROVISIONED_ENVIRONMENT_GATEWAY_PREFIX,
   resolveRemotePairingTarget,
@@ -42,10 +43,12 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
-import { RpcClient, RpcSerialization } from "effect/rpc";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
-
 import { canonicalRepository } from "../src/environmentControl/config.ts";
 import { DERIVED_HOME_PATHS } from "../src/environmentControl/guestChatState.ts";
 import { ChatRecord } from "../src/environmentControl/namespaceChat.ts";

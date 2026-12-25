@@ -1,14 +1,16 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 // oxlint-disable effecttsgo/global-date, effecttsgo/global-date-in-effect -- fixed historical timestamps exercise expiry.
 import { expect, it } from "@effect/vitest";
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type DiscoveredProvisionedEnvironment,
-  DurableProvisionRequest,
-  EnvironmentId,
-  type ProvisionOperation,
   ProvisionRequestId,
   readableProvisionProviders,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import {
+  DurableProvisionRequest,
+  type ProvisionOperation,
+} from "@t3tools/contracts/environmentProvisioning";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -20,9 +22,9 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { boxLabel, boxMachine, listProvisionedEnvironments } from "./ProvisionDiscovery.ts";
 import { ProvisionOperationStore } from "./ProvisionOperationStore.ts";
 import { createProvisionedLeaseRegistry } from "./ProvisionedLeaseRegistry.ts";
+import { Provisioning, ProvisionProviderPorts } from "./Provisioning.ts";
 import { createProvisionedChatStore, ownerChat } from "./provisionedChats.ts";
 import { boxShell, boxThread } from "./shellTestFixture.ts";
-import { Provisioning, ProvisionProviderPorts } from "./Provisioning.ts";
 
 const expiredAt = new Date("1960-01-01T00:00:00.000Z");
 const decodeRequest = Schema.decodeUnknownSync(DurableProvisionRequest);

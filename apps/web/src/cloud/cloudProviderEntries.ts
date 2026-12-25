@@ -1,8 +1,5 @@
-import {
-  PROVIDER_DISPLAY_NAMES,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-} from "@t3tools/contracts";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { CLOUD_ACCOUNT_DRIVERS, ROUTED_ACCOUNT_DRIVERS } from "@t3tools/shared/usageLimits";
 import {
   isProviderInstancePickerReady,

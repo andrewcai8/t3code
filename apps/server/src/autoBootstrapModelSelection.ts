@@ -1,11 +1,7 @@
-import {
-  DEFAULT_MODEL_BY_PROVIDER,
-  type ModelSelection,
-  ProviderInstanceId,
-  resolveProviderInstanceEnabled,
-  type ServerSettings,
-} from "@t3tools/contracts";
-
+import { DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { resolveProviderInstanceEnabled, type ServerSettings } from "@t3tools/contracts/settings";
 import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
 
 /**

@@ -1,19 +1,13 @@
-import {
-  CommandId,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2LimitRecoveryUpdate,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Command,
+  OrchestrationV2LimitRecoveryUpdate,
+} from "@t3tools/contracts/orchestrationV2";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -29,6 +23,9 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 
 /**
  * The continuation that moves a limited run to the selection routing picked, under the recovery

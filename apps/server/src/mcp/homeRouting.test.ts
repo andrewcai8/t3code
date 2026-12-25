@@ -1,27 +1,25 @@
 import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_HOME_SETTINGS,
-  EnvironmentId,
   type FleetInvokeInput,
   type HomeSettings,
-  ProviderInstanceId,
-  ThreadId,
-  type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/home";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as FleetBroker from "../home/FleetBroker.ts";
 import * as FleetService from "../home/FleetService.ts";
 import * as HomeService from "../home/HomeService.ts";
 import * as WorktreeForks from "../home/WorktreeForks.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { routeHome } from "./homeRouting.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
+import { routeHome } from "./homeRouting.ts";
 import * as HomeHandlers from "./toolkits/home/handlers.ts";
 import { HomeToolkit } from "./toolkits/home/tools.ts";
 

@@ -3,11 +3,15 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-  OrchestrationV2ThreadShell,
-  type ProvisionedChat,
-  UsageHistoryInput,
-  UsageSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environment";
+// oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers -- the manager reads a remote T3 server over private HTTP, Promise-side.
+import type { ProvisionedChat } from "@t3tools/contracts/environmentControl";
+// oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers -- the manager reads a remote T3 server over private HTTP, Promise-side.
+import { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+// oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers -- the manager reads a remote T3 server over private HTTP, Promise-side.
+import { UsageSummary } from "@t3tools/contracts/usage";
+// oxlint-disable effecttsgo/global-fetch, effecttsgo/global-timers -- the manager reads a remote T3 server over private HTTP, Promise-side.
+import { UsageHistoryInput } from "@t3tools/contracts/usageHistory";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -17,8 +21,8 @@ import {
   type ProvisionedLease,
   type RemoteAccess,
 } from "./ProvisionedLeaseRegistry.ts";
-import { ownerChat } from "./provisionedChats.ts";
 import { tryCloudPromise } from "./cloudPromiseError.ts";
+import { ownerChat } from "./provisionedChats.ts";
 
 export type LeaseActivity = "busy" | "idle" | "unknown";
 

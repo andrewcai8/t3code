@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the blob key is a synchronous SHA-256 digest.
 import * as NodeCrypto from "node:crypto";
-
-import { NonNegativeInt, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { NonNegativeInt } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
@@ -12,7 +12,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
-
 import { ServerConfig } from "../config.ts";
 import { wireBlobHints } from "./WireProjection.ts";
 

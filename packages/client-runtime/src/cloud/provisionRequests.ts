@@ -1,12 +1,11 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   EnvironmentProvisionInput,
   type EnvironmentProvisionDisposeResult,
   type EnvironmentProvisionResult,
   ProvisionRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
 import * as Schema from "effect/Schema";
-
 import type { ProvisionStorage } from "./storage.ts";
 
 const DraftProvisionRequest = Schema.Struct({

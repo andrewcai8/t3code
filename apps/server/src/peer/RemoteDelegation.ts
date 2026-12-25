@@ -1,29 +1,31 @@
 import {
-  canonicalJsonDigest,
   CommandId,
-  type EnvironmentId,
   MessageId,
   NodeId,
   RuntimeRequestId,
+  type EnvironmentId,
+  type ProjectId,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
+import type {
+  OrchestrationV2RemoteTaskChild,
+  OrchestrationV2Subagent,
+  OrchestrationV2ThreadLaunchWorkspaceStrategy,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpFailure,
-  type ModelSelection,
-  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpThreadRun,
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
   type OrchestratorMcpThreadTimelineItem,
-  type OrchestrationV2RemoteTaskChild,
-  type OrchestrationV2Subagent,
-  type ProjectId,
-  type ProviderInstanceId,
-  ProviderDriverKind,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -63,6 +65,7 @@ import {
   remoteQuestionPrefix,
 } from "./remoteQuestion.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 
 /** How long one follow of a remote task waits on its thread there before checking again. */
 const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
@@ -305,16 +308,20 @@ const make = Effect.gen(function* () {
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input, placed) {
-      const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
-        Effect.mapError(
-          () =>
-            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
-            new OrchestratorMcpFailure({
-              code: "thread_not_found",
-              message: "The calling thread was not found.",
-            }),
-        ),
-      );
+      const parent = yield* threads
+        .getThreadRecords(scope.thread.threadId, ["runs"], {
+          runStatuses: ThreadManagement.ACTIVE_RUN_STATUSES,
+        })
+        .pipe(
+          Effect.mapError(
+            () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
+              new OrchestratorMcpFailure({
+                code: "thread_not_found",
+                message: "The calling thread was not found.",
+              }),
+          ),
+        );
       const parentRun = parent.runs
         .filter(ThreadManagement.isActiveRun)
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
@@ -353,7 +360,10 @@ const make = Effect.gen(function* () {
         });
       }
       const inheritedOptions =
-        inheritsModel && model === inherited.model ? inherited.options : undefined;
+        inheritsModel && model === inherited.model
+          ? // Unset here stays unset there, where omitted options mean the ones saved there.
+            (inherited.options ?? [])
+          : undefined;
       // Only full access may pick an agent's own mode there, and the other side cannot see
       // that this thread already runs in one. Below that the task starts in the agent's default.
       const options =
@@ -516,7 +526,10 @@ const make = Effect.gen(function* () {
         return sent;
       const parentThreadId = scope.thread.threadId;
       const parent = yield* threads
-        .getThreadRecords(parentThreadId, ["runs", "subagents"])
+        .getThreadRecords(parentThreadId, ["runs", "subagents"], {
+          runStatuses: ThreadManagement.ACTIVE_RUN_STATUSES,
+          includeLatestExecutedRun: true,
+        })
         .pipe(Effect.orElseSucceed(() => undefined));
       const isThere = (task: OrchestrationV2Subagent) =>
         task.remoteChild?.environmentId === environmentId &&
@@ -876,6 +889,13 @@ const make = Effect.gen(function* () {
           ...(task.runId === null ? {} : { sourceRunId: task.runId }),
           outcome: "updated",
           summary: "Delegated task has a question",
+          threads: [
+            {
+              environmentId: remote.environmentId,
+              threadId: remote.threadId,
+              ...(remote.title === undefined ? {} : { title: remote.title }),
+            },
+          ],
         },
         attachments: [],
         dispatchMode: { type: "queue_after_active" },

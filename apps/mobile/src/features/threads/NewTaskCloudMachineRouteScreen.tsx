@@ -1,10 +1,10 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { useGT } from "gt-react-native";
 import { useCallback, useEffect, useRef } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-
 import { uuidv4 } from "../../lib/uuid";
 import { readProject } from "../../state/cloud-entities";
 import {

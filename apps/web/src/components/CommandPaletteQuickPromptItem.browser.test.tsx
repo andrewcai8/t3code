@@ -1,14 +1,8 @@
-import {
-  EnvironmentId,
-  ProviderInstanceId,
-  RunId,
-  ScheduledTaskId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, RunId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
-
 import { render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";

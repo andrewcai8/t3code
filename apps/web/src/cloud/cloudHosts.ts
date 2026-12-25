@@ -1,5 +1,5 @@
 import { offeredProvisionProviders } from "@t3tools/client-runtime/cloud";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironments } from "../state/environments";
 import { serverEnvironment } from "../state/server";

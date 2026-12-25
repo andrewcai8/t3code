@@ -1,15 +1,12 @@
-import {
-  AuthStandardClientScopes,
-  EnvironmentId,
-  ORCHESTRATION_PROTOCOL_VERSION,
-} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-
-import * as RpcHttp from "../rpc/http.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
+import * as RpcHttp from "../rpc/http.ts";
 import { preparePairingRegistration } from "./onboarding.ts";
 
 const CLIENT_PRESENTATION_LAYER = Layer.succeed(

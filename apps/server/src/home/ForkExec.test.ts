@@ -1,15 +1,18 @@
 // oxlint-disable effecttsgo/node-builtin-import -- a real Unix socket client exercises the server.
-import { noPeerLinksLayer } from "./HomeTestkit.ts";
-import { expect, it } from "@effect/vitest";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   CLOUD_FORKS_ENVIRONMENT_ID,
-  EnvironmentId,
   type FleetEnvironment,
   type FleetHostRequest,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/home";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -18,18 +21,13 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
-import * as NodeNet from "node:net";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-
 import { ServerConfig } from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as FleetBroker from "./FleetBroker.ts";
 import * as ForkExec from "./ForkExec.ts";
-import { type ForkExecRequest, forkExecSocketPath } from "./forkExecProtocol.ts";
+import { noPeerLinksLayer } from "./HomeTestkit.ts";
 import * as WorktreeForks from "./WorktreeForks.ts";
+import { type ForkExecRequest, forkExecSocketPath } from "./forkExecProtocol.ts";
 
 const box = EnvironmentId.make("box");
 const owner = ThreadId.make("owner-chat");

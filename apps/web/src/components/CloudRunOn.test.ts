@@ -1,6 +1,6 @@
-import type { ProvisionProvider, VcsRef } from "@t3tools/contracts";
+import type { ProvisionProvider } from "@t3tools/contracts/environmentControl";
+import type { VcsRef } from "@t3tools/contracts/git";
 import { describe, expect, it } from "vite-plus/test";
-
 import {
   type CloudRunOn,
   cloudBaseRefs,

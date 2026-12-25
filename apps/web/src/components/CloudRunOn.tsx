@@ -1,22 +1,19 @@
 import { cloudEnvironmentLabel } from "@t3tools/client-runtime/cloud";
-import type {
-  EnvironmentId,
-  ProvisionProvider,
-  RepositoryIdentity,
-  VcsRef,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { ProvisionProvider } from "@t3tools/contracts/environmentControl";
+import type { VcsRef } from "@t3tools/contracts/git";
 import { useGT } from "gt-react";
 import { ChevronDownIcon, CloudIcon, GitBranchIcon } from "lucide-react";
 import { type Ref, useDeferredValue, useImperativeHandle, useState } from "react";
-
 import { cn } from "../lib/utils";
 import { useEnvironmentQuery } from "../state/query";
 import { vcsEnvironment } from "../state/vcs";
 import { BranchPicker, BranchPickerRefItem } from "./BranchPicker";
 import type { BranchToolbarBranchSelectorHandle } from "./BranchToolbarBranchSelector";
+import { ComposerContextLabel } from "./ComposerContextLabel";
 import { ComposerControl } from "./chat/ComposerControl";
 import { useComposerMenuProps } from "./chat/composerEventScope";
-import { ComposerContextLabel } from "./ComposerContextLabel";
 import { ComboboxTrigger } from "./ui/combobox";
 import { MenuRadioItem } from "./ui/menu";
 import { MiddleTruncate } from "./ui/middle-truncate";

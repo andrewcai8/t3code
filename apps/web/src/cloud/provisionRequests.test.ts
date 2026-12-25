@@ -1,12 +1,9 @@
-import {
-  EnvironmentId,
-  ProjectId,
-  ThreadId,
-  type EnvironmentProvisionInput,
-  ProviderDriverKind,
-} from "@t3tools/contracts";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentProvisionInput } from "@t3tools/contracts/environmentControl";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-
+import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import {
   cancelProvisionRequest,
   drainProvisionCancellations,
@@ -14,8 +11,6 @@ import {
   isProvisionRequestActive,
   reserveProvisionRequest,
 } from "./provisionRequests";
-import { DraftId, useComposerDraftStore } from "../composerDraftStore";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 
 const persisted = new Map<string, string>();
 const request = {

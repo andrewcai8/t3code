@@ -1,9 +1,9 @@
+import { applyOrchestrationV2ProjectionEvent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
-} from "@t3tools/contracts";
-import { applyOrchestrationV2ProjectionEvent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
+} from "@t3tools/contracts/orchestrationV2";
 
 /** What one turn's thread stream has shown so far: the thread folded the way the web folds it. */
 export interface TurnProgress {

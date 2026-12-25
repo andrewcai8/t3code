@@ -1,7 +1,8 @@
-import { AuthAccessWriteScope, ProvisionReadiness } from "@t3tools/contracts";
-import { Schema } from "effect";
-import type { RecordProvisionPhase } from "./provisionTiming.ts";
+import { AuthAccessWriteScope } from "@t3tools/contracts/auth";
+import { ProvisionReadiness } from "@t3tools/contracts/environmentProvisioning";
+import * as Schema from "effect/Schema";
 import { spawnDetachedScript } from "./guestInit.ts";
+import type { RecordProvisionPhase } from "./provisionTiming.ts";
 
 /** Trusted host-local inputs. Package dependencies are installed on the target host when requested. */
 export interface RemotePreparationInput {

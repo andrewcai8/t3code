@@ -1,9 +1,9 @@
+import type { CommandId } from "@t3tools/contracts/baseSchemas";
 import {
-  type CommandId,
   isOrchestrationV2WorkActive,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import type * as DateTime from "effect/DateTime";
 
 /**

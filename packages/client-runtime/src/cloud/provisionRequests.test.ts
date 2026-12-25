@@ -1,11 +1,10 @@
-import {
-  EnvironmentId,
-  type EnvironmentProvisionInput,
-  type EnvironmentProvisionResult,
-  ProviderDriverKind,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  EnvironmentProvisionInput,
+  EnvironmentProvisionResult,
+} from "@t3tools/contracts/environmentControl";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it, vi } from "vite-plus/test";
-
 import {
   createProvisionRequestStore,
   PROVISION_IN_PROGRESS_MESSAGE,

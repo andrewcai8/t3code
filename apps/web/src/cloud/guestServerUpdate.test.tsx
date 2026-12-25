@@ -1,7 +1,9 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type { ReactElement } from "react";
-import { AsyncResult } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { ServerUpdateAction } from "../components/ServerUpdateAction";
+import { describeUpgradeResult, resolveServerUpdatePath } from "./guestServerUpdate";
 
 const testState = vi.hoisted(() => ({
   updateServer: vi.fn(),
@@ -35,6 +37,7 @@ vi.mock("gt-react", async (importOriginal) => {
   return { ...original, useGT: () => sourceGT, useMessages: () => original.mSource };
 });
 vi.mock("~/state/server", () => ({
+  providersByEnvironmentIgnoringCheckedAtAtom: "providers",
   serverEnvironment: testState.commands,
 }));
 vi.mock("~/state/use-atom-command", () => ({
@@ -71,9 +74,6 @@ vi.mock("~/cloud/provisionedSandboxLeases", () => ({
 vi.mock("~/components/ui/toast", () => ({
   toastManager: { add: testState.toast },
 }));
-
-import { ServerUpdateAction } from "../components/ServerUpdateAction";
-import { describeUpgradeResult, resolveServerUpdatePath } from "./guestServerUpdate";
 
 async function flushPromises(): Promise<void> {
   await Promise.resolve();

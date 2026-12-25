@@ -2,17 +2,17 @@
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import { assert, it as effectIt } from "@effect/vitest";
-import { USAGE_CONTRACT_VERSION, UsageSummary } from "@t3tools/contracts";
+import { USAGE_CONTRACT_VERSION, UsageSummary } from "@t3tools/contracts/usage";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { BoxUsageStore } from "../usage/boxUsage.ts";
+import type { ProvisionedLease } from "./ProvisionedLeaseRegistry.ts";
 import { observeLease, pullLeaseUsage, readLeaseUsage, shellActivity } from "./leaseActivity.ts";
 import { ownerChat } from "./provisionedChats.ts";
 import { boxShell, boxThread } from "./shellTestFixture.ts";
-import type { ProvisionedLease } from "./ProvisionedLeaseRegistry.ts";
 
 vi.mock("./provisionedChats.ts", async (importOriginal) => {
   const original = await importOriginal<typeof import("./provisionedChats.ts")>();

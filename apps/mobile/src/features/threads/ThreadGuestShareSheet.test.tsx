@@ -1,14 +1,11 @@
-import {
-  AuthFilesystemReadScope,
-  EnvironmentId,
-  GuestShareId,
-  ThreadId,
-  type ThreadGuestShare,
-} from "@t3tools/contracts";
+import { AuthFilesystemReadScope } from "@t3tools/contracts/auth";
+import { EnvironmentId, GuestShareId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadGuestShare } from "@t3tools/contracts/guestShare";
 import * as DateTime from "effect/DateTime";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
+import { ThreadGuestShareSheet } from "./ThreadGuestShareSheet";
 
 const { Slot, sharing, created } = vi.hoisted(() => ({
   Slot: ({ children }: { children?: ReactNode }) => children,
@@ -99,8 +96,6 @@ vi.mock("../../components/ui/ScreenContent", () => ({ ScreenContent: Slot }));
 vi.mock("../../components/ui/Dialog", () => ({}));
 vi.mock("../../native/StackHeader", () => ({ NativeStackScreenOptions: () => null }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: () => true }));
-
-import { ThreadGuestShareSheet } from "./ThreadGuestShareSheet";
 
 it.each(["expired", "stopped", "redeemed"] as const)(
   "hides a created link after it is %s, while keeping it through projection catch-up",

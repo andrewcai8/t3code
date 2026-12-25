@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/global-timers -- this Promise helper backs off between E2B requests outside Effect.
-import { ProviderStartFailure } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
+import { ProviderStartFailure } from "@t3tools/contracts/environmentControl";
 import { SandboxError, ServiceBusyError } from "e2b";
+import * as Schema from "effect/Schema";
 
 /**
  * One E2B connect request. Restoring a box paused for hours took 70 s before

@@ -1,5 +1,5 @@
 import * as Dialog from "../../components/ui/Dialog";
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage, gitCommandErrorDetail } from "@t3tools/client-runtime/errors";
 import {
   CommonActions,
   useRoute,
@@ -16,7 +16,9 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useProjects } from "../../state/entities";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -32,6 +34,7 @@ import {
   makeNewTaskBranchCheckouts,
 } from "./new-task-branch-checkout";
 import { liveNewTaskFlowKeys, newTaskFlowKey } from "./new-task-flow-state";
+import { useEnvironmentProjectsLoading } from "./use-environment-projects-loading";
 import { AppBar } from "../../components/ui/AppBar";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
 
@@ -39,6 +42,7 @@ import { ThreadScreenFallback } from "./ThreadScreenHost";
 import { NewTaskDraftScreen } from "./NewTaskDraftScreen";
 
 import type { NewTaskDraftRouteParams } from "./thread-route-state";
+
 export type { NewTaskDraftRouteParams } from "./thread-route-state";
 
 const branchCheckouts = makeNewTaskBranchCheckouts({
@@ -70,7 +74,9 @@ const branchCheckouts = makeNewTaskBranchCheckouts({
       const error = squashAtomCommandFailure(result);
       void getMessages().then((m) => {
         const message =
-          errorDisplayMessage(error, m) ?? m(msg("The branch could not be checked out."));
+          gitCommandErrorDetail(error) ??
+          errorDisplayMessage(error, m) ??
+          m(msg("The branch could not be checked out."));
         Dialog.alert(
           m(msg("Could not switch branch")),
           request.branchOptional
@@ -150,6 +156,23 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
         catalogState.hasConnectingEnvironment &&
         catalogState.connectionError === null));
 
+  const incomingShareId = Array.isArray(params.incomingShareId)
+    ? params.incomingShareId[0]
+    : params.incomingShareId;
+  const routeEnvironmentLoading = useEnvironmentProjectsLoading(
+    incomingShareId && initialProjectRef.environmentId
+      ? EnvironmentId.make(initialProjectRef.environmentId)
+      : null,
+  );
+  // Other environments can load first; the draft would fall back to one of their projects.
+  const waitingForShareProject = Boolean(
+    incomingShareId &&
+    initialProjectRef.environmentId &&
+    initialProjectRef.projectId &&
+    !checkoutProject &&
+    routeEnvironmentLoading,
+  );
+
   // The checkout is keyed by its request, so a reconnect that drops and
   // restores the project reads the same checkout instead of running another.
   const flowKey = newTaskFlowKey(currentRoute);
@@ -218,22 +241,18 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
 
   return (
     <>
-      {preparingBranch ? (
+      {waitingForShareProject || preparingBranch ? (
         <ThreadScreenFallback header={<AppBar title={gt`New thread`} onBack={goBack} />}>
           <View className="flex-1 items-center justify-center bg-screen">
             <Text className="text-foreground">
-              <T>Switching branch...</T>
+              {waitingForShareProject ? gt`Connecting to environment` : <T>Switching branch...</T>}
             </Text>
           </View>
         </ThreadScreenFallback>
       ) : (
         <NewTaskDraftScreen
           initialProjectRef={preparedProjectRef}
-          incomingShareId={
-            Array.isArray(params.incomingShareId)
-              ? params.incomingShareId[0]
-              : params.incomingShareId
-          }
+          incomingShareId={incomingShareId}
           draftId={draftId}
         />
       )}

@@ -1,11 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- this fixture exercises the SDK's real HTTP serialization.
 import * as NodeHttp from "node:http";
-import { ProvisionOperation, provisionSandboxId } from "@t3tools/contracts";
+import { it } from "@effect/vitest";
+import { ProvisionOperation, provisionSandboxId } from "@t3tools/contracts/environmentProvisioning";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { afterEach, describe, expect } from "vite-plus/test";
-import { it } from "@effect/vitest";
-
 import {
   createNamespaceAllocationClient,
   makeNamespaceAllocationPorts,

@@ -1,12 +1,12 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the persistence boundary hashes canonical immutable requests.
 import * as NodeCrypto from "node:crypto";
+import type { ProvisionRequestId } from "@t3tools/contracts/environmentControl";
 import {
   DurableProvisionRequest,
   ProvisionOperation,
   ProvisionOperationState,
   ProvisionRequestConflict,
-  type ProvisionRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentProvisioning";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

@@ -4,8 +4,6 @@ import {
   CommandId,
   MessageId,
   NodeId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
@@ -13,21 +11,21 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-
-import * as EffectWorker from "./EffectWorker.ts";
-import * as EffectOutbox from "./EffectOutbox.ts";
-import * as EventSink from "./EventSink.ts";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import * as ProjectionStore from "./ProjectionStore.ts";
-import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 
 it.effect("keeps a turn start dispatched while startup recovery is still running", () => {
   const recoveringThreadId = ThreadId.make("thread_recovery_during_dispatch");
@@ -59,13 +57,14 @@ it.effect("keeps a turn start dispatched while startup recovery is still running
     Layer.provideMerge(
       Layer.mergeAll(
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          endDeletedThreadProviderWork: Effect.void,
           getRecoveryThreadIds: () => Effect.succeed([recoveringThreadId]),
           // A reactor dispatches a turn while recovery is still reconciling other threads.
           getRuntimeRecoveryProjection: () => dispatchDuringRecovery.pipe(Effect.as(projection)),
         }),
         Layer.mock(EventSink.EventSinkV2)({}),
         IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
-        EffectOutbox.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+        EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
       ),
     ),
   );
@@ -126,7 +125,9 @@ it.effect(
       Layer.provide(ServerSettings.layerTest()),
       Layer.provide(
         Layer.mergeAll(
+          SqlitePersistence.layerMemory,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            endDeletedThreadProviderWork: Effect.void,
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
           }),
@@ -388,6 +389,7 @@ it.effect.each([
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          endDeletedThreadProviderWork: Effect.void,
           getRecoveryThreadIds: () => Effect.succeed([threadId]),
           // Like the store, recovery state carries only provider turns that have not ended.
           getRuntimeRecoveryProjection: () =>
@@ -417,6 +419,7 @@ it.effect.each([
             return Effect.succeed([]);
           },
         }),
+        SqlitePersistence.layerMemory,
         IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
         Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
           runRecoveryOnce: Effect.succeed(false),

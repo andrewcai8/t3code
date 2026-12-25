@@ -2,17 +2,16 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import { IsoDateTime } from "@t3tools/contracts/baseSchemas";
 import {
   EnvironmentProvisionInput,
-  IsoDateTime,
   ProvisionRequestId,
-  type ProvisionOperation,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import type { ProvisionOperation } from "@t3tools/contracts/environmentProvisioning";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { canonicalRepository } from "./config.ts";
 import {
   GitRevision,
   provisionDigest,
@@ -20,6 +19,7 @@ import {
   writeOnce,
   writeReplace,
 } from "./ProvisionPreparation.ts";
+import { canonicalRepository } from "./config.ts";
 
 /**
  * Per repository, a box that already cloned it and ran its prepare commands, kept for new chats to

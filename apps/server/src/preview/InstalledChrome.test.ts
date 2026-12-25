@@ -4,7 +4,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as PlatformError from "effect/PlatformError";
 
 import * as InstalledChrome from "./InstalledChrome.ts";

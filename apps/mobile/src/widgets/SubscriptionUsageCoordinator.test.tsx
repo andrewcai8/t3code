@@ -59,7 +59,19 @@ vi.mock("../state/presentation", async () => {
   const { Atom } = await import("effect/reactivity");
   return {
     environmentPresentations: {
-      presentationsWithProvidersAtom: Atom.make(new Map()),
+      // One live machine: with none, the widget keeps its last snapshot.
+      presentationsWithProvidersAtom: Atom.make(
+        new Map([
+          [
+            "environment-1",
+            {
+              entry: { target: { label: "Laptop" } },
+              connection: { phase: "connected" },
+              serverConfig: { providers: [] },
+            },
+          ],
+        ]),
+      ),
     },
   };
 });

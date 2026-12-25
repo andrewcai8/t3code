@@ -9,13 +9,14 @@ import {
   type ProcessExit,
   type SpawnedMspConnection,
 } from "@muse-code/sdk";
-import type { RuntimeMode } from "@t3tools/contracts";
 import { agentGitOverrides } from "@t3tools/provider-core/server/instanceEnvironment";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { makeMuseEnvironment } from "./capabilities.ts";
 
 export class MuseSdkError extends Schema.TaggedError<MuseSdkError>()("MuseSdkError", {
   operation: Schema.String,
@@ -65,7 +66,6 @@ export interface MuseSdkHostOptions {
   readonly onProcessSpawn?: (pid: number) => void;
 }
 
-import { makeMuseEnvironment } from "./capabilities.ts";
 export { makeMuseEnvironment };
 
 function museVerbatimPath(path: string): string {

@@ -1,10 +1,9 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { connectionBox } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { useContext, useState } from "react";
-
 import { useVisibleInterval } from "../../hooks/useVisibleInterval";
 import { type EnvironmentPresentation, useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";

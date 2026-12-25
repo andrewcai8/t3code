@@ -4,8 +4,8 @@
  * separately: `create`, `memory`, `presence`, `resume`, `dispose` (which deletes every box the
  * state file names). Exits nonzero on a failed check.
  */
-import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import {
@@ -14,18 +14,21 @@ import {
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
   AuthWebSocketTicketResult,
+} from "@t3tools/contracts/auth";
+import {
   CommandId,
   EnvironmentId,
   MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProvisionRequestId,
-  ThreadId,
-  WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environment";
+import { ProvisionRequestId } from "@t3tools/contracts/environmentControl";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import {
   PROVISIONED_ENVIRONMENT_GATEWAY_PREFIX,
@@ -33,21 +36,24 @@ import {
 } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as Redacted from "effect/Redacted";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { RpcClient, RpcSerialization } from "effect/rpc";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
-
 import { advanceTurn, initialProgress } from "./turnProgress.ts";
 
 const argument = (name: string, fallback?: string) => {

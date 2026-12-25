@@ -1,10 +1,10 @@
 // oxlint-disable effecttsgo/global-date -- this registry uses ISO timestamps at the server boundary.
-import { EnvironmentProvisionInput } from "@t3tools/contracts";
-import { retentionExpired } from "./retention.ts";
+import { EnvironmentProvisionInput } from "@t3tools/contracts/environmentControl";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { NamespaceResource } from "./namespaceProvisioner.ts";
+import { retentionExpired } from "./retention.ts";
 
 export const ProvisionedLeaseState = Schema.Literals([
   "active",

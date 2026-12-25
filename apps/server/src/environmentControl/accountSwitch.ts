@@ -6,19 +6,20 @@
  *
  * @module environmentControl/accountSwitch
  */
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  defaultInstanceIdForDriver,
   type EnvironmentProvisionSwitchAccountResult,
   type GuestAccountCredential,
   GuestAccountSwitchInput,
   GuestAccountSwitchResult,
   type ProvisionedChat,
-  ProviderDriverKind,
   SwitchableAccountDriver,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+} from "@t3tools/contracts/providerInstance";
 import * as Schema from "effect/Schema";
-
 import {
   leaseAccounts,
   type AccountLimit,

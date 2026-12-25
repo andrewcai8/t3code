@@ -1,37 +1,38 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Loopback HTTP fixture servers bind ephemeral local ports for transport tests.
 import * as NodeHttp from "node:http";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { McpServerName, type ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import {
   EnvironmentId,
   EventId,
-  McpServerName,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ThreadShell,
-  ProviderInstanceId,
   ProviderThreadId,
-  type ResolvedMcpServer,
   RunId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import { parseMcpToolAddress } from "@t3tools/shared/t3McpToolPresentation";
 import * as Deferred from "effect/Deferred";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as NetAddress from "effect/net/NetAddress";
 import * as Path from "effect/Path";
-import type { McpSchema } from "effect/ai";
-import { HttpRouter, HttpServer } from "effect/http";
-import { TestClock } from "effect/testing";
-
+import type * as McpSchema from "effect/ai/McpSchema";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as NetAddress from "effect/net/NetAddress";
+import * as TestClock from "effect/testing/TestClock";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -42,8 +43,8 @@ import * as McpGatewayHttp from "./McpGatewayHttp.ts";
 import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
-import { agentTools } from "./resolveAgentTools.ts";
 import * as UserMcpProxy from "./UserMcpProxy.ts";
+import { agentTools } from "./resolveAgentTools.ts";
 
 const environmentId = EnvironmentId.make("environment-user-mcp");
 const threadId = ThreadId.make("thread-user-mcp");
@@ -1076,6 +1077,10 @@ const gatewayHarness = Effect.gen(function* () {
     },
   };
 
+  const mcpServers = {
+    [oauthServer.name]: { enabled: true, transport: oauthServer.transport },
+  };
+
   const baseServices = yield* Layer.build(
     Layer.mergeAll(
       McpProviderSessions.layer,
@@ -1118,14 +1123,7 @@ const gatewayHarness = Effect.gen(function* () {
         McpGatewayHttp.layer.pipe(
           Layer.provide(Layer.succeedContext(baseServices)),
           Layer.provide(projections),
-          Layer.provide(
-            ServerSettings.ServerSettingsService.layerTest({
-              mcpGatewayEnabled: true,
-              mcpServers: {
-                appllama: { enabled: true, transport: oauthServer.transport },
-              },
-            }),
-          ),
+          Layer.provide(ServerSettings.ServerSettingsService.layerTest({ mcpServers })),
         ),
       ),
     ),
@@ -1193,7 +1191,9 @@ const gatewayHarness = Effect.gen(function* () {
   const proxy = yield* Effect.service(UserMcpProxy.UserMcpProxy).pipe(Effect.provide(proxyCtx));
   return {
     upstream,
-    gateway,
+    policyChanged: gateway
+      .policyChanged({ ...DEFAULT_SERVER_SETTINGS, mcpServers })
+      .pipe(Effect.provide(projections)),
     proxy,
     scope: scopeFor(issued.config.providerSessionId),
     noticesWritten,
@@ -1203,7 +1203,7 @@ const gatewayHarness = Effect.gen(function* () {
 it.live("closes gateway-routed OAuth sessions on policyChanged while sparing stdio servers", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { upstream, gateway, proxy, scope } = yield* gatewayHarness;
+      const { upstream, policyChanged, proxy, scope } = yield* gatewayHarness;
       const localBefore = yield* proxy.callTool(scope, {
         server: "local",
         tool: "whoami",
@@ -1222,7 +1222,7 @@ it.live("closes gateway-routed OAuth sessions on policyChanged while sparing std
       const initsBefore = upstream.hits.filter(
         (hit) => hit.path === "/oauth-upstream" && hit.rpc === "initialize",
       ).length;
-      yield* gateway.policyChanged;
+      yield* policyChanged;
       assert.isTrue(isRunning(localPid));
       const shotAfterPolicy = yield* proxy.callTool(scope, {
         server: "appllama",

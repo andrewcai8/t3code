@@ -1,18 +1,18 @@
+import type { McpServerProjectOverride } from "@t3tools/contracts/agentTools";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ManagedPolicySetting } from "@t3tools/contracts/managedPolicy";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isRuntimeModeAbove, type RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   DEFAULT_SERVER_SETTINGS,
-  globalIdleCompaction,
-  isRuntimeModeAbove,
-  type ManagedPolicySetting,
-  ModelSelection,
   ProjectSettingsOverrides,
-  type RuntimeMode,
   ServerSettings,
   withIdleCompaction,
-} from "@t3tools/contracts";
+  globalIdleCompaction,
+} from "@t3tools/contracts/settings";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
-
 import { mapSettingsSecrets } from "../settingsSecrets.ts";
 
 const encodeSettings = Schema.encodeSync(ServerSettings);
@@ -24,12 +24,18 @@ const decodeModelSelectionExit = Schema.decodeUnknownExit(ModelSelection);
 const PROJECT_OVERRIDE_KEYS: ReadonlySet<string> = new Set(
   Object.keys(ProjectSettingsOverrides.fields),
 );
-/** Per-project stores; admins lock the top-level key and the lock reaches every project. */
+/**
+ * Per-project stores; admins lock the top-level key and the lock reaches every project. The
+ * telemetry level is each user's choice: a policy can turn telemetry off with `telemetry: false`
+ * and can never raise it.
+ */
 const UNMANAGEABLE_KEYS: ReadonlySet<string> = new Set([
   "projectSettingsOverrides",
   "projectAgentBrowserAccessOverrides",
   "projectAutoPullOverrides",
   "projectScriptOverrides",
+  "telemetryTier",
+  "telemetryTierUpdatedAt",
 ]);
 
 /**
@@ -394,6 +400,41 @@ const clampDefaultRuntimeModes = (
   };
 };
 
+const mapProjectMcpServers = (
+  settings: ServerSettings,
+  map: (
+    server: McpServerProjectOverride,
+    projectId: ProjectId,
+    name: string,
+  ) => McpServerProjectOverride,
+): ServerSettings => ({
+  ...settings,
+  projectSettingsOverrides: Object.fromEntries(
+    Object.entries(settings.projectSettingsOverrides).map(([id, overrides]) => {
+      const projectId = ProjectId.make(id);
+      if (overrides.mcpServers === undefined) return [projectId, overrides];
+      const mcpServers = Object.fromEntries(
+        Object.entries(overrides.mcpServers).map(([name, server]) => [
+          name,
+          map(server, projectId, name),
+        ]),
+      );
+      return [projectId, { ...overrides, mcpServers }];
+    }),
+  ),
+});
+
+/** A project server's own startup choice would otherwise win over the locked `eagerMcpServers`. */
+const withoutProjectStartupChoices = (settings: ServerSettings) =>
+  mapProjectMcpServers(settings, ({ eager: _, ...server }) => server);
+
+/** Puts back the choices the lock hides, which a client saving a whole project entry leaves out. */
+const withStoredStartupChoices = (settings: ServerSettings, stored: ServerSettings) =>
+  mapProjectMcpServers(settings, (server, projectId, name) => {
+    const eager = stored.projectSettingsOverrides[projectId]?.mcpServers?.[name]?.eager;
+    return server.transport === undefined || eager === undefined ? server : { ...server, eager };
+  });
+
 /**
  * Every path a policy can manage, with its built-in default. Fields come from the schema, since
  * optional ones have no default to find; keys from the default cover records.
@@ -574,6 +615,7 @@ export function makeManagedSettings(
   }));
   const lockedPaths = locks.map((entry) => entry.path);
   const idleCompactionLocked = lockedPaths.includes("idleCompaction");
+  const startupLocked = lockedPaths.includes("eagerMcpServers");
   const lockCache = new WeakMap<ServerSettings, ServerSettings>();
 
   const applyLocks = (current: ServerSettings): ServerSettings => {
@@ -594,7 +636,8 @@ export function makeManagedSettings(
               encodeSettings(current),
             ),
           );
-    const derived = idleCompactionLocked ? syncIdleCompaction(locked) : locked;
+    const synced = idleCompactionLocked ? syncIdleCompaction(locked) : locked;
+    const derived = startupLocked ? withoutProjectStartupChoices(synced) : synced;
     const result =
       maxRuntimeMode === undefined ? derived : clampDefaultRuntimeModes(derived, maxRuntimeMode);
     lockCache.set(current, result);
@@ -636,7 +679,11 @@ export function makeManagedSettings(
         }, tree),
       after,
     );
-    return { _tag: "Allowed", settings: decodeSettings(kept) };
+    const settings = decodeSettings(kept);
+    return {
+      _tag: "Allowed",
+      settings: startupLocked ? withStoredStartupChoices(settings, current) : settings,
+    };
   };
 
   // The paths keepStored puts back: each default, cut at an atomic setting, and the legacy key a

@@ -1,9 +1,8 @@
+import { describe, expect, it } from "@effect/vitest";
+import { type AuthEnvironmentScope, AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import {
-  type AuthEnvironmentScope,
-  AuthStandardClientScopes,
-  type DesktopSshEnvironmentTarget,
-  EnvironmentId,
-  ORCHESTRATION_PROTOCOL_VERSION,
   DiscoveredProvisionedEnvironment,
   type EnvironmentProvisionAttachInput,
   type EnvironmentProvisionAttachResult,
@@ -12,15 +11,15 @@ import {
   type EnvironmentProvisionTouchInput,
   type EnvironmentControlPresenceInput,
   type EnvironmentControlPresenceResult,
-  WS_METHODS,
-  type OrchestrationProjectShell,
+  type ProvisionedChat,
+} from "@t3tools/contracts/environmentControl";
+import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import {
   type OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadShell,
-  ProjectId,
-  type ProvisionedChat,
-  ThreadId,
-} from "@t3tools/contracts";
-import { describe, expect, it } from "@effect/vitest";
+} from "@t3tools/contracts/orchestrationV2";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -34,12 +33,17 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
-
-import * as ClientCapabilities from "../platform/capabilities.ts";
+import * as TestClock from "effect/testing/TestClock";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
+import { newChatRunTargets, provisionedBox } from "../cloud/provisioning.ts";
+import * as ClientCapabilities from "../platform/capabilities.ts";
+import * as Persistence from "../platform/persistence.ts";
+import * as RpcHttp from "../rpc/http.ts";
+import * as RpcSession from "../rpc/session.ts";
+import { v2ShellSnapshot, v2ThreadShell } from "../state/orchestrationV2TestFixtures.ts";
+import { PairingRedemption } from "./boxPairing.ts";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -53,7 +57,6 @@ import {
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
-import * as ConnectionResolver from "./resolver.ts";
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
@@ -66,25 +69,20 @@ import {
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "./model.ts";
-import * as Persistence from "../platform/persistence.ts";
-import { newChatRunTargets, provisionedBox } from "../cloud/provisioning.ts";
-import { PairingRedemption } from "./boxPairing.ts";
 import type { PairingConnectionInput } from "./onboarding.ts";
+import * as Onboarding from "./onboarding.ts";
+import { followPlatformRegistrations } from "./platformRegistrations.ts";
+import { UserPresence, makeUserPresence } from "./presence.ts";
 import {
   type EnvironmentConnectionPresentation,
   presentEnvironmentConnection,
 } from "./presentation.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
-import * as Onboarding from "./onboarding.ts";
 import * as EnvironmentRegistry from "./registry.ts";
-import * as RpcHttp from "../rpc/http.ts";
+import * as ConnectionResolver from "./resolver.ts";
 import { connectionRouteId, connectionRoutes, routeHttpBaseUrl } from "./routes.ts";
-import * as RpcSession from "../rpc/session.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
-import { UserPresence, makeUserPresence } from "./presence.ts";
-import { followPlatformRegistrations } from "./platformRegistrations.ts";
-import { v2ShellSnapshot, v2ThreadShell } from "../state/orchestrationV2TestFixtures.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),

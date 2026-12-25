@@ -1,44 +1,38 @@
-import { expect, it } from "@effect/vitest";
-import { noPeerLinksLayer } from "../home/HomeTestkit.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  CLOUD_FORKS_ENVIRONMENT_ID,
-  EnvironmentId,
-  type FleetInvokeInput,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
-  type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CLOUD_FORKS_ENVIRONMENT_ID, type FleetInvokeInput } from "@t3tools/contracts/home";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as ServerConfig from "../config.ts";
-import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as FleetBroker from "../home/FleetBroker.ts";
 import * as FleetService from "../home/FleetService.ts";
 import * as HomeService from "../home/HomeService.ts";
+import { noPeerLinksLayer } from "../home/HomeTestkit.ts";
 import * as WorktreeForks from "../home/WorktreeForks.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Project from "../project/ProjectService.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { routeHome, runAsHome } from "./homeRouting.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as McpToolAccess from "./McpToolAccess.ts";
+import { routeHome, runAsHome } from "./homeRouting.ts";
+import * as HomeHandlers from "./toolkits/home/handlers.ts";
+import { HomeToolkit } from "./toolkits/home/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
-import * as HomeHandlers from "./toolkits/home/handlers.ts";
-import * as McpToolAccess from "./McpToolAccess.ts";
-import { HomeToolkit } from "./toolkits/home/tools.ts";
 
 const box = EnvironmentId.make("box-a");
 const sibling = EnvironmentId.make("box-b");

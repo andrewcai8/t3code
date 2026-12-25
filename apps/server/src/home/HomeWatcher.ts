@@ -5,28 +5,27 @@
  *
  * @module HomeWatcher
  */
+import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   type FleetActor,
   type FleetRequest,
   FleetResults,
   type HomeSettings,
   type HomeWatchEvent,
   isHomeThreadId,
+} from "@t3tools/contracts/home";
+import {
   OrchestratorMcpFailure,
   type OrchestratorMcpThreadStatus,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as FleetBroker from "./FleetBroker.ts";
 import { FleetService } from "./FleetServiceTag.ts";
@@ -341,7 +340,7 @@ const make = Effect.gen(function* () {
                 threadId: item.threadId,
                 title: item.title,
                 status: item.status,
-                latestRunId: item.latestRunId,
+                latestRunId: item.latestRunId ?? null,
                 pending,
               },
             } satisfies ThreadRead;

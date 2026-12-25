@@ -4,11 +4,13 @@
  * other cloud chats as environments, and runs a relayed request on its target box, waking it first.
  * Boxes never hold a host credential; the host decides what each sees.
  */
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  type DiscoveredProvisionedEnvironment,
+  ProvisionRequestId,
+} from "@t3tools/contracts/environmentControl";
 import {
   CLOUD_FORKS_ENVIRONMENT_ID,
-  type DiscoveredProvisionedEnvironment,
-  defaultInstanceIdForDriver,
-  EnvironmentId,
   type FleetActor,
   type FleetEnvironment,
   type FleetHostRegistration,
@@ -18,16 +20,13 @@ import {
   type FleetInvokeInput,
   type FleetResult,
   FleetResults,
-  MessageId,
-  OrchestratorMcpFailure,
-  ProvisionRequestId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/home";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { defaultInstanceIdForDriver } from "@t3tools/contracts/providerInstance";
 import { THREAD_LINK_PROTOCOL } from "@t3tools/shared/threadLinks";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -41,18 +40,18 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
-
 import { listThreadPage } from "../home/FleetService.ts";
 import { CHANGES_STATE } from "../mcp/homeRouting.ts";
 import * as BoxFleetClient from "./BoxFleetClient.ts";
 import * as EnvironmentControl from "./EnvironmentControl.ts";
 import { listProvisionedEnvironments } from "./ProvisionDiscovery.ts";
-import { createProvisionedLeaseRegistry, type RemoteAccess } from "./ProvisionedLeaseRegistry.ts";
-import { createProvisionedChatStore } from "./provisionedChats.ts";
 import { ProvisionOperationStore } from "./ProvisionOperationStore.ts";
+import { createProvisionedLeaseRegistry, type RemoteAccess } from "./ProvisionedLeaseRegistry.ts";
 import * as WorkerForks from "./WorkerForks.ts";
 import { tryCloudPromise } from "./cloudPromiseError.ts";
+import { createProvisionedChatStore } from "./provisionedChats.ts";
 
 /** The environment every box is offered for starting a chat on a fresh cloud machine. */
 export const NEW_CLOUD_CHAT_ENVIRONMENT_ID = EnvironmentId.make("cloud:new-chat");
@@ -402,12 +401,13 @@ const make = Effect.gen(function* () {
     const thread = listed.value.threads.find(
       (candidate) => candidate.threadId === provisioned.value.threadId,
     );
-    if (thread === undefined) return yield* stillStarting;
+    const projectId = thread?.projectId ?? listed.value.projectId;
+    if (thread === undefined || projectId === null) return yield* stillStarting;
     const launched = {
       threadId: thread.threadId,
-      projectId: thread.projectId,
+      projectId,
       modelSelection,
-      runId: thread.latestRunId,
+      runId: thread.latestRunId ?? null,
       status: thread.status === "idle" ? null : thread.status,
     } satisfies FleetResult<"threads.launch">;
     return withLegacyLink(result.environment.environmentId, launched, input.title);

@@ -1,11 +1,9 @@
 import { cloudEnvironmentLabel } from "@t3tools/client-runtime/cloud";
-import type { ProvisionProvider } from "@t3tools/contracts";
+import type { ProvisionProvider } from "@t3tools/contracts/environmentControl";
+import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { mSource, msg, useGT, useMessages } from "gt-react";
 import { CloudIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
-
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
-
 import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
 import type { MessageResolver } from "~/i18n/messages";

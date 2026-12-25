@@ -2,18 +2,14 @@
  * Host-level settings defaults (`settings-defaults.json`, outside `userdata/`).
  * Never locks UI edits and degrades to built-in defaults with a warning when invalid.
  */
-import {
-  DEFAULT_SERVER_SETTINGS,
-  type ManagedPolicySetting,
-  ServerSettings,
-} from "@t3tools/contracts";
+import type { ManagedPolicySetting } from "@t3tools/contracts/managedPolicy";
+import { DEFAULT_SERVER_SETTINGS, ServerSettings } from "@t3tools/contracts/settings";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
-
 import * as ManagedSettings from "./policy/managedSettings.ts";
 
 const encodeServerSettings = Schema.encodeSync(ServerSettings);

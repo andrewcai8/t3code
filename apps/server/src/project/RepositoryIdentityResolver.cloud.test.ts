@@ -1,9 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { cloneRepository } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import { cloneRepository } from "@t3tools/contracts/repositoryClone";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-
 import * as ProcessRunner from "../processRunner.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 

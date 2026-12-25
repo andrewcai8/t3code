@@ -1,6 +1,5 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { Fragment } from "react";
-
 import { useRemoteConnectionStatus } from "../../state/use-remote-environment-registry";
 import { CloudComputeControls } from "./CloudComputeControls";
 import { ProvisionedEnvironmentRows } from "./ProvisionedEnvironmentRows";

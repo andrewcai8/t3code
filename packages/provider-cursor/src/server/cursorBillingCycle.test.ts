@@ -1,8 +1,9 @@
 import { expect, it } from "@effect/vitest";
-import { NodeServices } from "@effect/platform-node";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import * as Effect from "effect/Effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import cursorPeriod from "./testFixtures/cursorPeriod.json" with { type: "json" };
 import { readCursorUsageLimits } from "./usageLimits.ts";
 

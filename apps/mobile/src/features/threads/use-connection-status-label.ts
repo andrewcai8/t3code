@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { connectionStatusName } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts";
-
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { environmentCatalog } from "../../connection/catalog";
 
 /** What the connection status calls `environmentId`: a cloud box goes by its role. */

@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/global-date -- Modal deadlines and snapshot ages are wall-clock times at the SDK boundary.
 // oxlint-disable effecttsgo/node-builtin-import -- the Promise box API backs off between Modal SDK retries outside Effect.
 import * as NodeTimersPromises from "node:timers/promises";
+import type { ProvisionOperation } from "@t3tools/contracts/environmentProvisioning";
 import {
   InternalFailure,
   ModalClient,
@@ -8,30 +9,28 @@ import {
   ResourceExhaustedError,
   type Sandbox,
 } from "modal";
-import type { ProvisionOperation } from "@t3tools/contracts";
-
-import type { ProvisionRuntimeArtifact } from "./config.ts";
-import { ProvisionedSandboxMissing } from "./driver.ts";
-import { backUpBox, withinBudget } from "./boxBackup.ts";
-import { readBoxHealth } from "./boxHealth.ts";
-import { GUEST_INIT_SOCKET, guestInitScript } from "./guestInit.ts";
-import { withGuestProviderInstall } from "./guestProviderInstall.ts";
-import { makeModalChatStore, type ModalChatRecord, type ModalDiskSave } from "./modalChatStore.ts";
 import { makeNamespacePublisher, mintNamespacePairing } from "./NamespaceProvisionRuntime.ts";
-import { NamespaceProxyManager, type NamespaceProxyLease } from "./namespaceProxy.ts";
 import {
   desiredRuntime,
   fileDigest,
   followedBranch,
   type ProvisionPreparationManifest,
 } from "./ProvisionPreparation.ts";
+import { backUpBox, withinBudget } from "./boxBackup.ts";
+import { readBoxHealth } from "./boxHealth.ts";
+import type { ProvisionRuntimeArtifact } from "./config.ts";
+import { ProvisionedSandboxMissing } from "./driver.ts";
+import { GUEST_INIT_SOCKET, guestInitScript } from "./guestInit.ts";
+import { withGuestProviderInstall } from "./guestProviderInstall.ts";
+import { makeModalChatStore, type ModalChatRecord, type ModalDiskSave } from "./modalChatStore.ts";
+import { NamespaceProxyManager, type NamespaceProxyLease } from "./namespaceProxy.ts";
 import { startProvisionPhase, type RecordProvisionPhase } from "./provisionTiming.ts";
-import { retentionTimeoutMs } from "./retention.ts";
 import {
   checkRemoteHost,
   prepareRemoteHost,
   type RemotePreparationPort,
 } from "./remotePreparation.ts";
+import { retentionTimeoutMs } from "./retention.ts";
 
 /** Modal ends a sandbox at this age without saving it, so upkeep snapshots it before then. */
 const BOX_LIFETIME_MS = 24 * 3_600_000;

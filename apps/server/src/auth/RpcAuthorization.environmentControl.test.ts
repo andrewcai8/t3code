@@ -1,10 +1,6 @@
-import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  WS_METHODS,
-} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
-
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { requiredScopeForRpcMethod } from "./RpcAuthorization.ts";
 
 describe("environment control RPC scopes", () => {

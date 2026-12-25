@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeStreamPromises from "node:stream/promises";
+import type { ProvisionOperation } from "@t3tools/contracts/environmentProvisioning";
 import {
   CommandExitError,
   E2B,
@@ -13,8 +14,21 @@ import {
   type E2BClientOpts,
   type Sandbox,
 } from "e2b";
-import type { ProvisionOperation } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { GuestNotServing } from "./ProvisionControl.ts";
+import {
+  desiredRuntime,
+  fileDigest,
+  followedBranch,
+  type ProvisionPreparationManifest,
+} from "./ProvisionPreparation.ts";
+import { backUpBox } from "./boxBackup.ts";
+import { readBoxHealth } from "./boxHealth.ts";
+import type { ProvisionRuntimeArtifact } from "./config.ts";
+import { credentialDestinations } from "./credentialDestinations.ts";
+import { connectResumingE2b, type E2bResumeRetry } from "./e2bResume.ts";
+import { withGuestProviderInstall } from "./guestProviderInstall.ts";
+import { startProvisionPhase, type RecordProvisionPhase } from "./provisionTiming.ts";
 import {
   brokerTokenScript,
   prepareRemoteHost,
@@ -22,22 +36,7 @@ import {
   sealWarmBase,
   type RemotePreparationPort,
 } from "./remotePreparation.ts";
-import { startProvisionPhase, type RecordProvisionPhase } from "./provisionTiming.ts";
-import { withGuestProviderInstall } from "./guestProviderInstall.ts";
-import type { ProvisionRuntimeArtifact } from "./config.ts";
-import {
-  desiredRuntime,
-  fileDigest,
-  followedBranch,
-  type ProvisionPreparationManifest,
-} from "./ProvisionPreparation.ts";
-
 import { retentionTimeoutMs, verifyRetentionDeadline } from "./retention.ts";
-import { credentialDestinations } from "./credentialDestinations.ts";
-import { connectResumingE2b, type E2bResumeRetry } from "./e2bResume.ts";
-import { GuestNotServing } from "./ProvisionControl.ts";
-import { backUpBox } from "./boxBackup.ts";
-import { readBoxHealth } from "./boxHealth.ts";
 
 const shellQuote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 /** Whole-host prepare: npm install + shallow clone + start T3. */

@@ -1,22 +1,17 @@
-import { expect, it } from "@effect/vitest";
-import { noPeerLinksLayer } from "./HomeTestkit.ts";
-import {
-  EnvironmentId,
-  type FleetHostRequest,
-  type FleetInvokeInput,
-  ThreadId,
-} from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { FleetHostRequest, FleetInvokeInput } from "@t3tools/contracts/home";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as FleetBroker from "./FleetBroker.ts";
+import { noPeerLinksLayer } from "./HomeTestkit.ts";
 
 const hub = EnvironmentId.make("hub");
 const studio = EnvironmentId.make("studio");

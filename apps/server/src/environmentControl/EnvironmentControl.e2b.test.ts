@@ -6,24 +6,24 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { expect, vi } from "vite-plus/test";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   EnvironmentControlError,
-  EnvironmentId,
   type EnvironmentProvisionUpgradeResult,
   ProvisionRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
+import { expect, vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { makeE2bProvisionRuntime } from "./E2bProvisionRuntime.ts";
 import {
   EnvironmentControl,
@@ -31,8 +31,8 @@ import {
   recoverRefusedResume,
   upgradeAfterResume,
 } from "./EnvironmentControl.ts";
-import { ProvisionPreparationManifest, provisionDigest } from "./ProvisionPreparation.ts";
 import { ProvisionOperationStore } from "./ProvisionOperationStore.ts";
+import { ProvisionPreparationManifest, provisionDigest } from "./ProvisionPreparation.ts";
 import { createProvisionedLeaseRegistry } from "./ProvisionedLeaseRegistry.ts";
 import { freePort, localPort, world, type Cleanups } from "./guestTestFixture.ts";
 

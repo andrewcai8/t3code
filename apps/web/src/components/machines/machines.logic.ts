@@ -1,4 +1,5 @@
-import type { EnvironmentId, HostResourcesSnapshot } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 
 /** Same freshness window `chooseLoadBalancedEnvironment` uses for a host's resources. */
 export const MACHINE_STALE_MS = 15_000;

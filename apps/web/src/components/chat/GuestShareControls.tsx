@@ -1,32 +1,22 @@
-import {
-  activeGuestShareLabel,
-  guestSharePermissionOptions,
-  guestLinkLifetime,
-  guestFullAccessWarning,
-  guestPermissionLabels,
-  guestPermissionDescriptions,
-  guestShareNotice,
-} from "@t3tools/client-runtime/state/guest-share";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { AuthOrchestrationOperateScope, AuthFilesystemReadScope } from "@t3tools/contracts/auth";
+import type { GuestMessageId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
-  AuthFilesystemReadScope,
-  guestSharePermission,
-  AuthOrchestrationOperateScope,
-  type ChatAttachment,
-  type GuestMessageId,
-  type GuestSharePermission,
-  type ScopedThreadRef,
   type ThreadGuestShare,
-} from "@t3tools/contracts";
-import { msg, T, useGT, useMessages, plural, part } from "gt-react";
+  guestSharePermission,
+  type GuestSharePermission,
+} from "@t3tools/contracts/guestShare";
+import { msg, T, useGT, plural, part, useMessages } from "gt-react";
 import { CheckIcon, CopyIcon, UserIcon } from "lucide-react";
 import { useState } from "react";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useDeadlinePassed } from "~/hooks/useDeadline";
@@ -56,6 +46,15 @@ import { buildExpandedImagePreview, type ExpandedImagePreview } from "./Expanded
 import { GuestMessageAttachments } from "./GuestMessageAttachments";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
 import { guestShareDialog } from "./guestShareDialogState";
+import {
+  activeGuestShareLabel,
+  guestSharePermissionOptions,
+  guestLinkLifetime,
+  guestFullAccessWarning,
+  guestPermissionLabels,
+  guestPermissionDescriptions,
+  guestShareNotice,
+} from "@t3tools/client-runtime/state/guest-share";
 
 const NO_THREAD = Atom.make(null);
 const selectGuestShare = (thread: EnvironmentThreadStructure | null) =>

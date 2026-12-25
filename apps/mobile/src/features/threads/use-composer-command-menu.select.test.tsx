@@ -1,10 +1,22 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as Effect from "effect/Effect";
+import * as Atom from "effect/reactivity/Atom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { useVisibleThreadShells } from "../../state/entities";
+import { projectEnvironment } from "../../state/projects";
+import { serverEnvironment } from "../../state/server";
+import { environmentThreadShells } from "../../state/threads";
+import {
+  composerContextImportsAtom,
+  getComposerDraftSnapshot,
+  setComposerContextImporting,
+} from "../../state/use-composer-drafts";
+import { useComposerCommandMenu } from "./use-composer-command-menu";
 
 vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
 vi.mock("../../state/orchestration", () => ({ orchestrationEnvironment: {} }));
@@ -21,9 +33,12 @@ vi.mock("../../state/threads", async () => {
   };
 });
 vi.mock("../../state/queries", () => ({
-  useComposerPathSearch: () => ({ entries: [], isPending: false }),
+  useComposerPathSearch: () => ({
+    entries: [{ path: "Foreign Subsidiaries", kind: "directory" }],
+    isPending: false,
+  }),
   useComposerPullRequestSearch: () => ({ entries: [], isPending: false, error: null }),
-  useThreadSearch: () => undefined,
+  useThreadSearch: () => ({ query: "", isPending: false, isSettled: false }),
 }));
 vi.mock("../../state/use-composer-drafts", async () => {
   const { Atom } = await import("effect/reactivity");
@@ -50,19 +65,6 @@ vi.mock("../../state/server", async () => {
     },
   };
 });
-
-import * as Effect from "effect/Effect";
-import { appAtomRegistry } from "../../state/atom-registry";
-import { useVisibleThreadShells } from "../../state/entities";
-import { projectEnvironment } from "../../state/projects";
-import { serverEnvironment } from "../../state/server";
-import { environmentThreadShells } from "../../state/threads";
-import {
-  composerContextImportsAtom,
-  getComposerDraftSnapshot,
-  setComposerContextImporting,
-} from "../../state/use-composer-drafts";
-import { useComposerCommandMenu } from "./use-composer-command-menu";
 
 it.each([":", "$", ":range", ":timeout"])(
   "%s selects a skill without replacing a later selection",
@@ -270,6 +272,56 @@ it("/ ranks a skill whose name matches exactly above skills that only mention it
   await act(async () => root.render(<Probe />));
 
   expect(menu?.items[0]?.id).toBe("skill:review");
+  act(() => root.unmount());
+});
+
+it("keeps an active @ search open when text changes before selection catches up", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  let menu: ReturnType<typeof useComposerCommandMenu> | undefined;
+  function Probe({ text }: { text: string }) {
+    menu = useComposerCommandMenu({
+      draftMessage: text,
+      ownerKey: "draft",
+      environmentId: null,
+      projectCwd: null,
+      selectedProviderStatus: null,
+      provisionedSkills: undefined,
+      hasThread: true,
+      hasCompactableConversation: false,
+      onChangeDraftMessage: vi.fn(),
+      onOpenModelPicker: vi.fn(),
+    });
+    return null;
+  }
+
+  const root = createRoot(document.createElement("div"));
+  // Text follows the caret, so a stale caret is not clamped to the end of the draft.
+  const type = (query: string) =>
+    act(async () => root.render(<Probe text={`@${query}\nThanks`} />));
+  const reportCaret = (end: number) =>
+    act(async () => menu?.onSelectionChange({ start: end, end }));
+  const expectSearch = (query: string) =>
+    expect(menu?.trigger).toEqual({
+      kind: "path",
+      query,
+      rangeStart: 0,
+      rangeEnd: query.length + 1,
+    });
+
+  await type("Foreign");
+  await reportCaret(8);
+  await type("Foreign ");
+  await type("Foreign S");
+  expectSearch("Foreign S");
+  await reportCaret(10);
+  expectSearch("Foreign S");
+  await type("Foreign ");
+  await reportCaret(9);
+  expectSearch("Foreign ");
+  await type("Foreign policy ");
+  await type("Foreign policy i");
+  await type("Foreign policy is ");
+  expect(menu?.trigger).toBeNull();
   act(() => root.unmount());
 });
 

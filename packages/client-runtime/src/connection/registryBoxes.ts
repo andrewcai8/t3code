@@ -1,14 +1,14 @@
+import { sessionHasLegacyPermissions } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type CloudMachineKind,
   type CloudMachineState,
-  type EnvironmentId,
-  type OrchestrationV2ShellSnapshot,
   type ProviderStartFailure,
   type ProvisionedChat,
   ProvisionProvider,
-  sessionHasLegacyPermissions,
-  WS_METHODS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentControl";
+import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrationV2";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -20,7 +20,6 @@ import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-
 import type { ProvisionedBox } from "../cloud/provisioning.ts";
 import type * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRpc from "../rpc/client.ts";

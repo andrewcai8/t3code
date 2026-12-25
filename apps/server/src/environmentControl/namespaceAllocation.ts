@@ -10,10 +10,9 @@ import {
   type DurableProvisionRequest,
   type ProvisionOperation,
   ProvisionResource,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentProvisioning";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-
 import { ProvisionProviderError, type ProvisionProviderPorts } from "./Provisioning.ts";
 
 export const namespaceMacImage = "tahoe-slim";

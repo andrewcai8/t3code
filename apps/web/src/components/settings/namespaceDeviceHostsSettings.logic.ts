@@ -1,11 +1,10 @@
 import {
   NamespaceDeviceHostConfig,
   type NamespaceDeviceHostConfig as NamespaceDeviceHostConfigType,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/device";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
-
 import type { MessageResolver } from "../../i18n/messages";
 
 const decodeNamespaceDeviceHost = Schema.decodeUnknownOption(NamespaceDeviceHostConfig);

@@ -1,14 +1,9 @@
-import type {
-  EnvironmentId,
-  OrchestratorMcpFailure,
-  HostResourcesSnapshot,
-  PeerLinkSummary,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderInteractionMode,
-  RuntimeMode,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import { chooseLoadBalancedEnvironment } from "@t3tools/shared/loadBalancing";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -19,18 +14,17 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import type * as Tool from "effect/ai/Tool";
-
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { EnvironmentToolkit } from "../mcp/toolkits/environment/tools.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
-import * as PeerLinks from "./PeerLinks.ts";
-import * as PeerMcpClient from "./PeerMcpClient.ts";
-import { RemoteCapabilitiesTool } from "./RemoteDelegation.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as PeerLinks from "./PeerLinks.ts";
+import * as PeerMcpClient from "./PeerMcpClient.ts";
+import { RemoteCapabilitiesTool } from "./RemoteDelegation.ts";
 
 /** How long a start counts against the machine it went to: its load takes about this long to show. */
 const PENDING_WINDOW_MS = Duration.toMillis(Duration.seconds(60));

@@ -1,12 +1,7 @@
 import { assert, it } from "@effect/vitest";
-import {
-  DEFAULT_MODEL,
-  DEFAULT_MODEL_BY_PROVIDER,
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-} from "@t3tools/contracts";
-
+import { DEFAULT_MODEL, DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { autoBootstrapModelSelection } from "./autoBootstrapModelSelection.ts";
 import { getAutoBootstrapThreadModelSelection } from "./serverRuntimeStartup.ts";
 

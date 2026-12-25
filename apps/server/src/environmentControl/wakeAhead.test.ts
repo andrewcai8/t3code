@@ -1,16 +1,15 @@
 import { it } from "@effect/vitest";
-import { expect } from "vite-plus/test";
-import {
-  type CloudMachineKind,
-  type DiscoveredProvisionedEnvironment,
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  CloudMachineKind,
+  DiscoveredProvisionedEnvironment,
+} from "@t3tools/contracts/environmentControl";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
+import { expect } from "vite-plus/test";
 import { ownerChat } from "./provisionedChats.ts";
 import { boxShell, boxThread } from "./shellTestFixture.ts";
 import { makeWakeAhead, planWakeAhead } from "./wakeAhead.ts";

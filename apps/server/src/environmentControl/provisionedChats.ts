@@ -6,11 +6,9 @@
  *
  * @module provisionedChats
  */
-import {
-  OrchestrationProjectShell,
-  OrchestrationV2ThreadShell,
-  ProvisionedChat,
-} from "@t3tools/contracts";
+import { ProvisionedChat } from "@t3tools/contracts/environmentControl";
+import { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";

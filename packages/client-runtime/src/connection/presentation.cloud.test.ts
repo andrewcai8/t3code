@@ -1,6 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
-
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,

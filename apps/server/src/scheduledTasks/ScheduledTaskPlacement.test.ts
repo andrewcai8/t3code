@@ -1,13 +1,14 @@
 import { assert, it } from "@effect/vitest";
-import { EnvironmentId, OrchestratorMcpFailure, ScheduledTask, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-
-import * as HostPlacement from "../peer/HostPlacement.ts";
 import { hostMocks, load, type PeerCall } from "../peer/HostPlacement.testkit.ts";
+import * as HostPlacement from "../peer/HostPlacement.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ScheduledTaskPlacement from "./ScheduledTaskPlacement.ts";
 

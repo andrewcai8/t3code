@@ -1,15 +1,15 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   cloudProviderVendor,
   describeCloudCleanup,
   describeRestorable,
 } from "@t3tools/client-runtime/cloud";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DiscoveredProvisionedEnvironment } from "@t3tools/contracts/environmentControl";
 import { useNavigate } from "@tanstack/react-router";
-import type { DiscoveredProvisionedEnvironment, EnvironmentId } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useEffect, useState } from "react";
-
 import { forgottenProvisions } from "../../cloud/forgottenProvisions";
 import { forgetProvisionedSandbox } from "../../cloud/provisionedSandboxLeases";
 import { environmentCatalog } from "../../connection/catalog";

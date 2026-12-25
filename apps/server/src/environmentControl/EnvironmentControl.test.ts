@@ -1,20 +1,20 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { SandboxError } from "e2b";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 // oxlint-disable effecttsgo/global-date -- these tests use fixed registry timestamps.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { EnvironmentId } from "@t3tools/contracts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { createEnvironmentControl } from "./EnvironmentControl.ts";
+import { createProvisionedLeaseRegistry } from "./ProvisionedLeaseRegistry.ts";
 import { makeAccountRotation, type AccountSwitchPorts } from "./accountSwitch.ts";
+import { readBoxHealth, type BoxHealth } from "./boxHealth.ts";
 import { createCleanupSweep } from "./cloudCleanup.ts";
 import type { ManagedTarget } from "./config.ts";
 import { ProvisionedSandboxMissing, type CloudDriver, type Observation } from "./driver.ts";
-import { SandboxError } from "e2b";
 import { connectResumingE2b, E2bPlacementUnavailable } from "./e2bResume.ts";
-import * as Effect from "effect/Effect";
-import * as SqlClient from "effect/sql/SqlClient";
-import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { createProvisionedLeaseRegistry } from "./ProvisionedLeaseRegistry.ts";
 import { ownerChat, type ProvisionedChatStore } from "./provisionedChats.ts";
 import { boxShell, boxThread } from "./shellTestFixture.ts";
-import { readBoxHealth, type BoxHealth } from "./boxHealth.ts";
 
 /**
  * Leases live in SQLite beside provision_operations, so tests need a client.

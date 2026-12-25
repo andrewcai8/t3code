@@ -1,17 +1,18 @@
 // oxlint-disable effecttsgo/global-fetch -- the manager calls a remote T3 server over private HTTP.
+import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+// oxlint-disable effecttsgo/global-fetch -- the manager calls a remote T3 server over private HTTP.
+import type { ProvisionFirstTurn } from "@t3tools/contracts/environmentControl";
+// oxlint-disable effecttsgo/global-fetch -- the manager calls a remote T3 server over private HTTP.
+import { OrchestrationV2ThreadLaunchInput } from "@t3tools/contracts/orchestrationV2";
+// oxlint-disable effecttsgo/global-fetch -- the manager calls a remote T3 server over private HTTP.
 import {
-  CommandId,
   defaultInstanceIdForDriver,
-  OrchestrationV2ThreadLaunchInput,
   type ProviderDriverKind,
   type ProviderInstanceId,
-  type ProvisionFirstTurn,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
 import * as Schema from "effect/Schema";
-import { boxOrchestrationHeaders } from "./leaseActivity.ts";
 import type { RemoteAccess } from "./ProvisionedLeaseRegistry.ts";
+import { boxOrchestrationHeaders } from "./leaseActivity.ts";
 
 /** `pending` is worth retrying; `refused` means the box turned the turn away for good. */
 export type FirstTurnDelivery = "delivered" | "pending" | "refused";

@@ -1,11 +1,8 @@
-import type {
-  EnvironmentId,
-  OrchestrationV2ShellSnapshot,
-  ProvisionedChat,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProvisionedChat } from "@t3tools/contracts/environmentControl";
+import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-
 import type { ProvisionedBox } from "../cloud/provisioning.ts";
 import type { DeferredShellSnapshot } from "../state/shellPullRequests.ts";
 import { type ConnectionCatalogEntry, isUnpairedBox } from "./catalog.ts";

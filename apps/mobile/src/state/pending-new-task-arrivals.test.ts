@@ -1,8 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
-import { CommandId, EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts";
-
-import { buildPendingNewTasks } from "./pending-new-tasks-model";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { withoutArrivedCreations } from "./pending-new-task-arrivals";
+import { buildPendingNewTasks } from "./pending-new-tasks-model";
 import { flattenQueuedThreadMessages, type QueuedThreadMessage } from "./thread-outbox-model";
 
 const environmentId = EnvironmentId.make("env-1");

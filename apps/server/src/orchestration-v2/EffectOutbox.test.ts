@@ -1,11 +1,9 @@
 import { assert, it } from "@effect/vitest";
 import {
-  CALM_HOST_PRESSURE,
   CheckpointId,
   CheckpointScopeId,
   CommandId,
   EventId,
-  type HostPressure,
   NodeId,
   ProviderSessionId,
   ProviderThreadId,
@@ -13,7 +11,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -27,8 +25,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
+
 import * as ServerSettings from "../serverSettings.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -36,19 +34,20 @@ import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import {
-  makeMessage,
-  makePersistenceLayers,
   makeProviderSession,
   makeProviderThread,
   makeRun,
   makeThread,
-  messageUpdatedEvent,
   providerThreadUpdatedEvent,
   runEvent,
   TEST_PROVIDER_DRIVER,
   TEST_PROVIDER_INSTANCE_ID,
   threadCreatedEvent,
+  makeMessage,
+  messageUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
+import { makePersistenceLayers } from "../../testkit/PersistenceLayers.ts";
+import { CALM_HOST_PRESSURE, type HostPressure } from "@t3tools/contracts/resourceTelemetry";
 
 const { layerDatabase, layerEffectOutbox, layerAll: layerTest } = makePersistenceLayers();
 const layerIsolatedOutbox = Layer.fresh(EffectOutbox.layer.pipe(Layer.provideMerge(layerDatabase)));

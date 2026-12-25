@@ -2,10 +2,12 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { ProvisionOperation, ProvisionRequestId } from "@t3tools/contracts";
+import { ProvisionRequestId } from "@t3tools/contracts/environmentControl";
+import { ProvisionOperation } from "@t3tools/contracts/environmentProvisioning";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
+import { provisionDigest } from "./ProvisionPreparation.ts";
 import {
   makeSpareClaims,
   makeWarmBaseStore,
@@ -19,7 +21,6 @@ import {
   type WarmBaseRecord,
   type WarmBaseSeed,
 } from "./warmBases.ts";
-import { provisionDigest } from "./ProvisionPreparation.ts";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;

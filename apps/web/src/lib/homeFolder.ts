@@ -1,5 +1,5 @@
 import { isHomeProject } from "@t3tools/client-runtime/state/projects";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 export type HomeWorkspaceRoots = ReadonlyMap<EnvironmentId, string>;
 

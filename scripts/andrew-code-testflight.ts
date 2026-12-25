@@ -14,8 +14,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { Command, Flag } from "effect/cli";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 /** Fork-only values, not secrets. Changing one means a new app in App Store Connect. */
 export const ANDREW_CODE = {
@@ -372,6 +374,10 @@ const ship = Effect.fn("andrewCode.ship")(function* (options: {
     path.join(ios, ".xcode.env.local"),
     `export NODE_BINARY=${yield* HostProcess.ExecutablePath}\n`,
   );
+  // The self-hosted signing Macs have Homebrew but no CocoaPods; GitHub's and Blacksmith's have both.
+  if ((yield* capture("which", ["pod"], { cwd: ios })).trim() === "") {
+    yield* run("Install CocoaPods", "brew", ["install", "cocoapods"], { cwd: ios });
+  }
   yield* run("Install pods", "pod", ["install"], { cwd: ios });
 
   const workspace = yield* onlyEntry(ios, ".xcworkspace");

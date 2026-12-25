@@ -1,25 +1,22 @@
+import type { GuestMessageId } from "@t3tools/contracts/baseSchemas";
 import {
   GUEST_ATTACHMENT_ROUTE,
-  GUEST_FULL_MESSAGE_MAX_TOTAL_ATTACHMENT_BYTES,
-  guestSharePermission,
   GUEST_MEDIA_ROUTE,
   GUEST_MESSAGE_MAX_ATTACHMENT_BYTES,
   GUEST_MESSAGE_MAX_ATTACHMENTS,
   GUEST_SHARE_PARAM,
-  GuestStreamEvent,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  getProviderAttachmentLimitError,
-  type GuestSharePermission,
-  type GuestMessageId,
-  type GuestShareView,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2TurnItem,
   type ThreadGuestMessage,
-} from "@t3tools/contracts";
+  GUEST_FULL_MESSAGE_MAX_TOTAL_ATTACHMENT_BYTES,
+  guestSharePermission,
+  type GuestSharePermission,
+} from "@t3tools/contracts/guestShare";
+import { GuestStreamEvent, type GuestShareView } from "@t3tools/contracts/guestStream";
+import type {
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import { imageMimeType } from "@t3tools/shared/image";
 import { mSource, msg } from "gt-react";
 
@@ -32,6 +29,12 @@ import {
 } from "@t3tools/client-runtime/state/thread-stream";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import {
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  getProviderAttachmentLimitError,
+} from "@t3tools/contracts/chatAttachment";
 
 export interface GuestStreamState extends ThreadStreamState {
   readonly view: GuestShareView | null;

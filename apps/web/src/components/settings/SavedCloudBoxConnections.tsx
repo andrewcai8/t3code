@@ -1,9 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import { connectionBox, isUnpairedBox } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
-
 import { environmentCatalog } from "../../connection/catalog";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";

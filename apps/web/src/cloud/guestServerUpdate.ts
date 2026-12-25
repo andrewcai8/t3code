@@ -3,13 +3,10 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  EnvironmentProvisionUpgradeResult,
-  ServerSelfUpdateCapability,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSelfUpdateCapability } from "@t3tools/contracts/environment";
+import type { EnvironmentProvisionUpgradeResult } from "@t3tools/contracts/environmentControl";
 import { mSource, msg } from "gt-react";
-
 import type { ServerUpdateOutcome } from "../components/ServerUpdateAction";
 import { toastManager } from "../components/ui/toast";
 import type { MessageResolver } from "../i18n/messages";

@@ -1,7 +1,6 @@
-import { VcsCheckpointStorageError, type VcsError } from "@t3tools/contracts";
+import { VcsCheckpointStorageError, type VcsError } from "@t3tools/contracts/vcs";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import * as Cause from "effect/Cause";
-import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -11,9 +10,9 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-
-import { isPartialCloneConfig, partialCloneConfig } from "./gitPartialClone.ts";
+import * as Digest from "effect/crypto/Digest";
 import type * as VcsDriver from "./VcsDriver.ts";
+import { isPartialCloneConfig, partialCloneConfig } from "./gitPartialClone.ts";
 
 export interface CheckpointShadowRepo {
   readonly repoDir: string;

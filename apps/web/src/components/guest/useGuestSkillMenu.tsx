@@ -1,19 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  GUEST_SHARE_PARAM,
-  GUEST_SKILLS_ROUTE,
-  GuestSkills,
-  type GuestShareId,
-  type ProviderDriverKind,
-} from "@t3tools/contracts";
+import type { GuestShareId } from "@t3tools/contracts/baseSchemas";
+import { GUEST_SHARE_PARAM, GUEST_SKILLS_ROUTE, GuestSkills } from "@t3tools/contracts/guestShare";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT } from "gt-react";
 import { BlocksIcon } from "lucide-react";
 import { useId, useRef, useState, type KeyboardEvent } from "react";
-
 import { detectComposerTrigger, extendReplacementRangeForTrailingSpace } from "~/composer-logic";
 import { useTheme } from "~/hooks/useTheme";
 import { searchProviderSkills } from "~/providerSkillSearch";

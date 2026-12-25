@@ -1,4 +1,5 @@
-import { ModelSelection, ProvisionProvider } from "@t3tools/contracts";
+import { ProvisionProvider } from "@t3tools/contracts/environmentControl";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

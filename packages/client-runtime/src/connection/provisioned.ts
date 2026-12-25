@@ -1,12 +1,11 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   DiscoveredProvisionedEnvironment,
-  EnvironmentId,
   EnvironmentProvisionAttachResult,
-} from "@t3tools/contracts";
-import { PROVISIONED_ENVIRONMENT_GATEWAY_PREFIX } from "@t3tools/shared/remote";
+} from "@t3tools/contracts/environmentControl";
 import { isLoopbackHost } from "@t3tools/shared/preview";
-import { mSource, msg } from "gt-i18n";
-import type { M } from "gt-i18n";
+import { PROVISIONED_ENVIRONMENT_GATEWAY_PREFIX } from "@t3tools/shared/remote";
+import { mSource, msg, type M } from "gt-i18n";
 
 /** False for a loopback pairing URL: another device dialing it would reach itself, not the machine that minted it. */
 export function isOffDeviceReachablePairingUrl(pairingUrl: string): boolean {

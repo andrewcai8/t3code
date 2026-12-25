@@ -1,14 +1,8 @@
-import {
-  EnvironmentId,
-  MessageId,
-  type OrchestrationV2Run,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
-
 import { offeredPromptSuggestion, promptSuggestionToShow } from "./promptSuggestion.ts";
 
 const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");

@@ -1,11 +1,8 @@
-import {
-  guestSharePermission,
-  isRuntimeModeAbove,
-  type GuestAction,
-  type GuestShareView,
-  type OrchestrationV2AppThread,
-  type ProviderOptionDescriptor,
-} from "@t3tools/contracts";
+import { guestSharePermission } from "@t3tools/contracts/guestShare";
+import type { GuestShareView } from "@t3tools/contracts/guestStream";
+import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { GuestAction, OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
   getProviderOptionCurrentValue,
@@ -13,7 +10,6 @@ import {
 } from "@t3tools/shared/model";
 import { useGT, useMessages } from "gt-react";
 import { ListChecksIcon, SlidersHorizontalIcon } from "lucide-react";
-
 import { ComposerControl, ComposerControlIcon } from "../chat/ComposerControl";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { getDisplayModelName, getTriggerDisplayModelName } from "../chat/providerIconUtils";

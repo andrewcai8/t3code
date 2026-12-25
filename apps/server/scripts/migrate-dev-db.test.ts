@@ -1,10 +1,6 @@
-// oxlint-disable effecttsgo/node-builtin-import -- the migration test copies real SQLite files.
-import * as NodeFS from "node:fs";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { EventId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -16,12 +12,15 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as TurnBlobStore from "../src/orchestration-v2/TurnBlobStore.ts";
+
 import { runMigrations } from "../src/persistence/Migrations.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { dropResumableFamilies, runMigrateDevDb } from "./migrate-dev-db.ts";
+// oxlint-disable effecttsgo/node-builtin-import -- the migration test copies real SQLite files.
+import * as NodeFS from "node:fs";
+import { EventId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 
 const withDatabase = <A, E, R>(
   databasePath: string,

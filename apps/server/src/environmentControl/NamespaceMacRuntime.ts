@@ -3,12 +3,26 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import { createClient, createRegionTransport } from "@namespacelabs/sdk/api";
 import { ComputeService } from "@namespacelabs/sdk/proto/namespace/cloud/compute/v1beta/compute_pb";
-import type { ProvisionOperation } from "@t3tools/contracts";
+import type { ProvisionOperation } from "@t3tools/contracts/environmentProvisioning";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-
+import {
+  makeNamespacePublisher,
+  mintNamespacePairing,
+  resolveNamespaceArtifactSources,
+  type NamespaceAccountSession,
+} from "./NamespaceProvisionRuntime.ts";
+import {
+  desiredRuntime,
+  followedBranch,
+  frozenMacTemplate,
+  provisionDigest,
+  type MacTemplateIdentity,
+  type ProvisionPreparationManifest,
+} from "./ProvisionPreparation.ts";
 import { canonicalRepository, type ProvisionRuntimeArtifact } from "./config.ts";
+import { ProvisionedSandboxMissing } from "./driver.ts";
 import {
   adoptChatTemplate,
   restoreChat,
@@ -35,22 +49,7 @@ import {
   type NamespaceArtifacts,
   type NamespaceInstances,
 } from "./namespaceInstances.ts";
-import {
-  makeNamespacePublisher,
-  mintNamespacePairing,
-  resolveNamespaceArtifactSources,
-  type NamespaceAccountSession,
-} from "./NamespaceProvisionRuntime.ts";
-import { ProvisionedSandboxMissing } from "./driver.ts";
 import { NamespaceProxyManager, type NamespaceProxyLease } from "./namespaceProxy.ts";
-import {
-  desiredRuntime,
-  followedBranch,
-  frozenMacTemplate,
-  provisionDigest,
-  type MacTemplateIdentity,
-  type ProvisionPreparationManifest,
-} from "./ProvisionPreparation.ts";
 import { startProvisionPhase, type RecordProvisionPhase } from "./provisionTiming.ts";
 import {
   prepareRemoteHost,

@@ -4,16 +4,15 @@
  *
  * @module orchestration-v2/hostLaunchThread
  */
-import {
-  AuthOrchestrationOperateScope,
-  type EnvironmentInternalError,
-  type EnvironmentRequestInvalidError,
-  type OrchestrationV2ThreadLaunchInput,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type {
+  EnvironmentInternalError,
+  EnvironmentRequestInvalidError,
+} from "@t3tools/contracts/environmentHttp";
+import type { OrchestrationV2ThreadLaunchInput } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Predicate from "effect/Predicate";
-
 import {
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,

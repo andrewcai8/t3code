@@ -1,19 +1,18 @@
 import {
-  EnvironmentId,
-  type GuestAction,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts";
-import { seedUserInputDraftAnswers } from "@t3tools/client-runtime/state/thread-requests";
-import {
   buildPendingUserInputAnswers,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
 } from "@t3tools/client-runtime/state/pending-user-input";
+import { seedUserInputDraftAnswers } from "@t3tools/client-runtime/state/thread-requests";
+import {
+  EnvironmentId,
+  type RuntimeRequestId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { GuestAction } from "@t3tools/contracts/orchestrationV2";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
-
 import { derivePendingUserInputProgress } from "~/pendingUserInput";
 import type { PendingUserInput } from "~/session-logic";
 import { ComposerPendingUserInputPanel } from "../chat/ComposerPendingUserInputPanel";

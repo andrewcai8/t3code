@@ -7,31 +7,32 @@
  * @module boxUsage
  */
 
+import { ForwardCompatibleArray } from "@t3tools/contracts/baseSchemas";
 import {
-  ForwardCompatibleArray,
   UsageBucket,
   UsageDay,
   UsageReadError,
   UsageSource,
-  type UsageHistoryInput,
-  type UsageImportInput,
-  type UsageImportResult,
   type UsageProviderKind,
   type UsageSummary,
   type UsageSummaryInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/usage";
+import type {
+  UsageHistoryInput,
+  UsageImportInput,
+  UsageImportResult,
+} from "@t3tools/contracts/usageHistory";
 import { usageSourcePath } from "@t3tools/shared/usageMerge";
+import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-
 import * as ServerConfig from "../config.ts";
 import { makeDayFormatter } from "./usageAggregation.ts";
 

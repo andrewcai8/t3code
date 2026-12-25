@@ -1,8 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { useMemo } from "react";
-
 import { appAtomRegistry } from "./atom-registry";
 import { withoutArrivedCreations } from "./pending-new-task-arrivals";
 import { environmentProjects } from "./projects";

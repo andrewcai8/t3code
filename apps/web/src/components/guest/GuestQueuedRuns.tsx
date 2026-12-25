@@ -3,15 +3,13 @@ import {
   type QueuedThreadRun,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import type { GuestShareId, RunId } from "@t3tools/contracts/baseSchemas";
 import type {
   GuestAction,
-  GuestShareId,
   OrchestrationV2ThreadProjection,
-  RunId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import { T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
-
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { getComposerPromptLengthValidationMessage } from "../chat/composerSubmission";
 import { Button } from "../ui/button";

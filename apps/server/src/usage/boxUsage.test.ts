@@ -1,19 +1,18 @@
 // oxlint-disable effecttsgo/global-date-in-effect -- lease fixtures use fixed timestamps.
 import { assert, describe, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   USAGE_CONTRACT_VERSION,
   UsageDay,
   type UsageBucket,
   type UsageSource,
   type UsageSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/usage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
-
 import { createProvisionedLeaseRegistry } from "../environmentControl/ProvisionedLeaseRegistry.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import {

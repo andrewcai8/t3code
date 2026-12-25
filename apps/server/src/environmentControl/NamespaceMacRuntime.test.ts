@@ -3,10 +3,17 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { ProvisionOperation } from "@t3tools/contracts";
+import { ProvisionOperation } from "@t3tools/contracts/environmentProvisioning";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-
+import { failedBuild, makeNamespaceMacRuntime, nextBuild } from "./NamespaceMacRuntime.ts";
+import {
+  frozenMacTemplate,
+  provisionDigest,
+  ProvisionPreparationManifest,
+  type MacTemplateIdentity,
+} from "./ProvisionPreparation.ts";
+import { ProvisionedSandboxMissing } from "./driver.ts";
 import {
   artifactStore,
   freePort,
@@ -14,7 +21,6 @@ import {
   type Cleanups,
   type World,
 } from "./guestTestFixture.ts";
-import { failedBuild, makeNamespaceMacRuntime, nextBuild } from "./NamespaceMacRuntime.ts";
 import type { ChatRecord } from "./namespaceChat.ts";
 import { makeChatStore } from "./namespaceChatStore.ts";
 import {
@@ -24,13 +30,6 @@ import {
   type NamespaceInstances,
 } from "./namespaceInstances.ts";
 import { NamespaceProxyManager } from "./namespaceProxy.ts";
-import { ProvisionedSandboxMissing } from "./driver.ts";
-import {
-  frozenMacTemplate,
-  provisionDigest,
-  ProvisionPreparationManifest,
-  type MacTemplateIdentity,
-} from "./ProvisionPreparation.ts";
 
 const MINUTE = 60_000;
 // The runtime reads the live Effect clock, which is Date; frozen at NOW, a stand-in Mac's
