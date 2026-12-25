@@ -102,6 +102,7 @@ import { isToolOutputExpired, projectTurnItemForDetail } from "./WireProjection.
 import {
   cancelledBeforeStart,
   carriesAwaitedWorkOf,
+  answeringRestartContinuation,
   neverStarted,
 } from "./RestartBackgroundNote.ts";
 import { delegatedTaskLifecycle } from "@t3tools/shared/orchestrationV2DelegatedTaskLifecycle";
@@ -742,23 +743,6 @@ function latestRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs">,
 ): OrchestrationV2Run | undefined {
   return projection.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0];
-}
-
-function latestContinuation(
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  run: OrchestrationV2Run,
-): OrchestrationV2Run {
-  let current = run;
-  for (let hops = 0; hops < runs.length; hops++) {
-    const joinedRunId = current.joinedRunId;
-    const next =
-      joinedRunId === undefined
-        ? runs.find((candidate) => candidate.restartContinuationOfRunId === current.id)
-        : runs.find((candidate) => candidate.id === joinedRunId);
-    if (next === undefined) break;
-    current = next;
-  }
-  return current;
 }
 
 export function latestActiveRun(
@@ -1601,7 +1585,7 @@ const make = Effect.gen(function* () {
         anchorRun = current;
       }
       targetRunId = current.id;
-      const run = latestContinuation(chain, current);
+      const run = answeringRestartContinuation(chain, current);
       const terminal = isTerminalRunStatus(run.status);
       const pending = terminal && (yield* orchestrator.restartContinuationPending(run));
       if (pending) watchContinuation(run);
