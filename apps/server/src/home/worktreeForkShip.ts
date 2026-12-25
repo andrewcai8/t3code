@@ -6,9 +6,11 @@
  *
  * @module worktreeForkShip
  */
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -189,6 +191,137 @@ export const driftInstallDirs = (
 /** A hash failure is the worktree being unreadable, as a failed pack is. */
 const unreadable = (cause: unknown) => new CheckoutRefused({ reason: "unreadable", cause });
 
+/** What differs from `checkout.head`, by path: what a copy gets from delta.tgz, and what it removes. */
+const readChanges = Effect.fnUntraced(function* ({ root, head, repository }: Checkout) {
+  const diff = (filter: "d" | "D") =>
+    succeeded(root, "git", [
+      "diff",
+      "--name-only",
+      "-z",
+      "--no-renames",
+      `--diff-filter=${filter}`,
+      head,
+    ]);
+  const changed = [
+    ...nulList(yield* diff("d")),
+    ...nulList(yield* succeeded(root, "git", ["ls-files", "-o", "--exclude-standard", "-z"])),
+    ...repository.ship.filter((path) => NodeFS.existsSync(NodePath.join(root, path))),
+  ];
+  return { changed, deleted: nulList(yield* diff("D")) };
+});
+
+/** Packs `changed` as the worktree holds it now. */
+const packDelta = Effect.fnUntraced(function* (
+  root: string,
+  changed: ReadonlyArray<string>,
+  delta: string,
+) {
+  // gzip, not zstd: the template image has no zstd. No AppleDouble files from a macOS host.
+  const packed = yield* run(root, "tar", ["-czf", delta, "--null", "-T", "-"], {
+    stdin: changed.map((path) => `${path}\0`).join(""),
+    env: { COPYFILE_DISABLE: "1" },
+  });
+  if (packed.code !== 0 && !onlyLiveFileWarnings(packed.stderr))
+    return yield* new CheckoutRefused({
+      reason: "unreadable",
+      cause: new Error(`tar exited ${packed.code}: ${packed.stderr.slice(-2000)}`),
+    });
+});
+
+const makeDir = (dir: string) =>
+  Effect.try({ try: () => NodeFS.mkdirSync(dir, { recursive: true }), catch: unreadable });
+
+/** Bundles the commits from `baseSha` to `checkout.head`, wherever HEAD is by now. */
+const bundleHead = ({ root, head }: Checkout, baseSha: string, bundle: string) => {
+  // git bundles refs, never a bare commit. refs/worktree/ is this worktree's own.
+  const ref = `refs/worktree/t3-ship-${NodeCrypto.randomUUID()}`;
+  return Effect.acquireUseRelease(
+    succeeded(root, "git", ["update-ref", ref, head]),
+    () => succeeded(root, "git", ["bundle", "create", "-q", bundle, ref, `^${baseSha}`]),
+    () => run(root, "git", ["update-ref", "-d", ref]).pipe(Effect.ignore),
+  );
+};
+
+/** Where a shipment's uncommitted files come from: the worktree as it is, or a capture of it. */
+interface Changes {
+  readonly changed: ReadonlyArray<string>;
+  readonly deleted: ReadonlyArray<string>;
+  readonly hasLock: (dir: string) => boolean;
+  /** The key of `context` and the changed files' content. */
+  readonly keyWith: (context: ReadonlyArray<string>) => Effect.Effect<string, CheckoutRefused>;
+  /** Answers where delta.tgz is, which may be in `dir`. */
+  readonly delta: (
+    dir: string,
+  ) => Effect.Effect<string, CheckoutRefused, ProcessRunner.ProcessRunner>;
+}
+
+const shipChanges = Effect.fnUntraced(function* (
+  checkout: Checkout,
+  baseSha: string,
+  { changed, deleted, hasLock, keyWith, delta }: Changes,
+) {
+  const { root, head } = checkout;
+  if ((yield* run(root, "git", ["cat-file", "-e", `${baseSha}^{commit}`])).code !== 0)
+    return yield* new CheckoutRefused({ reason: "missing_base_commit" });
+  const contained = yield* run(root, "git", ["merge-base", "--is-ancestor", head, baseSha]);
+  if (contained.code > 1)
+    return yield* new CheckoutRefused({
+      reason: "unreadable",
+      cause: new Error(contained.stderr.slice(-2000)),
+    });
+  const bundled = contained.code === 1;
+  // The bundle is named by the commits it brings; delta.tgz and `deleted` by what they hold.
+  const context = ["state", baseSha, head, bundled ? "bundle" : "", ...deleted];
+  const key = yield* keyWith(context);
+  const runner = yield* ProcessRunner.ProcessRunner;
+  const pack = Effect.fn("WorktreeForks.packState")(
+    function* (dir: string) {
+      yield* makeDir(dir);
+      if (bundled) yield* bundleHead(checkout, baseSha, NodePath.join(dir, "head.bundle"));
+      yield* Effect.try({
+        try: () =>
+          NodeFS.writeFileSync(
+            NodePath.join(dir, "deleted"),
+            deleted.map((path) => `${path}\0`).join(""),
+          ),
+        catch: unreadable,
+      });
+      const packed = yield* delta(dir);
+      const archive = NodePath.join(dir, "state.tar");
+      yield* succeeded(
+        dir,
+        "tar",
+        [
+          "-cf",
+          archive,
+          ...(bundled ? ["head.bundle"] : []),
+          "deleted",
+          "-C",
+          NodePath.dirname(packed),
+          "delta.tgz",
+        ],
+        { env: { COPYFILE_DISABLE: "1" } },
+      );
+      const bytes = NodeFS.statSync(archive).size;
+      if (bytes > MAX_SHIPMENT_BYTES) return yield* new CheckoutRefused({ reason: "too_large" });
+      return {
+        archive,
+        bytes,
+        key: yield* archiveKey(context, packed).pipe(Effect.mapError(unreadable)),
+      } satisfies Packed;
+    },
+    Effect.provideService(ProcessRunner.ProcessRunner, runner),
+  );
+  const committed = nulList(
+    yield* succeeded(root, "git", ["diff", "--name-only", "-z", "--no-renames", baseSha, head]),
+  );
+  return {
+    checkout,
+    state: { key, pack },
+    driftDirs: driftInstallDirs([...committed, ...changed, ...deleted], hasLock),
+  } satisfies Shipment;
+});
+
 /**
  * What a copy booted from the base commit `baseSha` needs to reproduce `checkout`, committed or
  * not: the key of that state now, and how to pack it into a directory.
@@ -198,103 +331,126 @@ export const shipState = Effect.fn("WorktreeForks.shipState")(function* (
   baseSha: string,
 ) {
   const { root } = checkout;
-  if ((yield* run(root, "git", ["cat-file", "-e", `${baseSha}^{commit}`])).code !== 0)
-    return yield* new CheckoutRefused({ reason: "missing_base_commit" });
-  const contained = yield* run(root, "git", ["merge-base", "--is-ancestor", "HEAD", baseSha]);
-  if (contained.code > 1)
-    return yield* new CheckoutRefused({
-      reason: "unreadable",
-      cause: new Error(contained.stderr.slice(-2000)),
-    });
-  const bundled = contained.code === 1;
-  const changed = [
-    ...nulList(
-      yield* succeeded(root, "git", [
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        "--diff-filter=d",
-        "HEAD",
-      ]),
-    ),
-    ...nulList(yield* succeeded(root, "git", ["ls-files", "-o", "--exclude-standard", "-z"])),
-    ...checkout.repository.ship.filter((path) => NodeFS.existsSync(NodePath.join(root, path))),
-  ];
-  const deleted = nulList(
-    yield* succeeded(root, "git", [
-      "diff",
-      "--name-only",
-      "-z",
-      "--no-renames",
-      "--diff-filter=D",
-      "HEAD",
-    ]),
-  );
-  // The bundle is named by the commits it brings; delta.tgz and `deleted` by what they hold.
-  const context = (head: string) => ["state", baseSha, head, bundled ? "bundle" : "", ...deleted];
-  const key = yield* contentKey(
-    context(checkout.head),
-    changed.map((path) => ({ name: path, path: NodePath.join(root, path) })),
-  ).pipe(Effect.mapError(unreadable));
-  const runner = yield* ProcessRunner.ProcessRunner;
-  const pack = Effect.fn("WorktreeForks.packState")(
-    function* (dir: string) {
-      yield* Effect.try({
-        try: () => NodeFS.mkdirSync(dir, { recursive: true }),
-        catch: unreadable,
-      });
-      const parts = ["delta.tgz", "deleted"];
-      let head = checkout.head;
-      if (bundled) {
-        const bundle = NodePath.join(dir, "head.bundle");
-        yield* succeeded(root, "git", ["bundle", "create", "-q", bundle, "HEAD", `^${baseSha}`]);
-        // The commit the bundle holds, which a HEAD that moved since the job was sent changed.
-        head = (yield* succeeded(root, "git", ["bundle", "list-heads", bundle])).split(" ")[0]!;
-        parts.unshift("head.bundle");
-      }
-      yield* Effect.try({
-        try: () =>
-          NodeFS.writeFileSync(
-            NodePath.join(dir, "deleted"),
-            deleted.map((path) => `${path}\0`).join(""),
-          ),
-        catch: unreadable,
-      });
+  const { changed, deleted } = yield* readChanges(checkout);
+  return yield* shipChanges(checkout, baseSha, {
+    changed,
+    deleted,
+    hasLock: (dir) => NodeFS.existsSync(NodePath.join(root, dir, "bun.lock")),
+    keyWith: (context) =>
+      contentKey(
+        context,
+        changed.map((path) => ({ name: path, path: NodePath.join(root, path) })),
+      ).pipe(Effect.mapError(unreadable)),
+    delta: (dir) => {
       const delta = NodePath.join(dir, "delta.tgz");
-      // gzip, not zstd: the template image has no zstd. No AppleDouble files from a macOS host.
-      const packed = yield* run(root, "tar", ["-czf", delta, "--null", "-T", "-"], {
-        stdin: changed.map((path) => `${path}\0`).join(""),
-        env: { COPYFILE_DISABLE: "1" },
-      });
-      if (packed.code !== 0 && !onlyLiveFileWarnings(packed.stderr))
-        return yield* new CheckoutRefused({
-          reason: "unreadable",
-          cause: new Error(`tar exited ${packed.code}: ${packed.stderr.slice(-2000)}`),
-        });
-      const archive = NodePath.join(dir, "state.tar");
-      yield* succeeded(dir, "tar", ["-cf", archive, ...parts], {
-        env: { COPYFILE_DISABLE: "1" },
-      });
-      const bytes = NodeFS.statSync(archive).size;
-      if (bytes > MAX_SHIPMENT_BYTES) return yield* new CheckoutRefused({ reason: "too_large" });
-      return {
-        archive,
-        bytes,
-        key: yield* archiveKey(context(head), delta).pipe(Effect.mapError(unreadable)),
-      } satisfies Packed;
+      return packDelta(root, changed, delta).pipe(Effect.as(delta));
     },
-    Effect.provideService(ProcessRunner.ProcessRunner, runner),
+  });
+});
+
+/** A checkout's state as it was at one moment, to ship against any base however it changes after. */
+export interface CapturedCheckout {
+  readonly checkout: Checkout;
+  readonly changes: Changes;
+  /** Packs reading the capture now. */
+  readonly reading: Set<Deferred.Deferred<void>>;
+}
+
+const shippedLockfiles = (root: string, ship: ReadonlyArray<string>): Array<string> => {
+  const found: Array<string> = [];
+  const visit = (rel: string) => {
+    let stat: NodeFS.Stats;
+    try {
+      stat = NodeFS.lstatSync(NodePath.join(root, rel));
+    } catch {
+      return;
+    }
+    if (stat.isFile()) {
+      if (NodePath.posix.basename(rel) === "bun.lock") found.push(rel);
+      return;
+    }
+    if (!stat.isDirectory()) return;
+    for (const entry of NodeFS.readdirSync(NodePath.join(root, rel))) {
+      if (entry === "node_modules" || entry === ".git") continue;
+      visit(NodePath.posix.join(rel, entry));
+    }
+  };
+  for (const entry of ship) visit(entry);
+  return found;
+};
+
+/** Captures `checkout` now into `dir`, which goes with the scope. */
+export const captureCheckout = Effect.fn("WorktreeForks.captureCheckout")(function* (
+  checkout: Checkout,
+  dir: string,
+) {
+  const { root } = checkout;
+  const reading = new Set<Deferred.Deferred<void>>();
+  yield* Effect.acquireRelease(makeDir(dir), () =>
+    // Another job sending the same content may share a pack that still reads this capture.
+    Effect.forEach([...reading], (done) => Deferred.await(done), { discard: true }).pipe(
+      Effect.andThen(Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true }))),
+    ),
   );
-  const committed = nulList(
-    yield* succeeded(root, "git", ["diff", "--name-only", "-z", "--no-renames", baseSha, "HEAD"]),
+  const { changed, deleted } = yield* readChanges(checkout);
+  const locks = new Set(
+    [
+      ...nulList(
+        yield* succeeded(root, "git", [
+          "ls-files",
+          "-co",
+          "--exclude-standard",
+          "-z",
+          "--",
+          "bun.lock",
+          "*/bun.lock",
+        ]),
+      ),
+      ...shippedLockfiles(root, checkout.repository.ship),
+    ]
+      .filter((path) => NodeFS.existsSync(NodePath.join(root, path)))
+      .map((path) => NodePath.posix.dirname(path)),
   );
+  const delta = NodePath.join(dir, "delta.tgz");
+  yield* packDelta(root, changed, delta);
   return {
     checkout,
-    state: { key, pack },
-    driftDirs: driftInstallDirs([...committed, ...changed, ...deleted], (lockDir) =>
-      NodeFS.existsSync(NodePath.join(root, lockDir, "bun.lock")),
-    ),
+    changes: {
+      changed,
+      deleted,
+      hasLock: (lockDir) => locks.has(lockDir),
+      keyWith: (context) => archiveKey(context, delta).pipe(Effect.mapError(unreadable)),
+      delta: () => Effect.succeed(delta),
+    },
+    reading,
+  } satisfies CapturedCheckout;
+});
+
+/** Ships a capture as `shipState` ships the worktree itself. */
+export const shipCaptured = Effect.fn("WorktreeForks.shipCaptured")(function* (
+  { checkout, changes, reading }: CapturedCheckout,
+  baseSha: string,
+) {
+  const shipment = yield* shipChanges(checkout, baseSha, changes);
+  const { key, pack } = shipment.state;
+  return {
+    ...shipment,
+    state: {
+      key,
+      pack: (dir) =>
+        Effect.suspend(() => {
+          const done = Deferred.makeUnsafe<void>();
+          reading.add(done);
+          return pack(dir).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                reading.delete(done);
+                Deferred.doneUnsafe(done, Effect.void);
+              }),
+            ),
+          );
+        }),
+    },
   } satisfies Shipment;
 });
 
@@ -372,7 +528,7 @@ export const inputsTooLarge = (bytes: ReadonlyArray<number>) =>
 const APPLY_SCRIPT = `set -eu
 archive=$1; stage=$(mktemp -d); cd "$2"; head=$3; branch=$4; shift 4
 mkdir -p "$stage" && tar -xf "$archive" -C "$stage"
-if [ -f "$stage/head.bundle" ]; then git fetch -q "$stage/head.bundle" "+HEAD:refs/t3/job"; fi
+if [ -f "$stage/head.bundle" ]; then git bundle unbundle "$stage/head.bundle" > /dev/null; fi
 git checkout -qf --detach "$head"
 if [ -n "$branch" ]; then git checkout -q -B "$branch"; fi
 gzip -dc "$stage/delta.tgz" | tar -x
@@ -410,6 +566,7 @@ const HOST_ONLY = new Set([
   "WAYLAND_DISPLAY",
   "SSH_AUTH_SOCK",
   "SSH_AGENT_PID",
+  "T3_FORK_MEMORY_LIMIT_MIB",
 ]);
 const HOST_ONLY_PREFIXES = ["XDG_", "DBUS_", "T3CODE_", "T3_ACP_MCP_", "TERM_PROGRAM"];
 const GUEST_PATH =

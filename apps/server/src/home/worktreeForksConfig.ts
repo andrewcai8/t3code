@@ -28,15 +28,19 @@ const EnvNames = Schema.Array(Schema.String.check(Schema.isPattern(SHELL_VARIABL
 
 const Bounded = (maximum: number) => Schema.Int.check(Schema.isBetween({ minimum: 1, maximum }));
 
-/**
- * `cpu` and `memoryGiB` cap a copy; the requests are what Modal reserves and bills at least.
- * A copy bursts past them while its host has room, and Modal bills max(request, use).
- */
+/** `cpu` and `memoryGiB` cap a copy; the requests, which may be fractions, are what Modal reserves. */
 const ForkSize = Schema.Struct({
   cpu: Bounded(64),
   memoryGiB: Bounded(512),
-  cpuRequest: Schema.optional(Bounded(64)),
-  memoryRequestGiB: Schema.optional(Bounded(512)),
+  /** Modal reserves whole millicores, dropping the rest. */
+  cpuRequest: Schema.optional(
+    Schema.Number.check(Schema.isBetween({ minimum: 0.001, maximum: 64 })),
+  ),
+  /** At most one of these two, and at least 1 MiB. */
+  memoryRequestGiB: Schema.optional(
+    Schema.Number.check(Schema.isBetween({ minimum: 1 / 1024, maximum: 512 })),
+  ),
+  memoryRequestMiB: Schema.optional(Bounded(512 * 1024)),
 });
 
 const WorktreeForksFile = Schema.Struct({
@@ -68,7 +72,7 @@ const WorktreeForksFile = Schema.Struct({
   defaultSize: Schema.optional(TrimmedNonEmptyString),
   /** Merged over the built-in sizes. */
   sizes: Schema.optional(Schema.Record(TrimmedNonEmptyString, ForkSize)),
-  maxConcurrent: Schema.optional(Bounded(256)),
+  maxConcurrent: Schema.optional(Bounded(1024)),
   /** The E2B account's running-sandbox limit, shared with every other host on the key. Default 100. */
   e2bConcurrency: Schema.optional(Bounded(10_000)),
   /** Of it, how many E2B copies always leave free for other sandboxes to start. Default 5. */
@@ -127,21 +131,21 @@ export interface SandboxSize {
 }
 
 /**
- * Measured on Modal's vm runtime (2026-10-20): a megpt test shard peaked near 3 GiB and, with a
- * one-core request, still burst to all 8 cores. A quarter of the CPU keeps a floor if bursting
- * dries up; half the memory leaves headroom against eviction above the request.
+ * Modal bills max(request, use), so a size reserves only Modal's own defaults, 0.125 cores and
+ * 128 MiB, unless it says otherwise: a copy bursts to its limits and an idle one costs little.
  */
 const sandboxSize = (size: typeof ForkSize.Type): SandboxSize => {
-  const cpuRequest = size.cpuRequest ?? Math.max(1, Math.floor(size.cpu / 4));
-  const memoryRequestGiB = size.memoryRequestGiB ?? Math.max(1, Math.floor(size.memoryGiB / 2));
-  if (cpuRequest > size.cpu || memoryRequestGiB > size.memoryGiB)
+  if (size.memoryRequestGiB !== undefined && size.memoryRequestMiB !== undefined)
+    throw new Error("A size takes memoryRequestGiB or memoryRequestMiB, not both");
+  const memoryMiB = size.memoryGiB * 1024;
+  const cpuRequest = size.cpuRequest ?? 0.125;
+  const memoryRequestMiB =
+    size.memoryRequestGiB === undefined
+      ? (size.memoryRequestMiB ?? 128)
+      : size.memoryRequestGiB * 1024;
+  if (cpuRequest > size.cpu || memoryRequestMiB > memoryMiB)
     throw new Error("A size's request exceeds its limit");
-  return {
-    cpu: size.cpu,
-    memoryMiB: size.memoryGiB * 1024,
-    cpuRequest,
-    memoryRequestMiB: memoryRequestGiB * 1024,
-  };
+  return { cpu: size.cpu, memoryMiB, cpuRequest, memoryRequestMiB: Math.floor(memoryRequestMiB) };
 };
 
 export interface ForkRepository {

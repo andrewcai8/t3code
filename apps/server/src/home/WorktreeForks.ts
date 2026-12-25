@@ -37,9 +37,9 @@ import { ServerConfig } from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { e2bMissingSnapshotFiles, othersOf } from "../environmentControl/ForkMachines.ts";
 import {
-  hasRoomNow,
   makeSlots,
   NO_ROOM_RETRY,
+  tryAcquireSharedRoom,
   withSharedRoom,
 } from "../environmentControl/forkSlots.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -68,12 +68,15 @@ import {
 } from "./worktreeForkCache.ts";
 import {
   applyArgv,
+  captureCheckout,
+  type CapturedCheckout,
   type Checkout,
   type CheckoutRefused,
   inputsTooLarge,
   inputUploads,
   inspectCheckout,
   sandboxEnvironment,
+  shipCaptured,
   type Shipment,
   shipState,
 } from "./worktreeForkShip.ts";
@@ -242,10 +245,6 @@ type ForkCaller = "bun-shim" | "light" | "fork-exec" | "fork-run";
 /** Callers that run here while the host is calm and take a copy only when it is busy. */
 const isLocalFirst = (caller: ForkCaller) => caller === "bun-shim" || caller === "light";
 
-export const laneForUnnamedJob = <L extends { readonly startsNow: boolean }>(
-  lanes: readonly [L, ...Array<L>],
-): L => lanes.find((lane) => lane.startsNow) ?? lanes[0];
-
 /** An unknown value is `fork-exec`, so callers and servers of different versions still work together. */
 const callerOf = (request: ForkExecRequest): ForkCaller => {
   const named = request.environment.T3CODE_FORK_CALLER;
@@ -295,16 +294,32 @@ interface CopyJob {
   readonly before?: JobRecord["before"];
 }
 
+/** Where a job's copy starts, and what it does about a lane with no room. */
+interface Placement {
+  readonly lane: Lane;
+  /** The job holds the lane's room already, so its copy waits for none. */
+  readonly roomHeld: boolean;
+  /** How long the job waited on the lane it moved from, which counts toward its wait limit here. */
+  readonly waitedMs: number;
+  /**
+   * Asked, with how long the job has waited, when the copy cannot start here: true once the job has
+   * room on another lane, to fail here and move.
+   */
+  readonly move: (waitedMs: number) => Effect.Effect<boolean>;
+}
+
+const stays = () => Effect.succeed(false);
+
 /** A checkout's state shipped against the base its copies boot from. */
 interface Target {
   readonly shipment: Shipment;
   readonly base: ForkBase;
 }
 
-/** Where one batch job runs: its directory as the copy sees it, and its checkout's target. */
+/** Where one batch job runs: its directory as the copy sees it, and its checkout as the batch started. */
 interface JobTarget {
   readonly cwd: string;
-  readonly target: Deferred.Deferred<Target, NotStarted>;
+  readonly captured: Deferred.Deferred<CapturedCheckout, NotStarted>;
 }
 
 interface Exited {
@@ -576,25 +591,61 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
     host.localFirst === null
       ? null
       : makeLocalAdmission(host.localFirst, readPressure ?? readPressureFor(hostPlatform));
-  const laneList: readonly [Lane, ...Array<Lane>] = [
-    defaultLane,
-    ...[...lanes.values()].filter((lane) => lane !== defaultLane),
-  ];
-  const unnamedLane = Effect.fn("WorktreeForks.unnamedLane")(function* (checkout: Checkout) {
-    const candidates = yield* Effect.forEach(laneList, (lane) =>
+  const otherLanes = [...lanes.values()].filter((lane) => lane !== defaultLane);
+  /** Holds the lane's room for the scope if it has any now. */
+  const claimRoom = (lane: Lane) =>
+    tryAcquireSharedRoom(e2bSlots, e2bAccountRoom, lane.othersRunning ?? Effect.succeed(null));
+  /**
+   * Runs a job that names no platform where its copy can start now: on the default while it has
+   * room, else on the first other lane that is `ready` for it and has room. The room is held from
+   * here on, so a burst of jobs still being sent cannot all count the same room. With nowhere else
+   * to go, it waits for the default's.
+   */
+  const onAnyLane = Effect.fn("WorktreeForks.onAnyLane")(function* <A, E, R>(
+    job: Pick<CopyJob, "cwd" | "caller" | "command">,
+    ready: (lane: Lane) => Effect.Effect<boolean>,
+    runOn: (placement: Placement) => Effect.Effect<A, E, R>,
+  ) {
+    const rooms = yield* Effect.scope;
+    const next: { lane: Lane | null; waitedMs: number } = { lane: null, waitedMs: 0 };
+    const move = Effect.fnUntraced(function* (waitedMs: number) {
+      for (const lane of otherLanes) {
+        if (!(yield* ready(lane)) || !(yield* claimRoom(lane))) continue;
+        next.lane = lane;
+        next.waitedMs = waitedMs;
+        yield* Effect.logInfo("worktree fork job overflowed", {
+          caller: job.caller,
+          from: defaultLane.kind,
+          to: lane.kind,
+          cwd: job.cwd,
+          command: commandSummary(job.command),
+        });
+        return true;
+      }
+      return false;
+    }, Scope.provide(rooms));
+    // Its own scope, so a job that moves frees the default's room before it starts elsewhere.
+    const ran = yield* Effect.scoped(
       Effect.gen(function* () {
-        const hasRoom = yield* hasRoomNow(
-          e2bSlots,
-          e2bAccountRoom,
-          lane.othersRunning ?? Effect.succeed(null),
+        const roomHeld = yield* claimRoom(defaultLane);
+        if (!roomHeld && (yield* move(0))) return Option.none<A>();
+        return yield* runOn({ lane: defaultLane, roomHeld, waitedMs: 0, move }).pipe(
+          Effect.asSome,
+          Effect.catchIf(
+            () => next.lane !== null,
+            () => Effect.succeedNone,
+          ),
         );
-        const startsNow =
-          hasRoom && (lane === defaultLane || (yield* lane.bases.hasBase(checkout)));
-        return { lane, startsNow };
       }),
     );
-    return laneForUnnamedJob(candidates).lane;
-  });
+    if (next.lane === null) return Option.getOrThrow(ran);
+    return yield* runOn({
+      lane: next.lane,
+      roomHeld: true,
+      waitedMs: next.waitedMs,
+      move: stays,
+    });
+  }, Effect.scoped);
   /** What a copy already running holds in the pool, however full it is. */
   const holdRoom = <A, E, R>(lane: Lane, effect: Effect.Effect<A, E, R>) =>
     lane.othersRunning === null ? effect : e2bSlots.withSlotNow(effect);
@@ -678,12 +729,9 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
       Effect.mapError(notStarted),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
     );
-  /**
-   * The checkout's state as the job is sent, packed now unless the cache holds it, for as long as
-   * the scope lasts.
-   */
-  const ship = (lane: Lane, checkout: Checkout, base: ForkBase) =>
-    shipState(checkout, base.sha).pipe(
+  /** The shipment, packed now unless the lane's cache holds it, for as long as the scope lasts. */
+  const ship = (lane: Lane, shipping: ReturnType<typeof shipState>) =>
+    shipping.pipe(
       Effect.tap((shipment) => lane.cache.prepack(shipment.state)),
       Effect.mapError(notStarted),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
@@ -964,10 +1012,12 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
     shipment: Shipment,
     base: ForkBase,
     observer: JobObserver,
+    { roomHeld, waitedMs, move }: Omit<Placement, "lane">,
   ) {
     const queuedAt = yield* Clock.currentTimeMillis;
     const localFirst = isLocalFirst(job.caller);
-    const deadline = queuedAt + Duration.toMillis(localFirst ? SHIM_ROOM_WAIT : ROOM_WAIT);
+    const deadline =
+      queuedAt + Duration.toMillis(localFirst ? SHIM_ROOM_WAIT : ROOM_WAIT) - waitedMs;
     const remaining = (now: number) => Math.max(0, deadline - now);
     const noRoom = new NotStarted({
       reason: `${platformLabel(job.lane.kind)} has no room for another copy right now.`,
@@ -981,61 +1031,69 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
           Effect.succeed(Math.min(remaining(now), Duration.toMillis(duration))),
         )
       : NO_ROOM_RETRY;
+    const running = slots
+      .withSlot(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const setupAt = yield* Clock.currentTimeMillis;
+            // A retry can wake at the deadline with a free slot, bypassing the queue's timer.
+            if (localFirst && setupAt >= deadline) return yield* noRoom;
+            const prepared = yield* prepare(job, shipment, base.imageId);
+            const record = yield* launch(
+              prepared.sandboxId,
+              job,
+              shipment.checkout.repository.repository,
+            );
+            yield* observer.started(job.id);
+            const commandAt = yield* Clock.currentTimeMillis;
+            const exited = yield* finish(job.lane, record, observer.output);
+            // Before the copy and record end, so a restart from here on cannot lose the result.
+            if (observer.exited) yield* observer.exited(exited);
+            // One line per finished copy, so this host's offload use can be read from its log.
+            yield* Effect.logInfo("worktree fork job finished", {
+              job: job.id,
+              caller: job.caller,
+              platform: job.lane.kind,
+              command: commandSummary(job.command),
+              repository: shipment.checkout.repository.repository,
+              cpu: job.size.cpu,
+              memoryMiB: job.size.memoryMiB,
+              shippedBytes: prepared.shippedBytes,
+              inputBytes: prepared.inputBytes,
+              uploadedBytes: prepared.uploadedBytes,
+              exitCode: exited.exitCode,
+              timedOut: exited.timedOut,
+              queuedMs: setupAt - queuedAt,
+              setupMs: commandAt - setupAt,
+              commandMs: exited.durationMs,
+            });
+            yield* learnSize(job, prepared.sandboxId, exited);
+            return exited;
+          }),
+        ),
+        localFirst ? waitLimit : undefined,
+      )
+      .pipe(
+        // A refused start created nothing, so only it is moved or retried, and the retry gives up the
+        // host-wide slot while it waits, which Modal jobs share. Cancelling the job or shutting
+        // down the host interrupts the wait.
+        Effect.retry({
+          while: Effect.fnUntraced(function* (error) {
+            if (error._tag !== "NotStarted" || error.busy !== true) return false;
+            const now = yield* Clock.currentTimeMillis;
+            // Out of time: the retry gives up at once, where a move would send the worktree first.
+            if (localFirst && now >= deadline) return true;
+            return !(yield* move(waitedMs + now - queuedAt));
+          }),
+          schedule: retry,
+        }),
+      );
+    if (roomHeld) return yield* running;
     return yield* withSharedRoom(
       e2bSlots,
       e2bAccountRoom,
       job.lane.othersRunning ?? Effect.succeed(null),
-      slots
-        .withSlot(
-          Effect.scoped(
-            Effect.gen(function* () {
-              const setupAt = yield* Clock.currentTimeMillis;
-              // A retry can wake at the deadline with a free slot, bypassing the queue's timer.
-              if (localFirst && setupAt >= deadline) return yield* noRoom;
-              const prepared = yield* prepare(job, shipment, base.imageId);
-              const record = yield* launch(
-                prepared.sandboxId,
-                job,
-                shipment.checkout.repository.repository,
-              );
-              yield* observer.started(job.id);
-              const commandAt = yield* Clock.currentTimeMillis;
-              const exited = yield* finish(job.lane, record, observer.output);
-              // Before the copy and record end, so a restart from here on cannot lose the result.
-              if (observer.exited) yield* observer.exited(exited);
-              // One line per finished copy, so this host's offload use can be read from its log.
-              yield* Effect.logInfo("worktree fork job finished", {
-                job: job.id,
-                caller: job.caller,
-                platform: job.lane.kind,
-                command: commandSummary(job.command),
-                repository: shipment.checkout.repository.repository,
-                cpu: job.size.cpu,
-                memoryMiB: job.size.memoryMiB,
-                shippedBytes: prepared.shippedBytes,
-                inputBytes: prepared.inputBytes,
-                uploadedBytes: prepared.uploadedBytes,
-                exitCode: exited.exitCode,
-                timedOut: exited.timedOut,
-                queuedMs: setupAt - queuedAt,
-                setupMs: commandAt - setupAt,
-                commandMs: exited.durationMs,
-              });
-              yield* learnSize(job, prepared.sandboxId, exited);
-              return exited;
-            }),
-          ),
-          localFirst ? waitLimit : undefined,
-        )
-        .pipe(
-          // A refused start created nothing, so only it is retried, and the retry gives up the
-          // host-wide slot while it waits, which Modal jobs share. Cancelling the job or shutting
-          // down the host interrupts the wait.
-          Effect.retry({
-            while: (error) => error._tag === "NotStarted" && error.busy === true,
-            schedule: retry,
-          }),
-        ),
+      running,
       waitLimit,
     );
   });
@@ -1103,19 +1161,6 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
       const asked = sizeOf(request.size);
       if (asked === undefined) return yield* new NotStarted({ reason: unknownSize(request.size) });
       const checkout = yield* inspect(request.cwd);
-      const lane = request.platform === undefined ? yield* unnamedLane(checkout) : requested;
-      if (lane !== requested)
-        yield* Effect.logInfo("worktree fork job overflowed", {
-          caller,
-          from: requested.kind,
-          to: lane.kind,
-          cwd: request.cwd,
-          command: commandSummary(request.command),
-        });
-      const size =
-        lane.sizes === null
-          ? asked
-          : lane.sizes.sizeFor(request.command, asked, request.size !== undefined);
       const refused = [
         ...(request.inputs ?? []).map((path) =>
           refusedPath(path, "input", t3Home, hostHome, checkout.root),
@@ -1125,78 +1170,95 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
         ),
       ].find((reason) => reason !== null);
       if (refused !== undefined) return yield* new NotStarted({ reason: refused });
-      // The first base takes minutes; this run goes back to the caller rather than wait for it.
-      const base = yield* lane.bases.current(checkout, false).pipe(Effect.mapError(notStarted));
-      const shipment = yield* ship(lane, checkout, base);
       const inputs = yield* inputUploads(request.inputs ?? []).pipe(
-        Effect.tap(Effect.forEach((input) => lane.cache.prepack(input), { discard: true })),
         Effect.mapError(notStarted),
         Effect.provideService(ProcessRunner.ProcessRunner, runner),
       );
       const id = NodeCrypto.randomUUID();
-      const runAt = (
-        jobSize: SandboxSize,
-        jobObserver: JobObserver,
-        before?: NonNullable<JobRecord["before"]>,
-      ) =>
-        runJob(
-          {
-            id,
-            lane,
-            caller,
-            command: request.command,
-            cwd: checkout.cwd,
-            environment: sandboxEnvironment(request.environment, checkout.root, hostHome),
-            size: jobSize,
-            timeoutMs: timeoutOf(request.timeoutSeconds),
-            inputs,
-            // Absolute paths, so they pack from the copy's root and unpack at this host's. They
-            // stage in the job's own directory, so a run that adopts the job stages them there too.
-            outputs:
-              (request.outputs ?? []).length === 0
-                ? null
-                : {
-                    paths: request.outputs!,
-                    root: "/",
-                    into: NodePath.join(jobDir(jobsDir, id), "outputs"),
-                    archive: NodePath.join(jobDir(jobsDir, id), "outputs.tgz"),
-                    place: true,
-                  },
-            batch: null,
-            logs: NodePath.join(scratchRoot, `job-${id}`),
-            ...(before === undefined ? {} : { before }),
+      const runOn = Effect.fnUntraced(function* (placement: Placement) {
+        const { lane, roomHeld } = placement;
+        const size =
+          lane.sizes === null
+            ? asked
+            : lane.sizes.sizeFor(request.command, asked, request.size !== undefined);
+        // The first base takes minutes; this run goes back to the caller rather than wait for it.
+        const base = yield* lane.bases.current(checkout, false).pipe(Effect.mapError(notStarted));
+        const shipment = yield* ship(lane, shipState(checkout, base.sha));
+        yield* Effect.forEach(inputs, (input) => lane.cache.prepack(input), { discard: true }).pipe(
+          Effect.mapError(notStarted),
+        );
+        const runAt = (
+          jobSize: SandboxSize,
+          jobObserver: JobObserver,
+          placed: Omit<Placement, "lane">,
+          before?: NonNullable<JobRecord["before"]>,
+        ) =>
+          runJob(
+            {
+              id,
+              lane,
+              caller,
+              command: request.command,
+              cwd: checkout.cwd,
+              environment: sandboxEnvironment(request.environment, checkout.root, hostHome),
+              size: jobSize,
+              timeoutMs: timeoutOf(request.timeoutSeconds),
+              inputs,
+              // Absolute paths, so they pack from the copy's root and unpack at this host's. They
+              // stage in the job's own directory, so a run that adopts the job stages them there too.
+              outputs:
+                (request.outputs ?? []).length === 0
+                  ? null
+                  : {
+                      paths: request.outputs!,
+                      root: "/",
+                      into: NodePath.join(jobDir(jobsDir, id), "outputs"),
+                      archive: NodePath.join(jobDir(jobsDir, id), "outputs.tgz"),
+                      place: true,
+                    },
+              batch: null,
+              logs: NodePath.join(scratchRoot, `job-${id}`),
+              ...(before === undefined ? {} : { before }),
+            },
+            shipment,
+            base,
+            jobObserver,
+            placed,
+          );
+        // What the caller got, so a re-attach to a rerun counts on from it.
+        const sent = { stdout: 0, stderr: 0 };
+        const counted: JobObserver = {
+          ...observer,
+          output: (stream, text) => {
+            sent[stream] += Buffer.byteLength(text, "utf8");
+            observer.output(stream, text);
           },
-          shipment,
-          base,
-          jobObserver,
-        );
-      // What the caller got, so a re-attach to a rerun counts on from it.
-      const sent = { stdout: 0, stderr: 0 };
-      const counted: JobObserver = {
-        ...observer,
-        output: (stream, text) => {
-          sent[stream] += Buffer.byteLength(text, "utf8");
-          observer.output(stream, text);
-        },
-      };
-      let exited = yield* runAt(size, counted);
-      const ceiling = lane.sandboxes.sizing?.ceiling;
-      // Copies start small, so one killed for memory runs once more, as the same job, at the most.
-      if (
-        exited.exitCode === KILLED &&
-        ceiling !== undefined &&
-        size.memoryMiB < ceiling.memoryMiB
-      ) {
-        counted.output(
-          "stderr",
-          "[t3] The copy ran out of memory, so the command runs again in a larger one.\n",
-        );
-        exited = yield* runAt(
-          { ...ceiling, cpuRequest: ceiling.cpu, memoryRequestMiB: ceiling.memoryMiB },
-          { ...observer, started: () => Effect.void },
-          { ...sent },
-        );
-      }
+        };
+        let exited = yield* runAt(size, counted, placement);
+        const ceiling = lane.sandboxes.sizing?.ceiling;
+        // Copies start small, so one killed for memory runs once more, as the same job, at the most.
+        if (
+          exited.exitCode === KILLED &&
+          ceiling !== undefined &&
+          size.memoryMiB < ceiling.memoryMiB
+        ) {
+          counted.output(
+            "stderr",
+            "[t3] The copy ran out of memory, so the command runs again in a larger one.\n",
+          );
+          exited = yield* runAt(
+            { ...ceiling, cpuRequest: ceiling.cpu, memoryRequestMiB: ceiling.memoryMiB },
+            { ...observer, started: () => Effect.void },
+            // The command has run here, so a refusal now cannot start it afresh on another platform.
+            { roomHeld, waitedMs: 0, move: stays },
+            { ...sent },
+          );
+        }
+        return exited;
+      });
+      const exited = yield* request.platform === undefined
+        ? onAnyLane({ ...request, caller }, (lane) => lane.bases.hasBase(checkout), runOn)
+        : runOn({ lane: requested, roomHeld: false, waitedMs: 0, move: stays });
       return execOutcome(exited, (request.outputs ?? []).length > 0, observer.output);
     },
     (effect, request) =>
@@ -1248,46 +1310,76 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
 
   /** One batch job's copy, with its output in log files and its outcome in the batch. */
   const runBatchJob = Effect.fn("WorktreeForks.runBatchJob")(
-    function* (batch: Batch, input: FleetForkRunInput, index: number, target: JobTarget) {
+    function* (
+      batch: Batch,
+      input: FleetForkRunInput,
+      index: number,
+      target: JobTarget,
+      shipOnce: (
+        lane: Lane,
+        captured: CapturedCheckout,
+      ) => Effect.Effect<Deferred.Deferred<Target, NotStarted>>,
+    ) {
       if (batch.jobs[index]!.state === "cancelled") return;
       const job = input.jobs[index]!;
-      const { shipment, base } = yield* Deferred.await(target.target);
+      const captured = yield* Deferred.await(target.captured);
+      const { checkout } = captured;
+      const shipped = (lane: Lane) =>
+        shipOnce(lane, captured).pipe(Effect.flatMap((pending) => Deferred.await(pending)));
+      const hasBase = (lane: Lane) => lane.bases.hasBase(checkout);
+      // With no base anywhere the first is built now, which takes minutes a job holds no room for.
+      const based = yield* Effect.forEach(lanes.values(), hasBase);
+      if (!based.includes(true)) yield* Effect.exit(shipped(defaultLane));
       const dir = NodePath.join(batch.resultsDir, `job-${index}`);
       const files = yield* openLogs(dir, "a");
-      yield* runJob(
-        {
-          id: `${batch.id}-${index}`,
-          lane: defaultLane,
-          caller: "fork-run",
-          command: job.command,
-          cwd: target.cwd,
-          environment: sandboxEnvironment(
-            portableEnvironment(serverEnvironment),
-            shipment.checkout.root,
-            hostHome,
+      const runOn = Effect.fnUntraced(function* (placement: Placement) {
+        const { shipment, base } = yield* shipped(placement.lane).pipe(
+          Effect.tapError(() => placement.move(0)),
+        );
+        yield* runJob(
+          {
+            id: `${batch.id}-${index}`,
+            lane: placement.lane,
+            caller: "fork-run",
+            command: job.command,
+            cwd: target.cwd,
+            environment: sandboxEnvironment(
+              portableEnvironment(serverEnvironment),
+              checkout.root,
+              hostHome,
+            ),
+            size: sizeOf(job.size)!,
+            timeoutMs: timeoutOf(job.timeoutSeconds),
+            inputs: [],
+            outputs:
+              (job.outputs ?? []).length === 0
+                ? null
+                : {
+                    paths: job.outputs!,
+                    root: target.cwd,
+                    into: NodePath.join(dir, "outputs"),
+                    archive: NodePath.join(dir, "outputs.tgz"),
+                  },
+            batch: { id: batch.id, owner: batch.owner, index },
+            logs: dir,
+          },
+          shipment,
+          base,
+          {
+            started: () => setJob(batch, { index, state: "running" }),
+            output: (stream, text) => void NodeFS.writeSync(files[stream], text),
+            exited: (exited) => setJob(batch, exitedJob(index, exited, dir)),
+          },
+          placement,
+        );
+      });
+      yield* onAnyLane(
+        { cwd: target.cwd, caller: "fork-run", command: job.command },
+        (lane) =>
+          Effect.flatMap(hasBase(lane), (ready) =>
+            ready ? Effect.isSuccess(shipped(lane)) : Effect.succeed(false),
           ),
-          size: sizeOf(job.size)!,
-          timeoutMs: timeoutOf(job.timeoutSeconds),
-          inputs: [],
-          outputs:
-            (job.outputs ?? []).length === 0
-              ? null
-              : {
-                  paths: job.outputs!,
-                  root: target.cwd,
-                  into: NodePath.join(dir, "outputs"),
-                  archive: NodePath.join(dir, "outputs.tgz"),
-                },
-          batch: { id: batch.id, owner: batch.owner, index },
-          logs: dir,
-        },
-        shipment,
-        base,
-        {
-          started: () => setJob(batch, { index, state: "running" }),
-          output: (stream, text) => void NodeFS.writeSync(files[stream], text),
-          exited: (exited) => setJob(batch, exitedJob(index, exited, dir)),
-        },
+        runOn,
       );
     },
     (effect, batch, input, index, target) =>
@@ -1323,25 +1415,46 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
 
   const runBatch = Effect.fn("WorktreeForks.runBatch")(
     function* (batch: Batch, input: FleetForkRunInput, fallbackCwd: string | null) {
-      // Every job of a checkout sees the same state, shipped once as the batch starts. The wait
-      // for a first base and the shipping run beside the jobs, so cancelling a job ends its wait.
+      // Every job of a checkout sees the same state, captured as the batch starts and shipped once
+      // to each lane a job is placed on. Both run beside the jobs, in the batch's own scope, so
+      // cancelling a job ends only its wait.
+      const batchScope = yield* Effect.scope;
+      const captures = new Map<string, Deferred.Deferred<CapturedCheckout, NotStarted>>();
+      const captureOnce = Effect.fnUntraced(function* (checkout: Checkout) {
+        const known = captures.get(checkout.root);
+        if (known !== undefined) return known;
+        const captured = Deferred.makeUnsafe<CapturedCheckout, NotStarted>();
+        const dir = NodePath.join(scratchRoot, `batch-${batch.id}-${captures.size}`);
+        captures.set(checkout.root, captured);
+        yield* captureCheckout(checkout, dir).pipe(
+          Effect.mapError(notStarted),
+          Effect.provideService(ProcessRunner.ProcessRunner, runner),
+          Effect.exit,
+          Effect.flatMap((exit) => Deferred.done(captured, exit)),
+          Effect.forkIn(batchScope),
+        );
+        return captured;
+      });
       const byRoot = new Map<string, Deferred.Deferred<Target, NotStarted>>();
       // Within this batch's span; the forked shipping has the base and ship spans of its own.
-      const shipOnce = Effect.fnUntraced(function* (checkout: Checkout) {
-        const known = byRoot.get(checkout.root);
+      const shipOnce = Effect.fnUntraced(function* (lane: Lane, captured: CapturedCheckout) {
+        const { checkout } = captured;
+        const key = `${lane.kind}\0${checkout.root}`;
+        const known = byRoot.get(key);
         if (known !== undefined) return known;
         const target = Deferred.makeUnsafe<Target, NotStarted>();
-        byRoot.set(checkout.root, target);
+        byRoot.set(key, target);
         yield* Effect.gen(function* () {
-          const base = yield* defaultLane.bases
-            .current(checkout, true)
+          const base = yield* lane.bases
+            .current(checkout, lane === defaultLane)
             .pipe(Effect.mapError(notStarted));
-          const shipment = yield* ship(defaultLane, checkout, base);
+          const shipment = yield* ship(lane, shipCaptured(captured, base.sha));
           return { shipment, base };
         }).pipe(
           Effect.exit,
           Effect.flatMap((exit) => Deferred.done(target, exit)),
-          Effect.forkScoped,
+          Scope.provide(batchScope),
+          Effect.forkIn(batchScope),
         );
         return target;
       });
@@ -1353,11 +1466,13 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
         return inspect(cwd).pipe(
           Effect.matchEffect({
             onFailure: (error) => {
-              const target = Deferred.makeUnsafe<Target, NotStarted>();
-              return Deferred.fail(target, error).pipe(Effect.as({ cwd, target }));
+              const captured = Deferred.makeUnsafe<CapturedCheckout, NotStarted>();
+              return Deferred.fail(captured, error).pipe(Effect.as({ cwd, captured }));
             },
             onSuccess: (checkout) =>
-              shipOnce(checkout).pipe(Effect.map((target) => ({ cwd: checkout.cwd, target }))),
+              captureOnce(checkout).pipe(
+                Effect.map((captured) => ({ cwd: checkout.cwd, captured })),
+              ),
           }),
           Effect.tap((target) => Effect.sync(() => byCwd.set(cwd, target))),
         );
@@ -1366,7 +1481,7 @@ export const make = Effect.fn("WorktreeForks.make")(function* (
         input.jobs.map((_, index) => index),
         (index) =>
           Effect.raceFirst(
-            runBatchJob(batch, input, index, targets[index]!),
+            runBatchJob(batch, input, index, targets[index]!, shipOnce),
             Deferred.await(batch.cancels[index]!),
           ),
         {

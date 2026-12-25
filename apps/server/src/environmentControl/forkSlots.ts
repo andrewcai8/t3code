@@ -38,7 +38,15 @@ export const makeSlots = (initial: number) => {
     handOut();
   };
   return {
-    hasRoom: Effect.sync(() => waiting.size === 0 && used < size),
+    /** Takes a slot for the scope if one is free and nobody waits for it; never waits. */
+    tryAcquire: Effect.acquireRelease(
+      Effect.sync(() => {
+        const hasRoom = waiting.size === 0 && used < size;
+        if (hasRoom) used += 1;
+        return hasRoom;
+      }),
+      (acquired) => (acquired ? Effect.sync(free) : Effect.void),
+    ),
     resize: (next: number) =>
       Effect.sync(() => {
         size = next;
@@ -98,13 +106,17 @@ const recountIfShared = <CE>(
     Effect.orElseSucceed(() => true),
   );
 
-export const hasRoomNow = <CE>(
+/**
+ * Takes one of `slots` for the scope if the account has room now, and answers whether the caller
+ * may start. A provider whose copies share no limit always has room and takes no slot.
+ */
+export const tryAcquireSharedRoom = <CE>(
   slots: Slots,
   sizeFor: (others: number) => number,
   countOthers: Effect.Effect<number | null, CE>,
 ) =>
   recountIfShared(slots, sizeFor, countOthers).pipe(
-    Effect.flatMap((shared) => (shared ? slots.hasRoom : Effect.succeed(true))),
+    Effect.flatMap((shared) => (shared ? slots.tryAcquire : Effect.succeed(true))),
   );
 
 /**

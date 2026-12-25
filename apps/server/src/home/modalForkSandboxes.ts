@@ -3,10 +3,24 @@ import { makeModalBoxes } from "../environmentControl/ModalRuntime.ts";
 import type { ForkSandboxes, ModalPlatform, SandboxSize } from "./worktreeForksConfig.ts";
 
 /**
+ * What tools would otherwise size themselves by in a copy that bursts: Modal sets
+ * OMP_NUM_THREADS=1 under a one-core request, which `nproc` reports, and Node takes its heap limit
+ * from the memory at boot, before the vm grows. Modal alone enforces the size as asked, so only its
+ * copies are told their memory limit; an E2B copy's total memory is already its own.
+ */
+const sizeEnv = (size: SandboxSize): Readonly<Record<string, string>> => ({
+  T3_FORK_MEMORY_LIMIT_MIB: String(size.memoryMiB),
+  ...(size.cpuRequest < size.cpu ? { OMP_NUM_THREADS: String(size.cpu) } : {}),
+  ...(size.memoryRequestMiB < size.memoryMiB
+    ? { NODE_OPTIONS: `--max-old-space-size=${Math.floor(size.memoryMiB / 2)}` }
+    : {}),
+});
+
+/**
  * A sandbox booted from `imageId`, on the vm runtime, which ran a megpt-mono test shard in half
  * the time gVisor took. Egress stays open, like the host it stands in for.
  */
-export const copySpec = (
+const copySpec = (
   platform: ModalPlatform,
   input: {
     readonly imageId: string;
@@ -28,6 +42,7 @@ export const copySpec = (
   },
   tags: input.tags,
   egress: { domains: [], cidrs: [] },
+  env: sizeEnv(input.size),
 });
 
 export const makeModalForkSandboxes = (platform: ModalPlatform): ForkSandboxes => {
