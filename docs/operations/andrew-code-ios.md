@@ -1,6 +1,6 @@
 # Andrew Code on iPhone
 
-Andrew Code is this fork's iPhone app: the T3 Code mobile app, signed by Authentic Intelligence and shipped through TestFlight. This fork owns how it is built, in [`scripts/andrew-code-testflight.ts`](../../scripts/andrew-code-testflight.ts) and the generic knobs in `apps/mobile/app.config.ts`. The fork holds no Apple credentials. `Authentic-Intelligence/megpt-mono` holds them in its `production` environment and runs the script from its `andrew-code-testflight.yml` workflow.
+Andrew Code is this fork's iPhone app: the T3 Code mobile app, signed by Authentic Intelligence and shipped through TestFlight. This fork owns how it is built, in [`scripts/andrew-code-testflight.ts`](../../scripts/andrew-code-testflight.ts) and the generic knobs in `apps/mobile/app.config.ts`. The fork holds no Apple credentials. `Authentic-Intelligence/megpt-mono` holds them in its `production` environment and runs the script from its `testflight.yml` workflow.
 
 ## Identity
 
@@ -30,10 +30,12 @@ Settings shows T3 Connect only when the Clerk publishable key, the Clerk JWT tem
 megpt-mono builds the fork's `main` and uploads it. It runs daily after [`sync-upstream.yml`](../../.github/workflows/sync-upstream.yml) merges pingdotgg/t3code, and only when a commit of the last 24 hours touched what the app consumes. To ship now:
 
 ```sh
-gh workflow run andrew-code-testflight.yml -R Authentic-Intelligence/megpt-mono -f ref=main
+gh workflow run testflight.yml -R Authentic-Intelligence/megpt-mono -f apps=andrew-code -f andrew_code_ref=main
 ```
 
 The runner needs an App Store Connect API key (App Manager) in the `ASC_*` secrets, and an Apple Development certificate as a `.p12`, so Xcode does not mint a new certificate each run. That certificate expires yearly: rotate it in megpt-mono's `production` environment secrets before it does.
+
+The script installs CocoaPods with Homebrew when the Mac has none, as the self-hosted signing Macs do not.
 
 To build on a Mac by hand, install the dependencies, put an App Store Connect key at `~/.appstoreconnect/private_keys/AuthKey_<id>.p8`, and run `ASC_KEY_ID=<id> ASC_ISSUER_ID=<issuer> node scripts/andrew-code-testflight.ts` (add `--no-upload` to stop before TestFlight).
 

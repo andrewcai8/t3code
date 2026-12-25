@@ -372,6 +372,10 @@ const ship = Effect.fn("andrewCode.ship")(function* (options: {
     path.join(ios, ".xcode.env.local"),
     `export NODE_BINARY=${yield* HostProcess.ExecutablePath}\n`,
   );
+  // The self-hosted signing Macs have Homebrew but no CocoaPods; GitHub's and Blacksmith's have both.
+  if ((yield* capture("which", ["pod"], { cwd: ios })).trim() === "") {
+    yield* run("Install CocoaPods", "brew", ["install", "cocoapods"], { cwd: ios });
+  }
   yield* run("Install pods", "pod", ["install"], { cwd: ios });
 
   const workspace = yield* onlyEntry(ios, ".xcworkspace");
