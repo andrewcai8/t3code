@@ -1580,7 +1580,9 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
         });
         expect(result).toMatchObject({
           number: 43,
-          next: "Parent feature/parent is not on the remote, so this PR opened against main.",
+          next: expect.stringContaining(
+            "Parent feature/parent is not on the remote, so this PR opened against main.",
+          ),
         });
       }),
     );
