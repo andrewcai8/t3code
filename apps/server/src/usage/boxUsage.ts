@@ -351,6 +351,7 @@ function sumBuckets(a: UsageBucket, b: UsageBucket): UsageBucket {
   const fastCostUsd = (a.fastCostUsd ?? 0) + (b.fastCostUsd ?? 0);
   const ultrafastCostUsd = (a.ultrafastCostUsd ?? 0) + (b.ultrafastCostUsd ?? 0);
   const speedPremiumUsd = (a.speedPremiumUsd ?? 0) + (b.speedPremiumUsd ?? 0);
+  const t3CostUsd = (a.t3CostUsd ?? 0) + (b.t3CostUsd ?? 0);
   return {
     ...a,
     totals: {
@@ -375,6 +376,7 @@ function sumBuckets(a: UsageBucket, b: UsageBucket): UsageBucket {
     ...(fastCostUsd === 0 ? {} : { fastCostUsd }),
     ...(ultrafastCostUsd === 0 ? {} : { ultrafastCostUsd }),
     ...(speedPremiumUsd === 0 ? {} : { speedPremiumUsd }),
+    ...(t3CostUsd === 0 ? {} : { t3CostUsd }),
     // Mixed provenance reads as model-priced, as a scanned bucket would.
     costSource: a.costSource === b.costSource ? a.costSource : "modelPriced",
     records: a.records + b.records,

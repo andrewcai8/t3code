@@ -21,6 +21,16 @@ import { HOME_LAUNCHED_THREAD_ID_PREFIX } from "@t3tools/contracts/home";
 // A linked machine with Thread groups on answers with groups; this machine's setting still decides.
 const withoutGroup = <T extends { readonly group?: unknown }>({ group: _, ...thread }: T) => thread;
 
+/** Another machine's thread read, shortened for the caller as a read here is. */
+const remoteReadPage = (
+  input: Parameters<typeof OrchestratorMcpService.threadReadPageFor>[1],
+  read: Parameters<typeof OrchestratorMcpService.threadReadPageFor>[2],
+) =>
+  Effect.map(McpInvocationContext.McpInvocationContext, (scope) => {
+    const page = OrchestratorMcpService.threadReadPageFor(scope, input, read);
+    return scope.threadGroups === true ? page : { ...page, thread: withoutGroup(page.thread) };
+  });
+
 const UNMATCHED_WAIT_CODES = {
   finished: "task_not_found_finished",
   never_listed: "task_not_found_never_listed",
@@ -255,18 +265,14 @@ const handlers = {
       McpToolAccess.readsHistory((input) =>
         Effect.gen(function* () {
           const routed = yield* routeHome(input.environmentId, "threads.read", input);
-          if (Option.isSome(routed)) return routed.value;
+          if (Option.isSome(routed)) return yield* remoteReadPage(input, routed.value);
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           return yield* service.readThread(scope, input);
         }),
       ),
     ),
-    (input, _environmentId, read) =>
-      Effect.map(McpInvocationContext.McpInvocationContext, (scope) => {
-        const page = OrchestratorMcpService.threadReadPageFor(scope, input, read);
-        return scope.threadGroups === true ? page : { ...page, thread: withoutGroup(page.thread) };
-      }),
+    (input, _environmentId, read) => remoteReadPage(input, read),
   ),
   t3_thread_update: viaFleet(
     McpToolAccess.writesThreads(

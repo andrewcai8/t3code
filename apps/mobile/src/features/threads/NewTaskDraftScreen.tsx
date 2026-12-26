@@ -595,6 +595,7 @@ export function NewTaskDraftScreen(props: {
   useCloudMachineInsteadOfBox(flow.cloud.boxStart, {
     incomingShareId: props.incomingShareId,
     branch: props.initialProjectRef?.branch ?? null,
+    group: props.group,
   });
 
   const { loadBranches } = flow;

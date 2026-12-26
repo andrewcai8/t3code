@@ -2814,6 +2814,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const prepareWorktreeOnEdit = useStableCallback(() => {
     if (!isLocalDraftThread || sendEnvMode !== "worktree" || activeWorktreePath) return;
+    if (cloud.startsCloudEnvironment || onAnotherChatsBox) return;
     createWorktreeWhileTyping(
       appAtomRegistry,
       vcsEnvironment,

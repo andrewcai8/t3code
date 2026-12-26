@@ -65,6 +65,7 @@ export function useNewThreadNavigation(selectThreadRoute: (params: ThreadRoutePa
         navigation.navigate("NewTaskCloudMachine", {
           environmentId: String(start.managerId),
           repository: start.repository,
+          ...(group ? { group } : {}),
         });
         return true;
       }

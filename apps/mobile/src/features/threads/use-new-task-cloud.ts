@@ -1,6 +1,7 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import { useEffect, useMemo } from "react";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useBoxDemand } from "../../state/box-demand";
@@ -139,11 +140,15 @@ export function useNewTaskCloud(input: {
  */
 export function useCloudMachineInsteadOfBox(
   boxStart: NewThreadStart | null,
-  input: { readonly incomingShareId: string | undefined; readonly branch: string | null },
+  input: {
+    readonly incomingShareId: string | undefined;
+    readonly branch: string | null;
+    readonly group: ThreadGroup | undefined;
+  },
 ): void {
   const navigation = useNavigation();
   const start = boxStart?.kind === "cloud-machine" && !input.incomingShareId ? boxStart : null;
-  const { branch } = input;
+  const { branch, group } = input;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Replaces this route with a fresh cloud machine screen when the flow leaves another chat's box; navigation is external.
   useEffect(() => {
     if (!start) return;
@@ -152,7 +157,8 @@ export function useCloudMachineInsteadOfBox(
         environmentId: String(start.managerId),
         repository: start.repository,
         ...(branch ? { branch } : {}),
+        ...(group ? { group } : {}),
       }),
     );
-  }, [start, branch, navigation]);
+  }, [start, branch, group, navigation]);
 }

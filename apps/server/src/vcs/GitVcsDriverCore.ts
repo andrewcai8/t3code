@@ -2798,11 +2798,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const loose = Number(/^count: (\d+)$/m.exec(counts)?.[1] ?? 0);
     if (packs <= FETCHED_OBJECTS_PACK_LIMIT && loose <= FETCHED_OBJECTS_LOOSE_LIMIT) return;
     const operation = "GitVcsDriver.repackFetchedObjects";
+    const configEnv: NodeJS.ProcessEnv = { GIT_CONFIG: undefined };
+    if (hostPlatform === "win32") {
+      for (const key of Object.keys(yield* HostProcess.Environment)) {
+        if (key.toUpperCase() === "GIT_CONFIG") configEnv[key] = undefined;
+      }
+    }
     const { stdout: ownThreshold } = yield* executeGit(
       "GitVcsDriver.repackFetchedObjects.bigFileThreshold",
       cwd,
       ["--git-dir", gitCommonDir, "config", "--get", "core.bigFileThreshold"],
-      { allowNonZeroExit: true, env: { GIT_CONFIG: undefined } },
+      { allowNonZeroExit: true, env: configEnv },
     );
     const packConfig =
       ownThreshold.trim() === ""
