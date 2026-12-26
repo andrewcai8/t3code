@@ -420,7 +420,7 @@ describe("foldBoxUsage", () => {
     );
   });
 
-  it("keeps a box's cost split by token type and speed", () => {
+  it("keeps a box's cost split by token type, speed and who ran it", () => {
     const folded = foldBoxUsage(
       hostSummary,
       { timeZone: "UTC", sinceDay: hostSummary.sinceDay, untilDay: hostSummary.untilDay },
@@ -433,6 +433,7 @@ describe("foldBoxUsage", () => {
           }),
           hourBucket("2026-09-01T04:00:00.000Z", 20, {
             categoryCostUsd: { input: 8, cacheRead: 2, cacheWrite: 0, output: 10 },
+            t3CostUsd: 20,
           }),
         ]),
       ],
@@ -445,8 +446,9 @@ describe("foldBoxUsage", () => {
         bucket.fastCostUsd,
         bucket.ultrafastCostUsd,
         bucket.speedPremiumUsd,
+        bucket.t3CostUsd,
       ]),
-      [[{ input: 12, cacheRead: 3, cacheWrite: 0, output: 15 }, 10, undefined, 5]],
+      [[{ input: 12, cacheRead: 3, cacheWrite: 0, output: 15 }, 10, undefined, 5, 20]],
     );
   });
 

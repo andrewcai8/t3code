@@ -1,3 +1,6 @@
+import type { DesktopSnapShotEvent } from "@t3tools/contracts/ipc";
+import type { DatabaseMigrationProgress } from "@t3tools/contracts/server";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -6,29 +9,27 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
-import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-
 import * as Electron from "electron";
 import { msg } from "gt-i18n";
-
-import type { DesktopSnapShotEvent } from "@t3tools/contracts/ipc";
-import type { DatabaseMigrationProgress } from "@t3tools/contracts/server";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-
+import { renderHtml } from "../DesktopHtml.ts";
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopClerk from "../app/DesktopClerk.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
-import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
+import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import * as ElectronApp from "../electron/ElectronApp.ts";
+import { writeClipboardPng } from "../electron/ElectronClipboard.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 import { getDesktopOrigin, getDesktopUrl } from "../electron/ElectronProtocol.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import { m } from "../i18n/messages.ts";
 import {
   MENU_ACTION_CHANNEL,
   QUIT_SHORTCUT_CHANNEL,
@@ -39,27 +40,25 @@ import {
   WINDOW_FULLSCREEN_STATE_CHANNEL,
   WINDOW_HIDDEN_STATE_CHANNEL,
 } from "../ipc/channels.ts";
+import { trackHostComposition } from "../preview/GuestInput.ts";
 import {
   PASSKEY_BRIDGE_ARGUMENT,
   PRIMARY_PASTE_DISABLED_ARGUMENT,
 } from "../preview/GuestProtocol.ts";
-import { trackHostComposition } from "../preview/GuestInput.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
-import * as ElectronApp from "../electron/ElectronApp.ts";
-import { m } from "../i18n/messages.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
-import * as WslImagePaste from "./WslImagePaste.ts";
 import { makeAltMenuTap } from "./AltMenuTap.ts";
+import { copyContextMenuImage } from "./ContextMenuImage.ts";
+import { linuxTrayHostAvailable } from "./LinuxTrayHost.ts";
 import { watchMacKeyHold } from "./MacKeyHold.ts";
 import { makeQuitShortcutHandler } from "./QuitHold.ts";
-import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { installMainWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
 import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
+import * as WslImagePaste from "./WslImagePaste.ts";
 import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
-import { renderHtml } from "../DesktopHtml.ts";
 import connectingTemplate from "./connecting.html?raw";
 
 const WINDOWS_TITLEBAR_HEIGHT = 40;
@@ -519,6 +518,7 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<DesktopWindowRuntimeServices>();
   const runFork = Effect.runForkWith(context);
   const runPromise = Effect.runPromiseWith(context);
+  const runSync = Effect.runSyncWith(context);
   const mainWindowMutex = yield* Semaphore.make(1);
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
@@ -832,7 +832,10 @@ export const make = Effect.gen(function* () {
             click: () => {
               void runPromise(
                 Effect.tryPromise({
-                  try: () => copyContextMenuImage(contents, params),
+                  try: () =>
+                    copyContextMenuImage(contents, params, (png) =>
+                      runPromise(writeClipboardPng(png)),
+                    ),
                   catch: (cause) => new ContextMenuImageCopyError({ cause }),
                 }).pipe(Effect.catch(() => logWindowWarning("failed to copy context-menu image"))),
               );
@@ -1068,6 +1071,20 @@ export const make = Effect.gen(function* () {
       quitShortcutHandler(event, input);
       if (window.isDestroyed()) return;
       altMenuTap?.onKey(input);
+      // The advertised exit key takes priority over a custom binding while fullscreen.
+      if (
+        environment.platform !== "darwin" &&
+        input.type === "keyDown" &&
+        input.key === "F11" &&
+        !input.control &&
+        !input.meta &&
+        !input.shift &&
+        !input.alt &&
+        (input.isAutoRepeat || window.isFullScreen())
+      ) {
+        event.preventDefault();
+        if (!input.isAutoRepeat) window.setFullScreen(false);
+      }
       // Cmd/Ctrl+W reaches the renderer; DevTools uses the native menu shortcut.
       window.webContents.setIgnoreMenuShortcuts(
         (environment.platform === "darwin" ? input.meta : input.control) &&
@@ -1108,6 +1125,16 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
+    const shouldHideOnClose = Effect.gen(function* () {
+      if (yield* Ref.get(desktopState.quitting)) return false;
+      return yield* Ref.get(desktopState.closeToTray);
+    });
+    let sessionEnding = false;
+    // A session-end query can be canceled; bypass the tray only once logoff is final.
+    window.on("session-end", () => {
+      sessionEnding = true;
+    });
+    let trayHostCheck: "none" | "pending" | "missing" = "none";
     window.on("close", (event) => {
       runFork(flushBoundsPersist);
       // Hiding keeps the renderer, and with it Home's relay, alive until quit.
@@ -1118,7 +1145,30 @@ export const make = Effect.gen(function* () {
       ) {
         event.preventDefault();
         window.hide();
+        return;
       }
+      if (sessionEnding || trayHostCheck === "missing" || !runSync(shouldHideOnClose)) return;
+      event.preventDefault();
+      if (environment.platform !== "linux") {
+        window.hide();
+        return;
+      }
+      if (trayHostCheck === "pending") return;
+      trayHostCheck = "pending";
+      runFork(
+        Effect.gen(function* () {
+          const canHide = yield* linuxTrayHostAvailable;
+          if (window.isDestroyed()) return;
+          if (canHide && (yield* shouldHideOnClose)) {
+            trayHostCheck = "none";
+            window.hide();
+            return;
+          }
+          // Hidden without an icon, the app would run with no way to see or stop it.
+          trayHostCheck = "missing";
+          window.close();
+        }),
+      );
     });
     // While a pop-out holds throttling off, this page reads as visible even when minimized or hidden.
     const sendHiddenState = () => {
@@ -1143,14 +1193,14 @@ export const make = Effect.gen(function* () {
         if (direction === "left" && history.canGoBack()) history.goBack();
         else if (direction === "right" && history.canGoForward()) history.goForward();
       });
-      window.on("enter-full-screen", () => {
-        window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, true);
-      });
-      window.on("leave-full-screen", () => {
-        syncMacosWindowButtons(window);
-        window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, false);
-      });
     }
+    window.on("enter-full-screen", () => {
+      window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, true);
+    });
+    window.on("leave-full-screen", () => {
+      if (environment.platform === "darwin") syncMacosWindowButtons(window);
+      window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, false);
+    });
 
     let developmentLoadRetryIndex = 0;
     let developmentLoadRetryFiber: Fiber.Fiber<void, never> | undefined;

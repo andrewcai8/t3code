@@ -9,7 +9,7 @@ import { useCommandPaletteStore } from "../commandPaletteStore";
 import { __setClientSettingsForTests } from "../hooks/useSettings";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Thread } from "../types";
-import { CommandPalette } from "./CommandPalette";
+import { CommandPalette } from "./CommandPaletteHost";
 
 const harness = vi.hoisted(() => ({
   threads: [] as ReadonlyArray<Thread>,

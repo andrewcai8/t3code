@@ -1,6 +1,5 @@
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
-
 import type { OrchestrationProjectShell } from "./orchestrationProject.ts";
 import type {
   OrchestrationV2AppThreadLineage,
@@ -124,6 +123,7 @@ export const THREAD_SHELL_WIRE_POLICY = {
   group: "keep",
   toolOverrides: "keep",
   brief: "keep",
+  lastResultAt: "null",
   lastVisitedAt: "null",
   opens: "null",
   titleRegeneration: "null",

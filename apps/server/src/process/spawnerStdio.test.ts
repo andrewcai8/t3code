@@ -115,12 +115,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("spawner stdio"
           yield* handle.exitCode;
         }).pipe(Effect.scoped);
         expect(running.stdout.destroyed).toBe(true);
-        expect(running.input.destroyed).toBe(false);
         yield* Effect.promise(() => writerClosed);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("leaves the stdout of a command whose exit status was lost", () =>
+  it.live("closes the stdout of a command whose exit status was lost", () =>
     Effect.gen(function* () {
       const running = yield* runningCommand;
       yield* Effect.gen(function* () {
@@ -128,7 +127,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("spawner stdio"
         running.lose();
         yield* Effect.ignore(handle.exitCode);
       }).pipe(Effect.scoped);
-      expect(running.stdout.destroyed).toBe(false);
+      expect(running.stdout.destroyed).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

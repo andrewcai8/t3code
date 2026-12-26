@@ -217,6 +217,10 @@ const expectedUpstreamAbove51: ReadonlyArray<readonly [number, string]> = [
   [180, "ScopedMessageSearchThreadTriggers"],
   [181, "RefreshEscapeSearchText"],
   [182, "WorkflowStepMessage"],
+  [183, "DeletedThreadCleanupClaims"],
+  [184, "LatestAuthoredMessageIndex"],
+  [185, "FewerEventIndexWrites"],
+  [186, "ResumingMessageIndex"],
 ];
 /** Upstream migrations newer than any fork-era ledger, which a moved ledger still runs. */
 const upstreamAfterForkEra = expectedUpstreamAbove51.filter(([id]) => id > 56);

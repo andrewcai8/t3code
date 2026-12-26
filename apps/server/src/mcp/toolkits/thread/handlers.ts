@@ -1,5 +1,3 @@
-import { graphemePrefixByCodePoints } from "@t3tools/shared/graphemes";
-
 import {
   type CommandId,
   type RuntimeRequestId,
@@ -13,14 +11,24 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
-import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import { normalizeAnswerKeys } from "../../normalizeAnswerKeys.ts";
+import { graphemePrefixByCodePoints } from "@t3tools/shared/graphemes";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
-
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
+import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
+import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
+import { firstLineTitle } from "../../firstLineTitle.ts";
+import { callerIsHome, routeHome, viaFleet } from "../../homeRouting.ts";
+import { normalizeAnswerKeys } from "../../normalizeAnswerKeys.ts";
 import {
   dispatchFailure,
   newCommandId,
@@ -28,16 +36,6 @@ import {
   readThread,
   unavailable,
 } from "../../threadAccess.ts";
-import { callerIsHome, routeHome, viaFleet } from "../../homeRouting.ts";
-import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
-import { firstLineTitle } from "../../firstLineTitle.ts";
-import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
-import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
-import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
-import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
-import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
-import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
-import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 function cutQueuedText(text: string, limit: number) {
@@ -84,7 +82,9 @@ const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
   threadId?: ThreadId | undefined;
   requestId: RuntimeRequestId;
 }) {
-  const context = yield* readThread(input.threadId, ["runtimeRequests", "turnItems"]);
+  const context = yield* readThread(input.threadId, ["runtimeRequests", "turnItems"], {
+    turnItemRequestIds: [input.requestId],
+  });
   const request = context.projection.runtimeRequests.find(
     (request) => request.id === input.requestId && request.kind === "user_input",
   );
@@ -317,7 +317,9 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               threadId,
             });
             if (Option.isSome(routed)) return routed.value;
-            const { projection } = yield* readThread(input.threadId, ["runtimeRequests"]);
+            const { projection } = yield* readThread(input.threadId, ["runtimeRequests"], {
+              runtimeRequestStatuses: ["pending"],
+            });
             return {
               requestIds: projection.runtimeRequests
                 .filter((request) => request.kind === "user_input" && request.status === "pending")

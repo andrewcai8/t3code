@@ -37,7 +37,10 @@ import { useProjects, useServerConfigs } from "../../state/entities";
 import { readNewThreadProject } from "../../state/new-thread-project";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
+import {
+  getComposerDraftSnapshot,
+  retargetSavedNewTaskDraft,
+} from "../../state/use-composer-drafts";
 import { useRemoteConnectionStatus } from "../../state/use-remote-environment-registry";
 import type { WorkspaceState } from "../../state/workspaceModel";
 import type { MessageResolver } from "../../i18n/messages";
@@ -172,7 +175,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   const m = useMessages();
   const projects = useProjects();
   const [searchText, setSearchText] = useState("");
-  const { projectScopes, selectedEnvironmentId, setProject, cloud } = useNewTaskFlow();
+  const { projectScopes, selectedEnvironmentId, setProject, cloud, draftKey } = useNewTaskFlow();
   const { state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const selectDetail = useSelectWorkspaceDetail();
@@ -277,18 +280,21 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
     const root = navigation.getState()?.routeNames.includes("NewTaskProject")
       ? navigation
       : navigation.getParent();
+    const rootState = root?.getState();
+    const threadRoute = rootState?.routes[rootState.index - 1];
     // A host that runs no agents, or another chat's box, starts a cloud machine instead, even
     // from an open draft. Shared content stays on the draft path, which owns its reservation.
     const start = resolveNewThreadStart({ project, serverConfigs, boxes: cloud.boxes });
     if (start.kind === "cloud-machine" && !incomingShare) {
+      const openDraftKey = routeDraftId ?? (isDraftThreadRoute(threadRoute) ? draftKey : null);
+      const group = openDraftKey ? getComposerDraftSnapshot(openDraftKey).group : undefined;
       root?.navigate("NewTaskCloudMachine", {
         environmentId: String(start.managerId),
         repository: start.repository,
+        ...(group ? { group } : {}),
       });
       return;
     }
-    const rootState = root?.getState();
-    const threadRoute = rootState?.routes[rootState.index - 1];
     if (routeDraftId === undefined && isDraftThreadRoute(threadRoute)) {
       setProject(project);
       root?.goBack();

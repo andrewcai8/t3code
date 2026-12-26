@@ -1,6 +1,7 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import { useGT } from "gt-react-native";
 import { useCallback, useEffect, useRef } from "react";
 import { View } from "react-native";
@@ -21,6 +22,8 @@ type NewTaskCloudMachineRouteParams = {
   /** Absent when started from Connections, which lets the form pick the repository. */
   readonly repository?: string;
   readonly branch?: string | null;
+  /** The group the new thread joins. */
+  readonly group?: ThreadGroup;
 };
 
 /**
@@ -37,10 +40,11 @@ export function NewTaskCloudMachineRouteScreen({
   return (
     <NewTaskCloudMachine
       // A new request while this screen is open starts from its own params, not the last form.
-      key={`${params.environmentId}\n${params.repository ?? ""}\n${params.branch ?? ""}`}
+      key={`${params.environmentId}\n${params.repository ?? ""}\n${params.branch ?? ""}\n${params.group?.id ?? ""}`}
       environmentId={params.environmentId}
       {...(params.repository ? { repository: params.repository } : {})}
       {...(params.branch ? { branch: params.branch } : {})}
+      {...(params.group ? { group: params.group } : {})}
     />
   );
 }
@@ -49,6 +53,7 @@ function NewTaskCloudMachine({
   environmentId,
   repository,
   branch,
+  group,
 }: NewTaskCloudMachineRouteParams) {
   const gt = useGT();
   const managerId = EnvironmentId.make(environmentId);
@@ -81,7 +86,7 @@ function NewTaskCloudMachine({
             requestId: uuidv4(),
             environmentId: projectRef.environmentId,
             projectId: projectRef.projectId,
-            ...(title ? { title } : {}),
+            ...(group ? { group } : title ? { title } : {}),
             // The branch carries over by name. The draft checks it out on the machine and stays
             // on the default branch when it cannot, rather than closing after the wait.
             ...(branch ? { branch, branchOptional: "1" } : {}),
@@ -89,7 +94,7 @@ function NewTaskCloudMachine({
         },
       });
     },
-    [branch, navigation, selectDetail],
+    [branch, group, navigation, selectDetail],
   );
   const creation = useCreateCloudMachine({ managerId, connectedEnvironments, onCreated });
 

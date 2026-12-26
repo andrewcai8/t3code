@@ -100,6 +100,7 @@ const HOUR_MS = 60 * 60 * 1000;
 interface MutableBucket {
   totals: { -readonly [K in keyof UsageTokenTotals]: number };
   costUsd: number;
+  t3CostUsd: number;
   cacheSavingsUsd: number;
   pricedCachedInputTokens: number;
   categoryCostUsd: UsageCategoryCost | null;
@@ -126,6 +127,8 @@ export interface AggregateOptions {
   readonly sinceTimeMs?: number;
   readonly untilTimeMs?: number;
   readonly expectedRecords?: number;
+  /** Sessions T3 Code ran, by the provider's own id. Claude's subagents carry their parent's. */
+  readonly t3Sessions?: ReadonlySet<string>;
 }
 
 export function usageTimestampFilter(
@@ -241,6 +244,7 @@ export function preAggregateFileRecords(
   records: readonly UsageRecord[],
   options: PreAggregateOptions,
   toDay: (timestampMs: number) => string | null = makeDayFormatter(options.timeZone),
+  fileSessionId?: string,
 ): PreAggregatedFileRollup {
   const buckets = new Map<
     string,
@@ -288,6 +292,7 @@ export function preAggregateFileRecords(
           bucket: {
             totals: { ...EMPTY_TOTALS },
             costUsd: 0,
+            t3CostUsd: 0,
             cacheSavingsUsd: 0,
             pricedCachedInputTokens: 0,
             categoryCostUsd: null,
@@ -306,7 +311,8 @@ export function preAggregateFileRecords(
       previous = entry;
     }
     accumulateRecord(entry.bucket, record, options.rates, options.priceOverrides);
-    if (record.sessionId.length > 0) entry.bucket.sessions.add(record.sessionId);
+    const sessionId = fileSessionId ?? record.sessionId;
+    if (sessionId.length > 0) entry.bucket.sessions.add(sessionId);
   }
   const result: PreAggregatedDayBucket[] = [];
   for (const { day, provider, model, bucket } of buckets.values()) {
@@ -476,6 +482,8 @@ export function keyFingerprint(key: string): number {
 class FirstCopies {
   readonly records: UsageRecord[] = [];
   readonly buckets: Array<MutableBucket | null> = [];
+  /** A fork copies records under its own session, so any copy T3 Code ran counts for all. */
+  readonly ranByT3: boolean[] = [];
   #slots: Int32Array;
   #bits: number;
 
@@ -484,6 +492,20 @@ class FirstCopies {
     while (2 ** bits < expectedKeys * 2) bits += 1;
     this.#bits = bits;
     this.#slots = new Int32Array(2 ** (bits + 1));
+  }
+
+  find(key: string): number {
+    const fingerprint = keyFingerprint(key);
+    const mask = 2 ** this.#bits - 1;
+    let at = Math.imul(fingerprint, 0x9e3779b1) >>> (32 - this.#bits);
+    for (;;) {
+      const owner = this.#slots[2 * at + 1]!;
+      if (owner === 0) return -1;
+      if (this.#slots[2 * at] === fingerprint && this.records[owner - 1]!.dedupeKey === key) {
+        return owner - 1;
+      }
+      at = (at + 1) & mask;
+    }
   }
 
   claim(key: string, record: UsageRecord): number {
@@ -504,6 +526,7 @@ class FirstCopies {
     slots[2 * at + 1] = this.records.length + 1;
     this.records.push(record);
     this.buckets.push(null);
+    this.ranByT3.push(false);
     return -1;
   }
 
@@ -562,7 +585,7 @@ export class UsageAggregator {
     }
   }
 
-  add(input: UsageRecord, sourcePath?: string): boolean {
+  add(input: UsageRecord, sourcePath?: string, sessionId = input.sessionId): boolean {
     if (!keepsUsageRecord(this.#options.modelFilter, input)) return false;
     const record = this.#mapModel(input);
     const key = record.dedupeKey;
@@ -571,6 +594,7 @@ export class UsageAggregator {
     if (held !== -1) {
       this.#duplicatesDropped += 1;
       if (copies.buckets[held] !== null) {
+        copies.ranByT3[held] ||= this.#ranByT3(sessionId);
         copies.records[held] =
           record.provider === "grok"
             ? smallestGrokCopy(copies.records[held]!, record)
@@ -580,15 +604,27 @@ export class UsageAggregator {
     }
 
     const bucket = this.#placeInWindow(record, sourcePath ?? "");
-    if (key !== null) copies.buckets[copies.records.length - 1] = bucket;
+    const ranByT3 = this.#ranByT3(sessionId);
+    if (key !== null) {
+      copies.buckets[copies.records.length - 1] = bucket;
+      copies.ranByT3[copies.records.length - 1] = ranByT3;
+    }
     if (bucket === null) {
       this.#outOfWindow += 1;
       return false;
     }
     // Keyed usage is counted in settle(), once all its copies are merged.
-    if (key === null) this.#accumulate(bucket, record);
-    if (record.sessionId.length > 0) bucket.sessions.add(record.sessionId);
+    if (key === null) this.#accumulate(bucket, record, ranByT3);
+    if (sessionId.length > 0) bucket.sessions.add(sessionId);
     return true;
+  }
+
+  /** Another session has this same record. It adds no usage, but T3 Code may have run that one. */
+  addCopy(dedupeKey: string, sessionId: string): void {
+    const held = this.#firstCopies.find(dedupeKey);
+    if (held === -1) return;
+    this.#duplicatesDropped += 1;
+    this.#firstCopies.ranByT3[held] ||= this.#ranByT3(sessionId);
   }
 
   addPreAggregated(entry: PreAggregatedDayBucket, sourcePath?: string): boolean {
@@ -607,6 +643,10 @@ export class UsageAggregator {
     totals.outputTokens += entry.totals.outputTokens;
     totals.reasoningTokens += entry.totals.reasoningTokens;
     bucket.costUsd += entry.costUsd;
+    // A file holds one session, or forks of one.
+    if (entry.sessionIds.some((id) => this.#ranByT3(id))) {
+      bucket.t3CostUsd += entry.costUsd;
+    }
     if (entry.categoryCostUsd !== null) {
       const sum = bucket.categoryCostUsd;
       const add = entry.categoryCostUsd;
@@ -658,8 +698,14 @@ export class UsageAggregator {
     return this.#bucketFor(day, hourIndex, record.provider, record.model, source);
   }
 
-  #accumulate(bucket: MutableBucket, record: UsageRecord): void {
+  #ranByT3(sessionId: string): boolean {
+    return this.#options.t3Sessions?.has(sessionId) === true;
+  }
+
+  #accumulate(bucket: MutableBucket, record: UsageRecord, ranByT3: boolean): void {
+    const before = bucket.costUsd;
     accumulateRecord(bucket, record, this.#options.rates, this.#options.priceOverrides);
+    if (ranByT3) bucket.t3CostUsd += bucket.costUsd - before;
   }
 
   // Aliases use the target's rate. Only an unpriced target goes through the provider's own rate naming.
@@ -702,6 +748,7 @@ export class UsageAggregator {
       bucket = {
         totals: { ...EMPTY_TOTALS },
         costUsd: 0,
+        t3CostUsd: 0,
         cacheSavingsUsd: 0,
         pricedCachedInputTokens: 0,
         categoryCostUsd: null,
@@ -725,11 +772,13 @@ export class UsageAggregator {
    * between calls. Returns true once every copy is counted.
    */
   settle(limit: number): boolean {
-    const { records, buckets } = this.#firstCopies;
+    const { records, buckets, ranByT3 } = this.#firstCopies;
     const end = Math.min(records.length, this.#settled + limit);
     for (; this.#settled < end; this.#settled += 1) {
       const bucket = buckets[this.#settled]!;
-      if (bucket !== null) this.#accumulate(bucket, records[this.#settled]!);
+      if (bucket !== null) {
+        this.#accumulate(bucket, records[this.#settled]!, ranByT3[this.#settled]!);
+      }
     }
     return end === records.length;
   }
@@ -747,6 +796,7 @@ export class UsageAggregator {
       const fastCostUsd = roundUsd(bucket.fastCostUsd);
       const ultrafastCostUsd = roundUsd(bucket.ultrafastCostUsd);
       const speedPremiumUsd = roundUsd(bucket.speedPremiumUsd);
+      const t3CostUsd = roundUsd(bucket.t3CostUsd);
       buckets.push({
         day: day as UsageDay,
         ...(hourStart === "" ? {} : { hourStart }),
@@ -755,6 +805,7 @@ export class UsageAggregator {
         ...(sourcePath === "" ? {} : { sourcePath }),
         totals: { ...bucket.totals },
         costUsd: bucket.costUsd,
+        ...(t3CostUsd === 0 ? {} : { t3CostUsd }),
         cacheSavingsUsd: bucket.cacheSavingsUsd,
         ...(bucket.totals.cachedInputTokens === 0
           ? {}

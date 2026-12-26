@@ -1,11 +1,13 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import { useEffect, useMemo } from "react";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useBoxDemand } from "../../state/box-demand";
 import { useServerConfigs } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
+import { getComposerDraftSnapshot } from "../../state/use-composer-drafts";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import {
   newChatPlacement,
@@ -139,20 +141,28 @@ export function useNewTaskCloud(input: {
  */
 export function useCloudMachineInsteadOfBox(
   boxStart: NewThreadStart | null,
-  input: { readonly incomingShareId: string | undefined; readonly branch: string | null },
+  input: {
+    readonly incomingShareId: string | undefined;
+    readonly branch: string | null;
+    readonly group: ThreadGroup | undefined;
+    /** The open draft, which holds its own group when it was resumed. */
+    readonly draftKey: string | null;
+  },
 ): void {
   const navigation = useNavigation();
   const start = boxStart?.kind === "cloud-machine" && !input.incomingShareId ? boxStart : null;
-  const { branch } = input;
+  const { branch, draftKey } = input;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Replaces this route with a fresh cloud machine screen when the flow leaves another chat's box; navigation is external.
   useEffect(() => {
     if (!start) return;
+    const group = input.group ?? (draftKey ? getComposerDraftSnapshot(draftKey).group : undefined);
     navigation.dispatch(
       StackActions.replace("NewTaskCloudMachine", {
         environmentId: String(start.managerId),
         repository: start.repository,
         ...(branch ? { branch } : {}),
+        ...(group ? { group } : {}),
       }),
     );
-  }, [start, branch, navigation]);
+  }, [start, branch, input.group, draftKey, navigation]);
 }

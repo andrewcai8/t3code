@@ -1,39 +1,20 @@
+import { defaultAnimateLayoutChanges, type AnimateLayoutChanges } from "@dnd-kit/sortable";
+import { deadlineAfter, deadlineStore, type ClockStore } from "@t3tools/client-runtime/clock";
+import type {
+  CloudMachineStatus,
+  EnvironmentConnectionPresentation,
+} from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   resolveThreadConnectionStatus,
   resolveThreadWorkingStartedAt,
 } from "@t3tools/client-runtime/state/models";
-import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
-import type { ThreadListSection } from "@t3tools/client-runtime/state/thread-list";
-import {
-  hasUnseenCompletion,
-  resolveThreadListStatus,
-  type ThreadListStatusInput,
-  waitsOnlyOnUserAction,
-  resolveThreadListRowStatus,
-  type ThreadListRowStatusInput,
-  type ThreadListStatus,
-} from "@t3tools/client-runtime/state/thread-status";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
-import * as React from "react";
-import { type M, mSource, msg } from "gt-react";
-import type { MessageResolver } from "../i18n/messages";
 import {
   isAtomCommandInterrupted,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { defaultAnimateLayoutChanges, type AnimateLayoutChanges } from "@dnd-kit/sortable";
-import type {
-  CloudMachineStatus,
-  EnvironmentConnectionPresentation,
-} from "@t3tools/client-runtime/connection";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ContextMenuItem } from "@t3tools/contracts/ipc";
-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
-import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
-import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
+import type { ThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import {
   effectiveSnoozed,
   hasUnseenRunFailure,
@@ -47,22 +28,42 @@ import {
   toSortableTimestamp,
   type ThreadSortInput,
 } from "@t3tools/client-runtime/state/thread-sort";
-import type { SidebarThreadSummary, Thread } from "../types";
-import { normalizeSearchText } from "../lib/utils";
-import { isLatestRunSettled } from "../session-logic";
-import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
-import { observeIntersection } from "../lib/observeIntersection";
-import { deadlineAfter, deadlineStore, type ClockStore } from "@t3tools/client-runtime/clock";
-import { useDeadlinePassed } from "../hooks/useDeadline";
-import { legacyProjectCwdPreferenceKey } from "../uiStateStore";
+import {
+  hasUnseenCompletion,
+  resolveThreadListStatus,
+  type ThreadListStatusInput,
+  waitsOnlyOnUserAction,
+  resolveThreadListRowStatus,
+  type ThreadListRowStatusInput,
+  type ThreadListStatus,
+} from "@t3tools/client-runtime/state/thread-status";
+import type { ThreadGroupDestination } from "@t3tools/client-runtime/state/thread-groups";
+import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ContextMenuItem } from "@t3tools/contracts/ipc";
+import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
+import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import { type M, mSource, msg } from "gt-react";
+import * as React from "react";
 import { isElectron } from "../env";
+import { useDeadlinePassed } from "../hooks/useDeadline";
+import type { MessageResolver } from "../i18n/messages";
 import { shouldShowThreadJumpHintsForModifiers } from "../keybindings";
-import { isTerminalFocused, subscribeToTerminalFocusChanges } from "../lib/terminalFocus";
+import { observeIntersection } from "../lib/observeIntersection";
 import { isPreviewFocused } from "../lib/previewFocus";
+import { isTerminalFocused, subscribeToTerminalFocusChanges } from "../lib/terminalFocus";
+import { normalizeSearchText } from "../lib/utils";
 import { isModelPickerOpen, subscribeToModelPickerVisibility } from "../modelPickerVisibility";
+import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+import { isLatestRunSettled } from "../session-logic";
 import { shortcutModifierStore } from "../shortcutModifierState";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
-import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+import type { SidebarThreadSummary, Thread } from "../types";
+import { legacyProjectCwdPreferenceKey } from "../uiStateStore";
 import {
   isRecentThreadSwitcherOpen,
   subscribeToRecentThreadSwitcherOpen,
@@ -935,7 +936,10 @@ type ThreadStatusInput = Pick<
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
   source?:
-    | Pick<SidebarThreadSummary["source"], "pendingRuntimeRequest" | "latestRunQuiet">
+    | Pick<
+        SidebarThreadSummary["source"],
+        "pendingRuntimeRequest" | "latestRunQuiet" | "lastResultAt"
+      >
     | undefined;
   blockedOnThreadWait?: boolean | undefined;
 };
@@ -1576,12 +1580,6 @@ export interface ThreadGroupDestinationSpec {
   readonly projectRef: ScopedProjectRef;
   readonly projectLabel: string;
   readonly balanced?: boolean;
-}
-
-export interface ThreadGroupDestination {
-  readonly projectRef: ScopedProjectRef;
-  readonly projectLabel: string;
-  readonly environmentLabel: string | null;
 }
 
 export function threadGroupDestinations(input: {

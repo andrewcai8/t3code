@@ -1,7 +1,6 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { AnyRouter } from "@tanstack/react-router";
 import { msg, mSource, select, type M } from "gt-react";
-
 import {
   dispatchCommandPalette,
   isCommandPaletteMounted,
@@ -15,9 +14,10 @@ import { getThemeSnapshot, setAppearanceMode } from "../hooks/useTheme";
 import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { homeEnvironmentIdAtom, homeThreadIdAtom } from "../state/home";
-import { type CommandHandler, type CommandScopeOptions, registerCommands } from "./dispatcher";
+import { readPagePanelRef } from "../state/pagePanel";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
-import { buildThreadRouteParams, resolveThreadRouteTarget } from "../threadRoutes";
+import { resolveThreadRouteTarget, buildThreadRouteParams } from "../threadRoutes";
+import { type CommandHandler, type CommandScopeOptions, registerCommands } from "./dispatcher";
 
 function consume(event: KeyboardEvent): void {
   event.preventDefault();
@@ -143,7 +143,9 @@ export function installCommandPaletteCommands(
                 threadRef,
               ).terminalOpen
             : false,
-          rightPanelOpen: isRightPanelOpen(threadRef),
+          rightPanelOpen: isRightPanelOpen(
+            threadRef ?? readPagePanelRef(router.state.location.pathname),
+          ),
           previewOpen: threadRef
             ? selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef) ===
               "preview"

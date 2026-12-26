@@ -1,20 +1,17 @@
 import { useAtomValue } from "@effect/atom-react";
-import { use, useEffect, useMemo, useState } from "react";
-import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
 import { useNavigation } from "@react-navigation/native";
-import { Platform } from "react-native";
-import { useGT, useMessages } from "gt-react-native";
-
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   enterThreadSelection,
   exitThreadSelection,
   IDLE_THREAD_SELECTION,
   type ThreadSelectionState,
 } from "@t3tools/client-runtime/state/thread-selection";
-import { useRememberThreadSearch } from "./useThreadSearchHistory";
-
+import { useGT, useMessages } from "gt-react-native";
+import { use, useEffect, useMemo, useState } from "react";
+import { Platform } from "react-native";
+import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
 import { useProjects } from "../../state/entities";
 import { readNewThreadProject } from "../../state/new-thread-project";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
@@ -25,12 +22,23 @@ import {
 } from "../../state/threads";
 import { useLaunchingThreads, usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { useWorkspaceState } from "../../state/workspace";
+import { reviewPrompt } from "../app-store/reviewPrompt";
 import {
   useAdaptiveWorkspaceLayout,
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
-import { reviewPrompt } from "../app-store/reviewPrompt";
+import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmptyDetail";
+import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
+import {
+  useWorkspaceTabControls,
+  useWorkspaceTabsSelector,
+} from "../layout/workspace/WorkspaceTabsContext";
+import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { useSelectWorkspaceTab } from "../layout/workspace/useSelectWorkspaceTab";
+import { openSettings } from "../settings/settings-navigation";
+import { useNewThreadNavigation } from "../threads/use-new-thread-navigation";
 import { HomeScreen } from "./HomeScreen";
+import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
 import { useHomeListOptions } from "./home-list-options";
 import {
   runWhenHomeCovered,
@@ -44,17 +52,7 @@ import {
 } from "./homeThreadList";
 import { usePendingTaskListActions } from "./usePendingTaskListActions";
 import { useThreadListActions } from "./useThreadListActions";
-import { useNewThreadNavigation } from "../threads/use-new-thread-navigation";
-import {
-  useWorkspaceTabControls,
-  useWorkspaceTabsSelector,
-} from "../layout/workspace/WorkspaceTabsContext";
-import { openSettings } from "../settings/settings-navigation";
-import { useSelectWorkspaceTab } from "../layout/workspace/useSelectWorkspaceTab";
-import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
-import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmptyDetail";
-import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
-import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
+import { useRememberThreadSearch } from "./useThreadSearchHistory";
 
 export function HomeRouteScreen() {
   const gt = useGT();
@@ -255,6 +253,12 @@ export function HomeRouteScreen() {
         onSelectPendingTask={openPendingTask}
         onDeletePendingTask={confirmDeletePendingTask}
         onNewThreadOnBranch={newThreadOnBranch}
+        onNewThreadInGroup={(group, projectRef) => {
+          newThreadInProject(
+            { environmentId: projectRef.environmentId, id: projectRef.projectId },
+            group,
+          );
+        }}
         onNewThreadInProject={(project) => {
           newThreadInProject(readNewThreadProject(project));
         }}

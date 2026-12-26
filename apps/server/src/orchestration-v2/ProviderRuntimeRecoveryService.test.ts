@@ -40,7 +40,7 @@ it.effect("keeps a turn start dispatched while startup recovery is still running
   const liveStart = turnStart("dispatched_during_recovery");
   let dispatchDuringRecovery: Effect.Effect<void> = Effect.void;
   const projection = {
-    thread: { id: recoveringThreadId },
+    thread: { id: recoveringThreadId, lineage: { relationshipToParent: null } },
     runtimeRequests: [],
     providerSessions: [],
     providerThreads: [],
@@ -91,7 +91,7 @@ it.effect(
     let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
       null;
     const projection = {
-      thread: { id: threadId },
+      thread: { id: threadId, lineage: { relationshipToParent: null } },
       runtimeRequests: [],
       providerSessions: [],
       providerThreads: [
