@@ -305,6 +305,7 @@ import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
+import * as WrappedService from "./wrapped/WrappedService.ts";
 import * as Ws from "./ws.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 
@@ -930,7 +931,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
   // Settlement registers queued settle scripts in PendingSettleScripts; storage cleanup reads them.
   Layer.provideMerge(
-    Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, PendingSettleScripts.layer),
+    Layer.mergeAll(
+      ProjectStore.layer,
+      ThreadSearch.layer,
+      PendingSettleScripts.layer,
+      WrappedService.layer,
+    ),
   ),
   Layer.provideMerge(SecretCheck.layer.pipe(Layer.provideMerge(SecretResolver.layer))),
   // Above the settings it writes when a theme is applied.
@@ -1361,10 +1367,10 @@ export const layerApplication = Layer.unwrap(
             const localOrigin = `http://${loopbackUrlHostForAddress(address)}:${address.port}`;
             const endpointRuntime = yield* CloudManagedEndpointRuntime.CloudManagedEndpointRuntime;
             const runManagedTunnelRecovery = yield* makeManagedTunnelRecovery({
-              recover: (config, { onRelayRequest }) =>
+              recover: (config, context) =>
                 cloudLink.recoverManagedTunnel(localOrigin, config, {
                   retryRuntimeFailures: true,
-                  onRelayRequest,
+                  ...context,
                 }),
               isRetryable: (error) =>
                 CloudLink.shouldRetryCloudLink(error) &&

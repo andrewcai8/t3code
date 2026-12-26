@@ -29,18 +29,35 @@ import {
   type OrchestrationV2TurnItem,
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
-  classifyCodexManagedError,
-  isCodexRejectedAudioInput,
-} from "../provider/CodexManagedErrors.ts";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
-import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
-import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+  ContextHandoffBackgroundWorkError,
+  knownProviderFailureMessage,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
+import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  handoffTokenCapConfig,
+  handoffBudget,
+  handoffWindow,
+  attachmentTokenAllowance,
+  estimateTextTokens,
+  contextUsageForHandoff,
+  historicalMessage,
+  latestNativeContextUsage,
+} from "@t3tools/provider-core/server/handoffBudget";
+import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -50,30 +67,31 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
-import * as EffectAcpErrors from "effect-acp/errors";
-
 import * as ServerConfig from "../config.ts";
-import {
-  CLAUDE_PROVIDER,
-  CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
-} from "./Adapters/ClaudeAdapterSupport.ts";
-import { withTurnStartLeases, withTurnStartReservation } from "../workspace/workspaceLease.ts";
-import { projectFolders } from "../workspace/WorkspaceFolders.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import {
+  classifyCodexManagedError,
+  isCodexRejectedAudioInput,
+} from "../provider/CodexManagedErrors.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
+import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import { projectFolders } from "../workspace/WorkspaceFolders.ts";
 import {
   makeFindRemovedWorktree,
   makeRestoreMissingWorktree,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
-import type * as TaskFolders from "../workspace/TaskFolders.ts";
-import * as DelegateLaunches from "./DelegateLaunches.ts";
-import * as EventSink from "./EventSink.ts";
-import { withMessageReferences } from "./NotificationMailbox.ts";
+import { withTurnStartLeases, withTurnStartReservation } from "../workspace/workspaceLease.ts";
+import {
+  CLAUDE_PROVIDER,
+  CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
+} from "./Adapters/ClaudeAdapterSupport.ts";
 import {
   backgroundCompactionApplyReason,
   backgroundCompactionMatches,
@@ -82,46 +100,21 @@ import {
   type PreparedBackgroundCompaction,
 } from "./BackgroundCompaction.ts";
 import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
-import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
-import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
-import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
-import {
-  DEFAULT_HANDOFF_TOKEN_CAP,
-  handoffTokenCapConfig,
-  handoffBudget,
-  attachmentTokenAllowance,
-  estimateTextTokens,
-  contextUsageForHandoff,
-  historicalMessage,
-  latestNativeContextUsage,
-} from "@t3tools/provider-core/server/handoffBudget";
 import {
   deliverContextHandoffs,
   isSlashCommandMessage,
   scheduledResponseContext,
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
+import * as ContextHandoffService from "./ContextHandoffService.ts";
+import * as DelegateLaunches from "./DelegateLaunches.ts";
 import { cloudMachineNoteFor, lowDiskNoteFor, saveFailureNoteFor } from "./DiskHeadroom.ts";
-import { isProviderCommand, outputInstructions } from "./runOutput.ts";
-import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion";
-import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { restartSteerPrompt } from "./restartSteerPrompt.ts";
+import * as EventSink from "./EventSink.ts";
+import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import {
-  ContextHandoffBackgroundWorkError,
-  knownProviderFailureMessage,
-  makeProviderFailure,
-} from "@t3tools/provider-core/server/failure";
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import * as RunExecutionService from "./RunExecutionService.ts";
-import { threadContextNotes } from "./ThreadContextNotes.ts";
-import * as RuntimePolicy from "./RuntimePolicy.ts";
-import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -134,6 +127,13 @@ import {
   stoppedDelegatedTasksNote,
   stoppedPullRequestWatchesNote,
 } from "./RestartBackgroundNote.ts";
+import * as RunExecutionService from "./RunExecutionService.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
+import { threadContextNotes } from "./ThreadContextNotes.ts";
+import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
+import { joinWaitingSteers, restartSteerPrompt } from "./restartSteerPrompt.ts";
+import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 
 export class ProviderTurnStartError extends Schema.TaggedError<ProviderTurnStartError>()(
   "ProviderTurnStartError",
@@ -380,9 +380,10 @@ const nativeSessionMissesKeptTurns = (
   >,
   providerThread: OrchestrationV2ProviderThread,
   run: OrchestrationV2Run,
+  options?: { readonly allowPendingFreshSession?: boolean },
 ): boolean => {
   const nativeId = providerThread.nativeThreadRef?.nativeId;
-  if (nativeId === undefined) return false;
+  if (nativeId === undefined && options?.allowPendingFreshSession !== true) return false;
   const acceptedAttemptIds = new Set(
     projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
   );
@@ -410,6 +411,7 @@ const nativeSessionMissesKeptTurns = (
       (newest.nativeThreadId !== undefined && newest.nativeThreadId !== nativeId)) &&
     !projection.contextHandoffs.some(
       (handoff) =>
+        nativeId !== undefined &&
         handoff.toProviderThreadId === providerThread.id &&
         handoff.delivery?.nativeThreadId === nativeId &&
         handoff.delivery.status !== "pending",
@@ -459,6 +461,8 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly attemptId: RunAttemptId;
     readonly rootNodeId: NodeId;
     readonly message?: string;
+    /** Owner of a native thread that was never released; the next start releases it again. */
+    readonly unreleasedProviderThread?: OrchestrationV2ProviderThread;
   }) => Effect.Effect<void, ProviderTurnStartError | ProviderTurnStartRunStateMissingError>;
 }
 
@@ -836,6 +840,85 @@ export const layer: Layer.Layer<
         return "settled" as const;
       },
     );
+
+    /** Joined steers stay queued until the provider takes the prompt, so a failed start loses none. */
+    const settleJoinedSteers = Effect.fn("ProviderTurnStartService.settleJoinedSteers")(function* (
+      run: OrchestrationV2Run,
+      steers: Effect.Success<ReturnType<typeof joinWaitingSteers>>["steers"],
+    ) {
+      const { threadId, providerInstanceId } = run;
+      const { runs, attempts, nodes, messages } = yield* projectionStore.getThreadRecords(
+        threadId,
+        ["runs", "attempts", "nodes", "messages"],
+        {
+          runStatuses: ["queued"],
+          attemptIds: steers.flatMap(({ queued }) => queued.activeAttemptId ?? []),
+          nodeIds: steers.flatMap(({ queued }) => queued.rootNodeId ?? []),
+          messageIds: steers.map(({ message }) => message.id),
+        },
+      );
+      const now = yield* DateTime.now;
+      const settled = { status: "cancelled" as const, completedAt: now };
+      const events: Array<OrchestrationV2DomainEvent> = [];
+      for (const steer of steers) {
+        const queued = runs.find(
+          (candidate) =>
+            candidate.id === steer.queued.id && candidate.steerWhenReadyRunId === run.id,
+        );
+        const attempt = attempts.find((candidate) => candidate.id === queued?.activeAttemptId);
+        const node = nodes.find((candidate) => candidate.id === queued?.rootNodeId);
+        // One edited while the prompt was in flight stays queued and is steered in as edited.
+        const message = messages.find(
+          (candidate) =>
+            candidate.id === steer.message.id &&
+            DateTime.Equivalence(candidate.updatedAt, steer.message.updatedAt),
+        );
+        if (!queued || !attempt || !node || !message) continue;
+        const delivered = {
+          ...Struct.omit(message, ["followsThreadSelection"]),
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          updatedAt: now,
+        };
+        const item: OrchestrationV2TurnItem = {
+          ...Struct.omit(delivered, ["role", "streaming", "createdAt"]),
+          id: idAllocator.derive.userTurnItem({ messageId: message.id }),
+          providerThreadId: run.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          // The write places it after the run's other items.
+          ordinal: 0,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          type: "user_message",
+          messageId: message.id,
+          inputIntent: "promoted_queued_to_steer",
+        };
+        const cancelled = {
+          ...Struct.omit(queued, ["steerWhenReadyRunId"]),
+          ...settled,
+          queuePosition: null,
+        };
+        for (const update of [
+          { type: "run.updated", runId: queued.id, payload: cancelled },
+          { type: "run-attempt.updated", runId: queued.id, payload: { ...attempt, ...settled } },
+          { type: "node.updated", runId: queued.id, payload: { ...node, ...settled } },
+          { type: "message.updated", runId: run.id, payload: delivered },
+          { type: "turn-item.updated", runId: run.id, payload: item },
+        ] as const)
+          events.push({
+            ...update,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            threadId,
+            providerInstanceId,
+            occurredAt: now,
+          });
+      }
+      if (events.length > 0) yield* eventSink.write({ events });
+    });
 
     /**
      * Moves the provider thread onto a compaction prepared while it worked. A compaction run then
@@ -1666,6 +1749,40 @@ export const layer: Layer.Layer<
               sourceOrdinalWithinScope,
             });
       const brokenNativeThread = providerThread.status === "error";
+      const initialNativeThreadId = brokenNativeThread
+        ? undefined
+        : providerThread.nativeThreadRef?.nativeId;
+      const fullTurnRecords = yield* Effect.cached(
+        projection.omittedCompletedRuns
+          ? projectionStore.getThreadRecords(threadId, ["runs", "attempts", "providerTurns"])
+          : Effect.succeed(projection),
+      );
+      const deliveredHere = (turn: OrchestrationV2ThreadProjection["providerTurns"][number]) =>
+        turn.providerThreadId === providerThread.id && isDeliveredProviderTurn(turn);
+      const hasDeliveredTurn = projection.providerTurns.some(deliveredHere);
+      const importedProviderThreadId =
+        initialNativeThreadId == null
+          ? undefined
+          : idAllocator.derive.providerThread({
+              driver: providerThread.driver,
+              providerInstanceId: providerThread.providerInstanceId,
+              nativeThreadId: initialNativeThreadId,
+            });
+      // An imported session whose history was never copied and that ran no turn here: T3 holds
+      // nothing to carry into a fresh session, so a reply there would start an unrelated conversation.
+      const requireExistingSession =
+        importedProviderThreadId !== undefined &&
+        providerThread.forkedFrom === null &&
+        (providerThread.id === importedProviderThreadId ||
+          providerThread.id ===
+            IdAllocator.deriveReimportedProviderThread(
+              importedProviderThreadId,
+              projection.thread.id,
+            )) &&
+        projection.thread.historyOrigin !== "v1_import" &&
+        !hasDeliveredTurn &&
+        // The start window holds only some completed runs, so it can leave out an older delivered turn.
+        !(yield* fullTurnRecords).providerTurns.some(deliveredHere);
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread &&
@@ -1687,9 +1804,8 @@ export const layer: Layer.Layer<
           ...(existingSessionProjection === undefined
             ? {}
             : { resumeFromSession: existingSessionProjection }),
-          ...(providerThread.nativeThreadRef?.nativeId == null || brokenNativeThread
-            ? {}
-            : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
+          ...(initialNativeThreadId == null ? {} : { initialNativeThreadId }),
+          ...(requireExistingSession ? { requireExistingSession } : {}),
           ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
             ? {}
             : {
@@ -1724,13 +1840,18 @@ export const layer: Layer.Layer<
         session.injectHistory === undefined &&
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trim().toLowerCase() === "/compact" &&
-        handoffs.some(
+        (handoffs.some(
           (handoff) =>
             handoff.strategy === "full_thread_summary" &&
             (providerThread.nativeThreadRef === null ||
               handoff.delivery?.nativeThreadId !== providerThread.nativeThreadRef.nativeId ||
               handoff.delivery.status === "pending"),
-        )
+        ) ||
+          (providerThread.nativeThreadRef === null &&
+            !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+            nativeSessionMissesKeptTurns(projection, providerThread, run, {
+              allowPendingFreshSession: true,
+            })))
       ) {
         const now = yield* DateTime.now;
         yield* writeBeforeStart({
@@ -1852,11 +1973,6 @@ export const layer: Layer.Layer<
         yield* baseline;
         return CUT_TURN_SETTLED;
       }
-      const fullTurnRecords = yield* Effect.cached(
-        projection.omittedCompletedRuns
-          ? projectionStore.getThreadRecords(threadId, ["runs", "attempts", "providerTurns"])
-          : Effect.succeed(projection),
-      );
       const preparedCompaction =
         session.applyPreparedCompaction === undefined ||
         cutTurn !== undefined ||
@@ -2256,26 +2372,30 @@ export const layer: Layer.Layer<
               .filter((source) => source.status === "rolled_back")
               .map((source) => source.id),
           );
-          return yield* projectionStore.sumTurnStartHistory(input.threadId, (item) => {
-            const acceptedNatively =
-              item.providerThreadId === providerThread.id &&
-              item.runId !== null &&
-              (nativeInputRunIds.has(item.runId) ||
-                (legacyInputRunIds.has(item.runId) &&
-                  !isCovered(item) &&
-                  !legacyRecoveredRunIds.has(item.runId) &&
-                  !rolledBackRunIds.has(item.runId)));
-            if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
-              return 0;
-            const historical = historicalMessage(item);
-            const nativeAttachments =
-              item.type === "user_message" && acceptedNatively
-                ? attachmentTokenAllowance(item.attachments)
-                : 0;
-            return (
-              (historical === null ? 0 : estimateTextTokens(historical.text)) + nativeAttachments
-            );
-          });
+          return yield* projectionStore.sumTurnStartHistory(
+            input.threadId,
+            (item) => {
+              const acceptedNatively =
+                item.providerThreadId === providerThread.id &&
+                item.runId !== null &&
+                (nativeInputRunIds.has(item.runId) ||
+                  (legacyInputRunIds.has(item.runId) &&
+                    !isCovered(item) &&
+                    !legacyRecoveredRunIds.has(item.runId) &&
+                    !rolledBackRunIds.has(item.runId)));
+              if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
+                return 0;
+              const historical = historicalMessage(item);
+              const nativeAttachments =
+                item.type === "user_message" && acceptedNatively
+                  ? attachmentTokenAllowance(item.attachments)
+                  : 0;
+              return (
+                (historical === null ? 0 : estimateTextTokens(historical.text)) + nativeAttachments
+              );
+            },
+            handoffWindow({ providerThread: budgetProviderThread, modelContextWindow }),
+          );
         });
         const modelContextWindow =
           knownModelWindow ??
@@ -2798,7 +2918,7 @@ export const layer: Layer.Layer<
         }
         if (providerThread.nativeThreadRef === null) {
           // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
-          return yield* loadFromProvider(
+          const loaded = yield* loadFromProvider(
             session.ensureThread({
               threadId: projection.thread.id,
               title: projection.thread.title,
@@ -2808,6 +2928,31 @@ export const layer: Layer.Layer<
               existingProviderThread: providerThread,
             }),
           );
+          if (loaded === undefined) return undefined;
+          // Non-truncating providers clear nativeThreadRef on rollback; replay kept turns into the fresh session.
+          const nativeSessionLacksKeptTurns =
+            rewoundHandoff === undefined &&
+            !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+            nativeSessionMissesKeptTurns(projection, loaded, run);
+          if (nativeSessionLacksKeptTurns) {
+            const {
+              handoff,
+              turnItem: handoffTurnItem,
+              events: recoveryEventList,
+            } = yield* recoveryRecords();
+            const recoveryWrite = yield* eventSink.writeIfRunCurrent({
+              threadId: projection.thread.id,
+              runId: run.id,
+              activeAttemptId: attempt.id,
+              expectedStatus: "starting",
+              events: recoveryEventList,
+            });
+            if (!recoveryWrite.committed) return undefined;
+            effectiveHandoffs = withRecoveryHandoff(handoff);
+            resumeFellBack = true;
+            recoveryTurnItem = handoffTurnItem;
+          }
+          return loaded;
         }
         // Only history injected into the native session can have half landed. A handoff sent
         // inline was in the message text, so a restart before its delivery was recorded leaves
@@ -2889,9 +3034,7 @@ export const layer: Layer.Layer<
         // Dispatch prepares no import handoff for a session import: its history is in the native session.
         const importedNativeSession =
           projection.thread.historyOrigin === "v1_import" &&
-          !projection.providerTurns.some(
-            (turn) => turn.providerThreadId === providerThread.id && isDeliveredProviderTurn(turn),
-          ) &&
+          !hasDeliveredTurn &&
           !projection.contextHandoffs.some(
             (handoff) =>
               handoff.toProviderThreadId === providerThread.id &&
@@ -3002,11 +3145,13 @@ export const layer: Layer.Layer<
         resumedHandoffContext = undefined;
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
-        // Another client is still writing to the native thread, or the provider may have
-        // resumed it without answering. A fresh session would split the conversation.
+        // Another client is still writing to the native thread, the provider may have resumed it
+        // without answering, or it is an import with nothing to carry over. A fresh session would
+        // split the conversation.
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
+            requireExistingSession ||
             outcomeUnknown(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
@@ -3564,9 +3709,11 @@ export const layer: Layer.Layer<
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
+          // A resume has no text of its own; any other start may have steers joined to it.
+          const ownText = turnInput.resume ? userText : turnInput.message.text;
           const requestText =
-            turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
-          const text = slashCommand ? userText : withInlineContext(context, requestText);
+            turnInput.resume && prompted && ownText === "" ? RESUME_PROMPT : ownText;
+          const text = slashCommand ? ownText : withInlineContext(context, requestText);
           let offerRecorded = false;
           const onPromptOffer = Effect.suspend(() => {
             // An adapter can send the same prompt again, also after its delivery was recorded.
@@ -3611,9 +3758,9 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
-                  ...(text === userText
+                  ...(text === ownText
                     ? {}
-                    : { inlineContextLength: text.length - userText.length }),
+                    : { inlineContextLength: text.length - ownText.length }),
                   ...(delivery.inlineHandoffs.length === 0 ? {} : { onPromptOffer }),
                 });
           yield* operation.pipe(
@@ -3703,6 +3850,7 @@ export const layer: Layer.Layer<
         ) {
           if (
             resumeFellBack ||
+            requireExistingSession ||
             !nativeSessionLoadFailed(error) ||
             outcomeUnknown(error) ||
             !(yield* isCurrentAttemptInStatus("running")) ||
@@ -3826,6 +3974,25 @@ export const layer: Layer.Layer<
         carriesPendingContext || turnContext !== ""
           ? makeDeliverySession(session, startWithHandoffs)
           : session;
+      // Read last, so a steer edited or cancelled during startup is not sent as it was.
+      const alone = { steers: [], promptText: userText, attachments: promptAttachments };
+      const prompt =
+        attempt.reason === "initial" &&
+        !manualResume &&
+        run.outputSchema === undefined &&
+        run.restartContinuationOfRunId === undefined
+          ? yield* joinWaitingSteers({
+              run,
+              providerMessage,
+              promptText: userText,
+              attachments: promptAttachments,
+              session,
+            }).pipe(
+              Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore),
+              // The run is already running; left queued, they are steered in once its turn starts.
+              Effect.orElseSucceed(() => alone),
+            )
+          : alone;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -3878,10 +4045,13 @@ export const layer: Layer.Layer<
           ),
         loadUnsettledWork: runControls.loadUnsettledWork,
         ...(threadNotes.length === 0 ? {} : { threadNotes }),
+        ...(prompt.steers.length === 0
+          ? {}
+          : { onPromptAccepted: settleJoinedSteers(run, prompt.steers) }),
         message: {
           messageId: message.id,
-          text: userText,
-          attachments: promptAttachments,
+          text: prompt.promptText,
+          attachments: prompt.attachments,
           ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
           createdBy: message.createdBy,
           creationSource: message.creationSource,
@@ -4062,7 +4232,7 @@ export const layer: Layer.Layer<
     return ProviderTurnStartServiceV2.of({
       start: startWithWorkspaceLease,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
-        function* ({ threadId, runId, attemptId, rootNodeId, message }) {
+        function* ({ threadId, runId, attemptId, rootNodeId, message, unreleasedProviderThread }) {
           const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (
@@ -4079,6 +4249,13 @@ export const layer: Layer.Layer<
           if (rootNode === undefined || attempt === undefined) {
             return yield* new ProviderTurnStartRunStateMissingError({ runId });
           }
+          const now = yield* DateTime.now;
+          const providerThread =
+            unreleasedProviderThread === undefined
+              ? undefined
+              : projection.providerThreads.find(
+                  (candidate) => candidate.id === unreleasedProviderThread.id,
+                );
           yield* writeBeforeStart({
             run,
             rootNode,
@@ -4086,7 +4263,17 @@ export const layer: Layer.Layer<
             turnItems: projection.turnItems,
             signal: "provider-turn-start-failure",
             status: "failed",
-            now: yield* DateTime.now,
+            now,
+            ...(unreleasedProviderThread === undefined || providerThread === undefined
+              ? {}
+              : {
+                  providerThreadUpdate: {
+                    ...providerThread,
+                    providerInstanceId: unreleasedProviderThread.providerInstanceId,
+                    providerSessionId: unreleasedProviderThread.providerSessionId,
+                    updatedAt: now,
+                  },
+                }),
             providerInstanceId: run.providerInstanceId,
             itemProviderThreadId: run.providerThreadId,
             item: {

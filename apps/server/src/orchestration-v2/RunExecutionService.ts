@@ -1,5 +1,3 @@
-import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   type EventId,
@@ -28,53 +26,55 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
-import * as Context from "effect/Context";
-import * as Cause from "effect/Cause";
-import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
-import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
-import * as Layer from "effect/Layer";
-import * as Predicate from "effect/Predicate";
-import * as Queue from "effect/Queue";
-import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
-import * as SqlError from "effect/sql/SqlError";
-import * as Stream from "effect/Stream";
-
-import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
-import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
-import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import * as CheckpointService from "./CheckpointService.ts";
-import { ThreadViewers } from "./ThreadViewers.ts";
-import { makeTurnUsageCheckpoints } from "./turnUsageCheckpoints.ts";
-import { shouldPrepareBackgroundCompaction } from "./BackgroundCompaction.ts";
-import * as DelegateLaunches from "./DelegateLaunches.ts";
-import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
-import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
-import { readMessageMediaSizes, readViewedImageSize } from "../assets/MessageMediaSizes.ts";
-import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
-import * as Path from "effect/Path";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
-import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import {
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
 } from "@t3tools/provider-core/server/failure";
-import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlError from "effect/sql/SqlError";
+import { readMessageMediaSizes, readViewedImageSize } from "../assets/MessageMediaSizes.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
+import { shouldPrepareBackgroundCompaction } from "./BackgroundCompaction.ts";
+import * as CheckpointService from "./CheckpointService.ts";
+import * as DelegateLaunches from "./DelegateLaunches.ts";
+import * as EventSink from "./EventSink.ts";
+import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { ThreadViewers } from "./ThreadViewers.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
+import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
+import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import { makeTurnUsageCheckpoints } from "./turnUsageCheckpoints.ts";
 
 export interface ProviderEventRoutingState {
   readonly ownedThreadIds: ReadonlySet<ThreadId>;
@@ -705,6 +705,23 @@ function hasUniqueViolation(cause: Cause.Cause<unknown>): boolean {
   return false;
 }
 
+// SQLite's primary codes for BUSY, LOCKED, NOMEM, READONLY, IOERR, FULL and CANTOPEN: the storage
+// refused the write, not the row, so the same write can succeed later.
+const STORAGE_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([5, 6, 7, 8, 10, 13, 14]);
+
+function isStorageUnavailable(cause: Cause.Cause<unknown>): boolean {
+  const seen = new Set<unknown>();
+  let value: unknown = Cause.squash(cause);
+  while (Predicate.isObject(value) && !seen.has(value)) {
+    seen.add(value);
+    // Extended result codes keep the primary code in their low byte.
+    if (typeof value.errcode === "number" && STORAGE_UNAVAILABLE_CODES.has(value.errcode & 0xff))
+      return true;
+    value = value.cause;
+  }
+  return false;
+}
+
 export const RunExecutionServiceV2Error = Schema.Union([
   RunExecutionStartError,
   RunExecutionIngestError,
@@ -773,6 +790,11 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   /** T3's own notes for this turn: linked threads' state, state after a compaction, who owns what. */
   readonly threadNotes?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  /** Joins the write that stores the provider's turn, which then waits until the prompt is taken. */
+  readonly onPromptAccepted?: Effect.Effect<
+    void,
+    EventSink.EventSinkV2Error | IdAllocator.IdAllocatorV2Error | ProjectionStoreV2Error
+  >;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
 }
@@ -1501,6 +1523,7 @@ export const layer: Layer.Layer<
         // continuation. Unlike the root's, these must hold the stream past owner loss.
         const childSnapshotPendingWork = new Set<ProviderThreadId>();
         let rootTurnOwnershipChecked = false;
+        const promptAccepted = yield* Deferred.make<boolean>();
         const usage = makeTurnUsageCheckpoints();
         // The turn and threshold whose background compaction trigger was last stored at once.
         let compactionTrigger: string | undefined;
@@ -2053,8 +2076,42 @@ export const layer: Layer.Layer<
           return { event, accepted };
         });
         const timedRetries = new Map<string, number>();
+        const eventArrivals = yield* Queue.sliding<void>(1);
+        // From the first held write on, later events of this stream can be stale when stored too.
+        let writesDelayed = false;
+        // A finalized run can no longer be failed, and ending its consumer would strand the
+        // children it still tracks. Hold the stream on a write that can succeed later, so order is
+        // kept, and pass over one that never can.
+        const outliveFailedWrite = <E, R>(
+          write: Effect.Effect<number, E, R>,
+          retryDelayMs = 1_000,
+        ): Effect.Effect<number, E, R> =>
+          write.pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.gen(function* () {
+                  if (!(yield* Ref.get(rootRunFinalized))) return yield* Effect.failCause(cause);
+                  const retrying = isStorageUnavailable(cause);
+                  // One warning per held write: repeating it would flood the same full disk.
+                  if (!retrying || retryDelayMs === 1_000) {
+                    yield* Effect.logWarning(
+                      "orchestration V2 provider event write failed after its run ended",
+                      { runId: input.run.id, retrying, cause },
+                    );
+                  }
+                  if (!retrying) return 0;
+                  writesDelayed = true;
+                  yield* Effect.raceFirst(
+                    Effect.sleep(Duration.millis(retryDelayMs)),
+                    Queue.take(eventArrivals),
+                  );
+                  return yield* outliveFailedWrite(write, Math.min(retryDelayMs * 2, 30_000));
+                }),
+            ),
+          );
         // Per-event ingestion avoids adding a span for every provider snapshot.
-        const ingestDelivered = Effect.fnUntraced(function* (
+        const storeDelivered = Effect.fnUntraced(function* (
           event: ProviderAdapter.ProviderAdapterEvent,
           deliveredEvent: ProviderAdapter.ProviderAdapterEvent,
         ) {
@@ -2094,6 +2151,7 @@ export const layer: Layer.Layer<
             runId: input.run.id,
             nodeId: input.rootNode.id,
             event: deliveredEvent,
+            ...(writesDelayed ? { keepLaterEnd: true } : {}),
             ...(isRootProviderThreadUpdate
               ? rootTerminalAlreadySeen
                 ? {
@@ -2150,6 +2208,8 @@ export const layer: Layer.Layer<
           }
           return storedEvents.length;
         });
+        const ingestDelivered = (...events: Parameters<typeof storeDelivered>) =>
+          outliveFailedWrite(storeDelivered(...events));
         // Routing can mark the turn ended before its final checkpoint commits. Keep the
         // snapshot available to the failed-run transaction until ingestion succeeds.
         let flushingUsage: OrchestrationV2ProviderTurn | undefined;
@@ -2303,14 +2363,22 @@ export const layer: Layer.Layer<
           const shouldStartProviderTurn = input.shouldStartProviderTurn;
           if (deliveredEvent && startedRootTurn !== undefined && shouldStartProviderTurn) {
             rootTurnOwnershipChecked = true;
+            const { onPromptAccepted } = input;
+            // Some providers report the turn before a send that can still be refused.
+            if (onPromptAccepted && !(yield* Deferred.await(promptAccepted))) return;
             // Stop plans under this lock from stored turns. Storing the first turn and rechecking
             // the attempt under it means Stop either saw the turn or already settled the run.
+            const storeTurn = Effect.all([
+              ingestDelivered(event, deliveredEvent),
+              shouldStartProviderTurn().pipe(Effect.orElseSucceed(() => true)),
+            ]);
             const [stored, owned] = yield* threadCommands.withLock(
               input.run.threadId,
-              Effect.all([
-                ingestDelivered(event, deliveredEvent),
-                shouldStartProviderTurn().pipe(Effect.orElseSucceed(() => true)),
-              ]),
+              onPromptAccepted === undefined
+                ? storeTurn
+                : eventSink.withProviderBatch(
+                    Effect.tap(storeTurn, ([, owned]) => (owned ? onPromptAccepted : Effect.void)),
+                  ),
             );
             storedEventCount = stored;
             if (!owned) {
@@ -2354,11 +2422,13 @@ export const layer: Layer.Layer<
             event.turnItem.streaming &&
             !reservedHeldTurnItemIds.has(event.turnItem.id)
           ) {
-            yield* turnItemPositions.allocate({
-              threadId: event.turnItem.threadId,
-              turnItemId: event.turnItem.id,
-              runId: event.turnItem.runId,
-            });
+            yield* outliveFailedWrite(
+              turnItemPositions.allocate({
+                threadId: event.turnItem.threadId,
+                turnItemId: event.turnItem.id,
+                runId: event.turnItem.runId,
+              }),
+            );
             reservedHeldTurnItemIds.add(event.turnItem.id);
           }
           if (event.type === "provider_thread.updated") {
@@ -2402,6 +2472,7 @@ export const layer: Layer.Layer<
           .consumeProviderEvents(
             // Image reads happen here, before an event can join the shared provider commit.
             eventSubscription.events.pipe(
+              Stream.tap(() => Queue.offer(eventArrivals, undefined)),
               Stream.mapEffect(withMessageMediaSizes),
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
@@ -2806,6 +2877,13 @@ export const layer: Layer.Layer<
                     ),
                   );
         yield* Effect.andThen(shouldStart, startTurn).pipe(
+          // An interrupted send may have arrived, so only an error counts as a refusal.
+          Effect.onExit((exit) =>
+            Deferred.succeed(
+              promptAccepted,
+              Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause),
+            ),
+          ),
           Effect.tap(() => launches.accepted(input.attempt.id)),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.

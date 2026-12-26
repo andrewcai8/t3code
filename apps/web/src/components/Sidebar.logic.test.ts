@@ -1,18 +1,36 @@
-import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import {
+  scopeThreadRef,
+  scopedThreadKey,
+  scopedProjectKey,
+} from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import {
+  adjacentGroupMembers,
+  placePinnedGroups,
+} from "@t3tools/client-runtime/state/thread-groups";
 import {
   isThreadWorking as isSidebarThreadWorking,
   sortInboxThreadsByReturn,
 } from "@t3tools/client-runtime/state/thread-inbox";
-import * as DateTime from "effect/DateTime";
 import { filterVisibleThreadListThreads } from "@t3tools/client-runtime/state/thread-list";
-import { describe, expect, it } from "vite-plus/test";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import {
+  activeThreadSortKey,
+  sortActiveThreadsByOrderKey,
+  sortPinnedThreadsByOrderKey,
+} from "@t3tools/client-runtime/state/thread-sort";
 import {
   hasUnseenCompletion,
   resolveThreadListStatus,
   shouldRecedeThreadListRow,
 } from "@t3tools/client-runtime/state/thread-status";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as DateTime from "effect/DateTime";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { describe, expect, it } from "vite-plus/test";
+import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
+import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../types";
 import {
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
@@ -20,8 +38,6 @@ import {
   getFallbackThreadIdAfterDelete,
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
-  resolveSidebarV2TopStatus,
-  resolveSidebarRowStatus,
   resolveThreadStatusPill,
   resolveSidebarDropTarget,
   sidebarMarkerId,
@@ -36,28 +52,11 @@ import {
   type SidebarSection,
   resolveSidebarDropVerb,
   groupSidebarThreadsByProject,
-  threadGroupDestinations,
   withoutRemovedCheckout,
+  resolveSidebarV2TopStatus,
+  resolveSidebarRowStatus,
+  threadGroupDestinations,
 } from "./Sidebar.logic";
-import {
-  scopeThreadRef,
-  scopedProjectKey,
-  scopedThreadKey,
-} from "@t3tools/client-runtime/environment";
-import {
-  activeThreadSortKey,
-  sortActiveThreadsByOrderKey,
-  sortPinnedThreadsByOrderKey,
-} from "@t3tools/client-runtime/state/thread-sort";
-import {
-  adjacentGroupMembers,
-  placePinnedGroups,
-} from "@t3tools/client-runtime/state/thread-groups";
-import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-
-import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../types";
-import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
 import { resolveSidebarRouteReveal } from "./sidebar/routeReveal";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");

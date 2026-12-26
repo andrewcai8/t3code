@@ -1,33 +1,43 @@
-import { ActiveNewTaskContext, ActiveNewTaskEnvironmentContext } from "../../state/active-new-task";
-import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
+import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { mSource, msg, useMessages } from "gt-react-native";
+import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
+import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
 import {
-  resolveNewThreadModelSelection,
-  resolveFallbackModelSelections,
-} from "@t3tools/shared/usageLimits";
-import { normalizeSelectionOptions, trimMessageText } from "@t3tools/shared/model";
-import { subscribeAppActive } from "../../lib/appState";
-import { useNowMinuteMs } from "../../lib/clock";
-import type { MessageResolver } from "../../i18n/messages";
-import * as Dialog from "../../components/ui/Dialog";
-import React, { useEffect, useEffectEvent, useRef, useState } from "react";
-
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  resolveWorktreeRepositorySelection,
+  type WorktreeRepositoryChoice,
+  type WorktreeRepositorySelection,
+} from "@t3tools/client-runtime/state/thread-repositories";
+import { readRefExists, type VcsRef } from "@t3tools/client-runtime/state/vcs";
 import { type EnvironmentId, CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
 import type { ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import {
   type RuntimeMode,
   DEFAULT_PROVIDER_INTERACTION_MODE,
 } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { threadContextsOutsideEnvironment } from "@t3tools/shared/composerContextReferences";
+import { normalizeSelectionOptions, trimMessageText } from "@t3tools/shared/model";
 import { isTriagePrompt, replaceTriagePlaybookLink } from "@t3tools/shared/triagePrompt";
+import {
+  resolveNewThreadModelSelection,
+  resolveFallbackModelSelections,
+} from "@t3tools/shared/usageLimits";
 import * as Arr from "effect/Array";
 import * as Function from "effect/Function";
-
-import { useProjects, useServerConfigs, useThreadShells } from "../../state/entities";
+import { mSource, msg, useMessages } from "gt-react-native";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
+import * as Dialog from "../../components/ui/Dialog";
+import type { MessageResolver } from "../../i18n/messages";
+import { subscribeAppActive } from "../../lib/appState";
+import { useNowMinuteMs } from "../../lib/clock";
 import type { TurnCommandMetadata } from "../../lib/commandMetadata";
 import type { DraftComposerAttachment } from "../../lib/composerImages";
 import {
@@ -41,11 +51,15 @@ import {
   serverConfigForCwd,
 } from "../../lib/modelOptions";
 import { scopedProjectKey } from "../../lib/scopedEntities";
-import { useAtomValue } from "@effect/atom-react";
+import { ActiveNewTaskContext, ActiveNewTaskEnvironmentContext } from "../../state/active-new-task";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { projectEnvironment } from "../../state/projects";
+import { useProjects, useServerConfigs, useThreadShells } from "../../state/entities";
 import { useLinkedEnvironments } from "../../state/peerLinks";
+import { useMobileProjectGroupingSettings } from "../../state/project-grouping";
+import { projectEnvironment } from "../../state/projects";
+import { useBranches, usePaginatedBranches } from "../../state/queries";
 import { useEnvironmentQuery } from "../../state/query";
+import type { QueuedThreadMessage } from "../../state/thread-outbox";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   appendComposerDraftAttachments,
@@ -69,46 +83,24 @@ import {
   rememberModelOptions,
   withRememberedModelOptions,
 } from "../../state/use-model-option-memory";
-import { useBranches, usePaginatedBranches } from "../../state/queries";
-import { vcsEnvironment } from "../../state/vcs";
-import type { QueuedThreadMessage } from "../../state/thread-outbox";
 import {
   setPendingConnectionError,
   useRemoteConnectionStatus,
   useSavedRemoteConnections,
 } from "../../state/use-remote-environment-registry";
-import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { readRefExists, type VcsRef } from "@t3tools/client-runtime/state/vcs";
+import { useWorktreeRepositoryChoices } from "../../state/use-worktree-repository-choices";
+import { vcsEnvironment } from "../../state/vcs";
 import {
   buildHomeProjectScopes,
   sortHomeProjectScopes,
   type HomeProjectScope,
 } from "../home/homeThreadList";
-import { useMobileProjectGroupingSettings } from "../../state/project-grouping";
+import { usePrepareTriage } from "../triage/usePrepareTriage";
 import {
   resolveNewTaskDraftWorkspace,
   resolveNewTaskBranchWorktreePath,
   resolveNewTaskLocalWorkspaceSelection,
 } from "./new-task-context-presentation";
-import {
-  isSameRepository,
-  resolveEnvironmentProjectMatch,
-  workspaceFolderName,
-} from "./new-task-project-selection";
-import {
-  useNewTaskCloud,
-  useNewTaskEnvironmentPick,
-  useNewTaskRunTargets,
-  type NewTaskCloud,
-} from "./use-new-task-cloud";
-import { useNewTaskProjectDefaults } from "./use-new-task-project-defaults";
-import { resolveNewThreadRuntimeMode } from "./thread-settings-options";
-import { resolveProjectThreadCreationBranch } from "./projectThreadCreationValidation";
 import {
   INACTIVE_FLOW_KEY,
   type NewTaskFlowState,
@@ -118,14 +110,21 @@ import {
   type RouteDraftResolution,
   updateNewTaskFlowState,
 } from "./new-task-flow-state";
-import { usePrepareTriage } from "../triage/usePrepareTriage";
-import { useEnvironmentProjectsLoading } from "./use-environment-projects-loading";
-import { useWorktreeRepositoryChoices } from "../../state/use-worktree-repository-choices";
 import {
-  resolveWorktreeRepositorySelection,
-  type WorktreeRepositoryChoice,
-  type WorktreeRepositorySelection,
-} from "@t3tools/client-runtime/state/thread-repositories";
+  isSameRepository,
+  resolveEnvironmentProjectMatch,
+  workspaceFolderName,
+} from "./new-task-project-selection";
+import { resolveProjectThreadCreationBranch } from "./projectThreadCreationValidation";
+import { resolveNewThreadRuntimeMode } from "./thread-settings-options";
+import { useEnvironmentProjectsLoading } from "./use-environment-projects-loading";
+import {
+  useNewTaskCloud,
+  useNewTaskEnvironmentPick,
+  useNewTaskRunTargets,
+  type NewTaskCloud,
+} from "./use-new-task-cloud";
+import { useNewTaskProjectDefaults } from "./use-new-task-project-defaults";
 
 type WorkspaceMode = "local" | "worktree";
 
@@ -201,7 +200,8 @@ type NewTaskFlowContextValue = {
   readonly selectedModelOption: ModelOption | null;
   readonly selectedProviderStatus: ServerProvider | null;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
-  readonly setProject: (project: EnvironmentProject) => void;
+  /** `group` is the group a new draft's thread joins; an existing draft keeps its own. */
+  readonly setProject: (project: EnvironmentProject, group?: ThreadGroup) => void;
   /** The flow's project, read when a continuation resumes after an await. */
   readonly getSelectedProjectKey: () => string | null;
   /**
@@ -307,7 +307,6 @@ export function NewTaskFlowProvider(
     routeDraftResolution.kind === "open" ? routeDraftResolution.flow : storedFlowState;
   const {
     environmentId: selectedEnvironmentIdOverride,
-    projectKey: selectedProjectKey,
     draftKey: activeDraftKey,
     submitting,
     expandedProvider,
@@ -347,6 +346,9 @@ export function NewTaskFlowProvider(
   const { selectedEnvironmentId } = environmentPick;
   const selectedStampedProject =
     stampedProject?.environmentId === selectedEnvironmentId ? stampedProject : undefined;
+  const selectedProjectKey = selectedStampedProject
+    ? scopedProjectKey(selectedStampedProject.environmentId, selectedStampedProject.id)
+    : flowState.projectKey;
   const projectsForEnvironment = Function.pipe(
     projects,
     Arr.filter((project) => project.environmentId === selectedEnvironmentId),
@@ -547,7 +549,7 @@ export function NewTaskFlowProvider(
       option.providerDriver,
       option.capabilities,
     );
-    rememberModelOptions(selection.instanceId, selection.model, selection.options ?? []);
+    rememberModelOptions(selection);
     updateComposerDraftSettings(selectedProjectDraftKey, { modelSelection: selection });
     setStickyComposerModelSelection(selection);
   };
@@ -555,13 +557,13 @@ export function NewTaskFlowProvider(
     if (!selectedModel || !selectedProjectDraftKey) {
       return;
     }
-    rememberModelOptions(selectedModel.instanceId, selectedModel.model, options ?? []);
     const nextSelection: ModelSelection = options
       ? { ...selectedModel, options }
       : {
           instanceId: selectedModel.instanceId,
           model: selectedModel.model,
         };
+    rememberModelOptions(nextSelection);
     updateComposerDraftSettings(selectedProjectDraftKey, {
       modelSelection: nextSelection,
     });
@@ -610,6 +612,7 @@ export function NewTaskFlowProvider(
   const carryDraftContentTo = (
     project: EnvironmentProject,
     options?: Parameters<typeof retargetNewTaskDraft>[2],
+    group?: ThreadGroup,
   ): string => {
     const target = { environmentId: project.environmentId, projectId: project.id };
     const current = readFlow().draftKey;
@@ -617,12 +620,12 @@ export function NewTaskFlowProvider(
       retargetNewTaskDraft(current, target, options);
       return current;
     }
-    return createNewTaskDraft(target);
+    return createNewTaskDraft(target, group);
   };
 
-  const setProject = (project: EnvironmentProject) => {
+  const setProject = (project: EnvironmentProject, group?: ThreadGroup) => {
     updateFlow({
-      draftKey: carryDraftContentTo(project),
+      draftKey: carryDraftContentTo(project, undefined, group),
       environmentId: project.environmentId,
       projectKey: scopedProjectKey(project.environmentId, project.id),
     });
@@ -902,7 +905,9 @@ export function NewTaskFlowProvider(
           ? { startFromOrigin: true }
           : {}),
         ...(mode === "worktree" ? worktreeCreation(workspaceSelection.repositories) : {}),
+        ...(draft.group ? { group: draft.group } : {}),
       },
+      sourceDraftKey: selectedProjectDraftKey,
       createdAt: metadata.createdAt,
     };
   };
@@ -1036,7 +1041,11 @@ export function NewTaskFlowProvider(
     selectedProviderStatus,
     providerGroups,
     setProject,
-    getSelectedProjectKey: () => readFlow().projectKey,
+    getSelectedProjectKey: () => {
+      const { draftKey, projectKey } = readFlow();
+      const stamp = draftKey === null ? undefined : getComposerDraftSnapshot(draftKey).project;
+      return stamp ? scopedProjectKey(stamp.environmentId, stamp.projectId) : projectKey;
+    },
     unopenableRouteDraft:
       draftId !== undefined &&
       (routeDraftResolution.kind === "missing" || routeDraftResolution.kind === "pickProject")

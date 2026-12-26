@@ -1,5 +1,4 @@
-// oxlint-disable effecttsgo/global-timers -- Hands a real file on disk to a real desktop browser; a fake timer holds a profile removal open.
-// oxlint-disable effecttsgo/node-builtin-import -- the browser under test reads real files and a real local HTTP server.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- Hands a real file on disk to a real desktop browser; a fake timer holds a profile removal open.
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
@@ -10,7 +9,7 @@ import { it as effectIt } from "@effect/vitest";
 import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import { type Browser, type BrowserContext, type BrowserType, chromium } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type BrowserType } from "playwright-core";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ServerBrowserContexts, presentAsChrome } from "./ServerBrowserContexts.ts";
 
@@ -171,6 +170,19 @@ describe("ServerBrowserContexts", () => {
     await pool.close();
     expect(browser.close).toHaveBeenCalledTimes(1);
     for (const context of browser.created) expect(context.close).toHaveBeenCalled();
+  });
+
+  it("adds to the features Playwright disables instead of replacing them", async () => {
+    launches.launch.mockResolvedValue(makeBrowser() as unknown as Browser);
+    const browserType = Object.assign(Object.create(chromium), { launch: launches.launch });
+    const pool = new ServerBrowserContexts({ ...options(), browserType });
+    await pool.contextFor("default", "agent");
+    const { args, ignoreDefaultArgs } = launches.launch.mock.calls[0]![0]!;
+    const isFeatures = (arg: string) => arg.startsWith("--disable-features=");
+    const replaced = (ignoreDefaultArgs as string[]).filter(isFeatures);
+    expect(replaced).toEqual([expect.stringContaining("Translate")]);
+    expect(args!.filter(isFeatures)).toEqual([`${replaced[0]},WebAssemblyTrapHandler`]);
+    await pool.close();
   });
 
   it("keeps human profiles persistent without sharing their storage with agents", async () => {

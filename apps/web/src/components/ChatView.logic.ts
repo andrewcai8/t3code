@@ -1,9 +1,35 @@
-import { isProviderCheckPending } from "@t3tools/client-runtime/state/provider-instance-display";
 import { toServerClock } from "@t3tools/client-runtime/clock";
+import {
+  formatInlineContextReference,
+  removeInlineContextReference,
+  stripInlineContextReferences,
+} from "@t3tools/client-runtime/composer-editor/inline-context-references";
+import {
+  translatableError,
+  sanitizeThreadErrorMessage,
+  thrownErrorMessage,
+} from "@t3tools/client-runtime/errors";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
-import { mSource, getMessages, msg, plural, part } from "gt-react";
-import type { MessageResolver } from "../i18n/messages";
+import { estimateRetainedBytes } from "@t3tools/client-runtime/retained-bytes";
+import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
+import { COMPACT_COMMAND_PATTERN } from "@t3tools/client-runtime/state/context-window";
+import { isProviderCheckPending } from "@t3tools/client-runtime/state/provider-instance-display";
+import {
+  squashAtomCommandFailure,
+  type AtomCommandResult,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  type EnvironmentThread,
+  type ThreadOutline,
+  type ThreadRunSummary,
+  type ThreadStructure,
+  type ThreadStructureRuntime,
+  presentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
+import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
+import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
+import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import type { AssetCreateUrlInput, AssetCreateUrlResult } from "@t3tools/contracts/assets";
 import {
   type RunAttemptId,
@@ -41,45 +67,51 @@ import {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
 import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
-import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
-import { COMPACT_COMMAND_PATTERN } from "@t3tools/client-runtime/state/context-window";
-import * as Option from "effect/Option";
-import type { SetStateAction } from "react";
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
   applyClaudePromptEffortPrefix,
   resolvePromptInjectedEffort,
   trimMessageText,
 } from "@t3tools/shared/model";
-import { getProviderModelCapabilities } from "../providerModels";
-import {
-  translatableError,
-  sanitizeThreadErrorMessage,
-  thrownErrorMessage,
-} from "@t3tools/client-runtime/errors";
-import {
-  type EnvironmentThread,
-  type ThreadOutline,
-  type ThreadRunSummary,
-  type ThreadStructure,
-  type ThreadStructureRuntime,
-  presentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { estimateRetainedBytes } from "@t3tools/client-runtime/retained-bytes";
-import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
-import * as DateTime from "effect/DateTime";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
-import {
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
-import { readComposerImageBytes } from "./chat/composerAttachmentFiles";
 import { videoMimeType } from "@t3tools/shared/video";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { mSource, getMessages, msg, plural, part } from "gt-react";
+import type { SetStateAction } from "react";
+import type { ComposerSubmissionIntent } from "../composer-logic";
+import type {
+  ComposerFileAttachment,
+  ComposerImageAttachment,
+  DraftId,
+  DraftThreadState,
+  DraftThreadEnvMode,
+} from "../composerDraftStore";
+import type { MessageResolver } from "../i18n/messages";
+import { threadHasStarted } from "../lib/chatThreadActions";
 import {
-  appendCodexArtifactTemplateUsePrompt,
-  codexArtifactTemplateUsePrompt,
-  type CodexArtifactTemplate,
-} from "@t3tools/shared/codexArtifactTemplates";
+  previewAnnotationContextLabel,
+  reviewCommentContextLabel,
+  terminalContextReference,
+} from "../lib/composerContextRecords";
+import {
+  filterTerminalContextsWithText,
+  terminalContextDisplayLabels,
+  type TerminalContextDraft,
+} from "../lib/terminalContext";
+import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
+import type { DesktopPreviewOverlay } from "../previewStateStore";
+import {
+  NO_PROVIDER_MODEL_SELECTION,
+  resolveSelectableProviderInstanceEntry,
+  type ProviderInstanceEntry,
+} from "../providerInstances";
+import { getProviderModelCapabilities } from "../providerModels";
+import type { ReviewCommentContext } from "../reviewCommentContext";
+import type { RightPanelSurface } from "../rightPanelStore";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { derivePhase, type TimelineEntry } from "../session-logic";
+import { environmentThreadDetails } from "../state/threads";
 import {
   type ChatMessage,
   isFileAttachment,
@@ -89,44 +121,7 @@ import {
   type Thread,
   type TurnDiffSummary,
 } from "../types";
-import type {
-  ComposerFileAttachment,
-  ComposerImageAttachment,
-  DraftId,
-  DraftThreadState,
-  DraftThreadEnvMode,
-} from "../composerDraftStore";
-import * as Schema from "effect/Schema";
-import { threadHasStarted } from "../lib/chatThreadActions";
-import { appAtomRegistry } from "../rpc/atomRegistry";
-import { environmentThreadDetails } from "../state/threads";
-import {
-  filterTerminalContextsWithText,
-  terminalContextDisplayLabels,
-  type TerminalContextDraft,
-} from "../lib/terminalContext";
-import {
-  formatInlineContextReference,
-  removeInlineContextReference,
-  stripInlineContextReferences,
-} from "@t3tools/client-runtime/composer-editor/inline-context-references";
-import {
-  previewAnnotationContextLabel,
-  reviewCommentContextLabel,
-  terminalContextReference,
-} from "../lib/composerContextRecords";
-import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
-import type { ComposerSubmissionIntent } from "../composer-logic";
-import type { ReviewCommentContext } from "../reviewCommentContext";
-import { derivePhase, type TimelineEntry } from "../session-logic";
-import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
-import type { DesktopPreviewOverlay } from "../previewStateStore";
-import type { RightPanelSurface } from "../rightPanelStore";
-import {
-  NO_PROVIDER_MODEL_SELECTION,
-  resolveSelectableProviderInstanceEntry,
-  type ProviderInstanceEntry,
-} from "../providerInstances";
+import { readComposerImageBytes } from "./chat/composerAttachmentFiles";
 
 type ThreadProjection = EnvironmentThread["projection"];
 type ThreadStructureRow = ThreadStructure["visibleTurnItems"][number];
@@ -336,15 +331,6 @@ export function resolveProactiveTurnDiffRevision(input: {
     deferral:
       input.diffAction === "defer" ? { turnId: input.completedTurnId, revision } : undefined,
   };
-}
-
-export function codexArtifactTemplatePromptToAppend(
-  currentDraft: string,
-  template: CodexArtifactTemplate,
-): string | null {
-  return appendCodexArtifactTemplateUsePrompt(currentDraft, template) === currentDraft
-    ? null
-    : codexArtifactTemplateUsePrompt(template);
 }
 
 export const LastInvokedScriptByProjectSchema = Schema.Record(ProjectId, Schema.String);

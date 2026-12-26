@@ -1,34 +1,30 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import {
-  type ThreadMoveDestination,
-  createPendingThreadOrder,
-  createThreadMovePlanner,
-  threadDropLifecycle,
-} from "../threads/threadOrder";
+import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { getThreadListOrderedSection } from "@t3tools/client-runtime/state/thread-list";
-import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
-import { showThreadUndoNotice } from "./thread-undo-notice";
 import {
   canSnooze,
   environmentAllowsThreadSettlement,
 } from "@t3tools/client-runtime/state/thread-settled";
+import { pinOrderKeyBetween } from "@t3tools/client-runtime/state/thread-sort";
+import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import * as Cause from "effect/Cause";
 import * as Haptics from "expo-haptics";
 import { type M, useMessages, msg, part, plural } from "gt-react-native";
 import { useRef } from "react";
-
-import { withThreadDismissal } from "./thread-dismissal";
 import * as Dialog from "../../components/ui/Dialog";
 import { scopedThreadKey } from "../../lib/scopedEntities";
-import { refreshArchivedThreadsForEnvironment } from "../archive/useArchivedThreadSnapshots";
-import { pinOrderKeyBetween } from "@t3tools/client-runtime/state/thread-sort";
+import { useStableCallback } from "../../lib/useStableCallback";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { environmentServerConfigsAtom } from "../../state/server";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { environmentServerConfigsAtom } from "../../state/server";
 import { readEnvironmentScope, readEnvironmentScopeDenied } from "../../state/session";
-import { clearComposerDraft } from "../../state/use-composer-drafts";
+import {
+  beginPendingThreadOrder,
+  getPendingThreadOrder,
+  threadDropBusyAtom,
+} from "../../state/thread-order";
 import {
   environmentThreadShells,
   showLatestThreadRows,
@@ -36,16 +32,20 @@ import {
   steadyShellsHoldingAtom,
   threadEnvironment,
 } from "../../state/threads";
-import { queuedThreadKeysAtom } from "../../state/use-thread-outbox";
 import { useAtomCommand } from "../../state/use-atom-command";
-import {
-  beginPendingThreadOrder,
-  getPendingThreadOrder,
-  threadDropBusyAtom,
-} from "../../state/thread-order";
-import { threadCanArchive } from "./threadArchive";
+import { clearComposerDraft } from "../../state/use-composer-drafts";
+import { queuedThreadKeysAtom } from "../../state/use-thread-outbox";
+import { refreshArchivedThreadsForEnvironment } from "../archive/useArchivedThreadSnapshots";
 import { resolveThreadTitleRename } from "../threads/thread-title-rename";
-import { useStableCallback } from "../../lib/useStableCallback";
+import {
+  type ThreadMoveDestination,
+  createPendingThreadOrder,
+  createThreadMovePlanner,
+  threadDropLifecycle,
+} from "../threads/threadOrder";
+import { withThreadDismissal } from "./thread-dismissal";
+import { showThreadUndoNotice } from "./thread-undo-notice";
+import { threadCanArchive } from "./threadArchive";
 
 /** Settlement stays available for a disconnected environment that has no config loaded. */
 function environmentSupportsSettlement(environmentId: EnvironmentThreadShell["environmentId"]) {
@@ -947,7 +947,7 @@ export function useThreadListActions(): {
             input: { threadId: thread.id, ...(orderKey === undefined ? {} : { orderKey }) },
           });
           if (result._tag === "Failure") {
-            Dialog.alert(m(msg("Could not pin thread")), String(Cause.squash(result.cause)));
+            Dialog.alert(m(msg("Could not pin thread")), atomCommandFailureMessage(result, m));
             return false;
           }
         } else {

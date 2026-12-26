@@ -1,24 +1,33 @@
 import {
-  composerFileAttachmentMimeType,
-  composerImageDedupKey,
-  rememberComposerImageBytes,
-} from "./components/chat/composerAttachmentFiles";
-import {
   clearComposerDraftHistory,
   clearComposerDraftHistoryWhere,
   forgetComposerDraftEditorState,
 } from "@t3tools/client-runtime/composer-editor/draft-history-cache";
 import {
-  clearPendingKeysWhere,
-  hasPendingKeys,
-  movePendingKeys,
-} from "./components/chat/pendingKeys";
+  appendInlineContextReference,
+  type ComposerContextReference,
+  ensureInlineContextReferences,
+  formatInlineContextReference,
+  removeInlineContextReference,
+} from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import {
-  countPreparingComposerImages,
-  movePreparingComposerImagesToThread,
-} from "./components/chat/preparingComposerImages";
-import { base64Bytes } from "./lib/base64";
-import { elementContextToPreviewAnnotation } from "./lib/elementContext";
+  lazyScopedThreadKeySet,
+  parseScopedProjectKey,
+  parseScopedThreadKey,
+  scopedProjectKey,
+  scopeProjectRef,
+  scopedThreadKey,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import {
+  type AttachmentAddition,
+  insertInAddedOrder,
+} from "@t3tools/client-runtime/state/attachments";
+import { subscribeMovedThreadDrafts } from "@t3tools/client-runtime/state/peerLinks";
+import type {
+  EnvironmentShellState,
+  EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -51,75 +60,56 @@ import {
 } from "@t3tools/contracts/providerInstance";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { UnifiedSettings } from "@t3tools/contracts/settings";
 import {
-  lazyScopedThreadKeySet,
-  parseScopedProjectKey,
-  parseScopedThreadKey,
-  scopedProjectKey,
-  scopeProjectRef,
-  scopedThreadKey,
-  scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
-import * as Schema from "effect/Schema";
-import * as Equal from "effect/Equal";
-import * as Effect from "effect/Effect";
-import * as Types from "effect/Types";
+  replaceComposerContextReferences,
+  toComposerContextId,
+  toKindScopedComposerContextId,
+} from "@t3tools/shared/composerContextReferences";
 import {
   createModelSelection,
   draftModelPickMatchesThread,
   normalizeCustomModelSlug,
   normalizeModelSlug,
 } from "@t3tools/shared/model";
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Types from "effect/Types";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import * as Option from "effect/Option";
-import type {
-  EnvironmentShellState,
-  EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+import { create } from "zustand";
+import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
+import { useShallow } from "zustand/react/shallow";
 import {
-  type AttachmentAddition,
-  insertInAddedOrder,
-} from "@t3tools/client-runtime/state/attachments";
-import { subscribeMovedThreadDrafts } from "@t3tools/client-runtime/state/peerLinks";
-import { waitForDraftHeroTransition } from "./components/chat/draftHeroTransition";
-import { getLocalStorageItem } from "./hooks/useLocalStorage";
+  PendingCloudEnvironmentSend,
+  parsePendingEnvironmentSend,
+  pendingEnvironmentSendsEqual,
+} from "./cloud/pendingCloudSendSchema";
 import {
   cancelProvisionRequest,
   forgetProvisionRequest,
   isProvisionRequestActive,
 } from "./cloud/provisionRequests";
 import {
-  PendingCloudEnvironmentSend,
-  parsePendingEnvironmentSend,
-  pendingEnvironmentSendsEqual,
-} from "./cloud/pendingCloudSendSchema";
-import { readThreadPreviewState } from "./previewStateStore";
+  composerFileAttachmentMimeType,
+  composerImageDedupKey,
+  rememberComposerImageBytes,
+} from "./components/chat/composerAttachmentFiles";
+import { waitForDraftHeroTransition } from "./components/chat/draftHeroTransition";
 import {
-  readInstanceCustomModels,
-  resolveAppModelSelection,
-  resolveAppModelSelectionForInstance,
-} from "./modelSelection";
+  clearPendingKeysWhere,
+  hasPendingKeys,
+  movePendingKeys,
+} from "./components/chat/pendingKeys";
 import {
-  DEFAULT_INTERACTION_MODE,
-  DEFAULT_RUNTIME_MODE,
-  type ChatFileAttachment,
-  type ChatImageAttachment,
-  videoMimeType,
-} from "./types";
-import {
-  type TerminalContextDraft,
-  migrateLegacyTerminalContextPlaceholders,
-  normalizeTerminalContextText,
-} from "./lib/terminalContext";
-import {
-  appendInlineContextReference,
-  type ComposerContextReference,
-  ensureInlineContextReferences,
-  formatInlineContextReference,
-  removeInlineContextReference,
-} from "@t3tools/client-runtime/composer-editor/inline-context-references";
+  countPreparingComposerImages,
+  movePreparingComposerImagesToThread,
+} from "./components/chat/preparingComposerImages";
+import { base64Bytes } from "./lib/base64";
+import { draftModelSelectionApplies } from "./lib/chatThreadActions";
 import {
   fileContextReference,
   previewAnnotationContextId,
@@ -130,19 +120,29 @@ import {
   threadContextReference,
   environmentContextReference,
 } from "./lib/composerContextRecords";
-import { create } from "zustand";
-import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
-import { useShallow } from "zustand/react/shallow";
-import { draftModelSelectionApplies } from "./lib/chatThreadActions";
+import { createComposerDraftImageStorage } from "./lib/composerDraftImageStorage";
+import { elementContextToPreviewAnnotation } from "./lib/elementContext";
 import { createDeferredStorage, createMemoryStorage, mergeTabRecord } from "./lib/storage";
-import { getDefaultServerModel } from "./providerModels";
 import {
-  replaceComposerContextReferences,
-  toComposerContextId,
-  toKindScopedComposerContextId,
-} from "@t3tools/shared/composerContextReferences";
-import { UnifiedSettings } from "@t3tools/contracts/settings";
+  type TerminalContextDraft,
+  migrateLegacyTerminalContextPlaceholders,
+  normalizeTerminalContextText,
+} from "./lib/terminalContext";
+import {
+  readInstanceCustomModels,
+  resolveAppModelSelection,
+  resolveAppModelSelectionForInstance,
+} from "./modelSelection";
+import { readThreadPreviewState } from "./previewStateStore";
+import { getDefaultServerModel } from "./providerModels";
 import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";
+import {
+  DEFAULT_INTERACTION_MODE,
+  DEFAULT_RUNTIME_MODE,
+  type ChatFileAttachment,
+  type ChatImageAttachment,
+  videoMimeType,
+} from "./types";
 
 const isElementContextDetails = Schema.is(ElementContextDetails);
 const isRuntimeMode = Schema.is(RuntimeMode);
@@ -170,12 +170,14 @@ type ComposerPersistState =
 
 const composerDraftBaseStorage =
   typeof localStorage !== "undefined" ? localStorage : createMemoryStorage();
+const composerDraftImages = createComposerDraftImageStorage(composerDraftBaseStorage);
 
 interface ComposerDraftWrite {
   readonly text: string;
   /** This tab's own state as of the write; entries it still matches were not edited here. */
   readonly local: PersistedComposerDraftStoreState;
   readonly merged: PersistedComposerDraftStoreState;
+  readonly images: ReadonlyMap<string, string>;
   readonly cleared: ReadonlySet<string>;
 }
 let composerDraftLoadedState: PersistedComposerDraftStoreState | null = null;
@@ -188,14 +190,15 @@ const composerDraftClearedKeys = new Set<string>();
 
 function readStoredComposerDraftState(): PersistedComposerDraftStoreState | null {
   const text = composerDraftBaseStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY);
-  if (typeof text !== "string") return null;
-  if (text === composerDraftLastWrite?.text) return composerDraftLastWrite.merged;
-  try {
-    const parsed = JSON.parse(text) as StorageValue<PersistedComposerDraftStoreState>;
-    return parsed.version === COMPOSER_DRAFT_STORAGE_VERSION ? parsed.state : null;
-  } catch {
-    return null;
+  if (typeof text === "string" && text === composerDraftLastWrite?.text) {
+    return composerDraftLastWrite.merged;
   }
+  let parsed: StorageValue<PersistedComposerDraftStoreState> | null = null;
+  try {
+    if (typeof text === "string") parsed = JSON.parse(text);
+  } catch {}
+  composerDraftImages.restore(parsed);
+  return parsed?.version === COMPOSER_DRAFT_STORAGE_VERSION ? parsed.state : null;
 }
 
 /** Drafts saved by every tab, including ones this tab never loaded into memory. */
@@ -269,8 +272,9 @@ function serializeComposerDraftState(value: StorageValue<ComposerPersistState>):
   );
   const merged =
     stored && baseline ? mergeComposerDraftStates(stored, local, baseline, cleared) : local;
-  const text = JSON.stringify({ state: merged, version: value.version });
-  composerDraftPendingWrite = { text, local, merged, cleared };
+  const { state, images } = composerDraftImages.extract(merged);
+  const text = JSON.stringify({ state, version: value.version });
+  composerDraftPendingWrite = { text, local, merged, images, cleared };
   return text;
 }
 
@@ -285,11 +289,16 @@ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPers
     },
     setItem: (name, text) => {
       try {
-        composerDraftBaseStorage.setItem(name, text);
-        if (composerDraftPendingWrite?.text === text) {
+        if (composerDraftPendingWrite?.text !== text) {
+          composerDraftBaseStorage.setItem(name, text);
+        } else {
+          composerDraftImages.write(name, text, composerDraftPendingWrite.images);
           composerDraftLastWrite = composerDraftPendingWrite;
           for (const key of composerDraftPendingWrite.cleared) composerDraftClearedKeys.delete(key);
           confirmWrittenAttachments(composerDraftLastWrite.merged);
+        }
+        if (typeof window !== "undefined") {
+          void window.desktopBridge?.flushLocalStorage?.().catch(() => undefined);
         }
       } catch {
         // Leave composerDraftLastWrite unchanged so attachment verification detects failed writes.
@@ -298,6 +307,7 @@ const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPers
     removeItem: (name) => {
       try {
         composerDraftBaseStorage.removeItem(name);
+        composerDraftImages.clear();
       } catch {
         // Ignore storage removal errors.
       }
@@ -316,7 +326,14 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
     if (typeof raw !== "string") {
       return null;
     }
-    return JSON.parse(raw) as StorageValue<ComposerPersistState>;
+    const parsed = JSON.parse(raw) as StorageValue<PersistedComposerDraftStoreState>;
+    composerDraftImages.restore(parsed);
+    try {
+      composerDraftImages.removeUnused();
+    } catch {
+      // Unused pictures only take space; the next load tries again.
+    }
+    return parsed;
   },
   setItem: (name, value) => composerDebouncedStorage.setItem(name, value),
   removeItem: (name) => composerDebouncedStorage.removeItem(name),
@@ -525,11 +542,6 @@ const PersistedComposerDraftStoreState = Schema.Struct({
   stickyActiveProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
 });
 type PersistedComposerDraftStoreState = typeof PersistedComposerDraftStoreState.Type;
-
-const PersistedComposerDraftStoreStorage = Schema.Struct({
-  version: Schema.Number,
-  state: PersistedComposerDraftStoreState,
-});
 
 export interface ComposerContextAddOptions {
   appendReference?: boolean;
@@ -2808,14 +2820,7 @@ function readPersistedAttachmentsFromStorage(
     return [];
   }
   try {
-    const persisted = getLocalStorageItem(
-      COMPOSER_DRAFT_STORAGE_KEY,
-      PersistedComposerDraftStoreStorage,
-    );
-    if (!persisted || persisted.version !== COMPOSER_DRAFT_STORAGE_VERSION) {
-      return [];
-    }
-    return persisted.state.draftsByThreadKey[threadKey]?.attachments ?? [];
+    return readStoredComposerDraftState()?.draftsByThreadKey[threadKey]?.attachments ?? [];
   } catch {
     return [];
   }

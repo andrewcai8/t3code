@@ -30,35 +30,35 @@ import type {
 } from "@t3tools/contracts/threadPullRequest";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as Cause from "effect/Cause";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as Result from "effect/Result";
 import * as FileSystem from "effect/FileSystem";
-import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Base64Url from "effect/encoding/Base64Url";
 import * as ServerConfig from "../../../config.ts";
 import * as GitManager from "../../../git/GitManager.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as PullRequestSyncReactor from "../../../orchestration-v2/PullRequestSyncReactor.ts";
 import { PULL_REQUEST_ENDED_CLOSING } from "../../../orchestration-v2/pullRequestWatch.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequestReviewGuideService.ts";
+import * as PullRequestService from "../../../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchService.ts";
+import { reviewPositionsInPatch } from "../../../pullRequest/pullRequestReviewPosition.ts";
+import {
+  ownPullRequestRepositories,
+  pullRequestSyncKey,
+} from "../../../pullRequest/pullRequestSyncKey.ts";
 import {
   namesPullRequest,
   resolveBranchTarget,
   resolveTarget,
   type ResolvedTarget,
 } from "../../../pullRequest/pullRequestTarget.ts";
-import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequestReviewGuideService.ts";
-import * as PullRequestService from "../../../pullRequest/PullRequestService.ts";
-import { reviewPositionsInPatch } from "../../../pullRequest/pullRequestReviewPosition.ts";
-import {
-  ownPullRequestRepositories,
-  pullRequestSyncKey,
-} from "../../../pullRequest/pullRequestSyncKey.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import { endedNote } from "../../../sourceControl/mergedListPage.ts";
 import { sourceControlDefinitions } from "../../../sourceControl/sourceControlDefinitions.ts";
 import {
@@ -69,13 +69,14 @@ import {
   threadPullRequestsOf,
   visibleThreadPullRequests,
 } from "../../../sourceControl/threadPullRequests.ts";
-import * as ServerSettings from "../../../serverSettings.ts";
 import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import * as WorkspaceFolders from "../../../workspace/WorkspaceFolders.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { threadNotFound } from "../../threadAccess.ts";
+import { INLINE_PATCH_MAX_CHARS, patchFileName, patchFiles, savePatch } from "./patchFile.ts";
+import { shortenStatusComment } from "./shortenStatusComment.ts";
 import {
   type ListThreadPullRequestsResult,
   PullRequestArtifactSelector,
@@ -100,9 +101,9 @@ import {
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
   snoozedUnwatchNext,
   CHILD_PULL_REQUEST_REPORT_NEXT,
+  OPENED_PULL_REQUEST_NEXT,
+  UNLINKED_PULL_REQUEST_NEXT,
 } from "./tools.ts";
-import { INLINE_PATCH_MAX_CHARS, patchFileName, patchFiles, savePatch } from "./patchFile.ts";
-import { shortenStatusComment } from "./shortenStatusComment.ts";
 
 const ReadCursor = Schema.Union([
   Schema.Struct({ diff: TrimmedNonEmptyString }),
@@ -1235,6 +1236,7 @@ const make = Effect.gen(function* () {
             repository: target.repository,
             number: target.number,
             wasLinked: false,
+            next: UNLINKED_PULL_REQUEST_NEXT,
           };
         const wasLinked = yield* engine
           .dispatch({
@@ -1255,6 +1257,7 @@ const make = Effect.gen(function* () {
           repository: target.repository,
           number: target.number,
           wasLinked,
+          next: UNLINKED_PULL_REQUEST_NEXT,
         };
       }),
     ),
@@ -1646,9 +1649,9 @@ const make = Effect.gen(function* () {
             : [
                 `Parent ${created.unpublishedParent} is not on the remote, so this PR opened against ${created.baseBranch}.`,
               ]),
-          ...(thread.lineage.relationshipToParent === "subagent"
-            ? [CHILD_PULL_REQUEST_REPORT_NEXT]
-            : []),
+          thread.lineage.relationshipToParent === "subagent"
+            ? CHILD_PULL_REQUEST_REPORT_NEXT
+            : OPENED_PULL_REQUEST_NEXT,
         ];
         return {
           ...identityOf(target),
@@ -1664,7 +1667,7 @@ const make = Effect.gen(function* () {
                 },
               }),
           ...(notes.length === 0 ? {} : { note: notes.join(" ") }),
-          ...(next.length === 0 ? {} : { next: next.join(" ") }),
+          next: next.join(" "),
         };
       }),
     ),

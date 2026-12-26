@@ -1,17 +1,16 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useNavigation, useNavigationState } from "@react-navigation/native";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { use } from "react";
-
 import { scopedThreadKey } from "../../../lib/scopedEntities";
 import { NativeWorkspaceTabActivityContext } from "../../../native/v5-workspace-context";
+import { readNewThreadProject } from "../../../state/new-thread-project";
 import { usePendingTaskListActions } from "../../home/usePendingTaskListActions";
-import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../adaptive-workspace-context";
 import { openSettings } from "../../settings/settings-navigation";
 import { ThreadNavigationSidebar } from "../../threads/ThreadNavigationSidebar";
 import { useNewThreadNavigation } from "../../threads/use-new-thread-navigation";
 import { useOpenThreadPullRequests } from "../../threads/use-open-thread-pull-requests";
+import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../adaptive-workspace-context";
 import { useSelectWorkspaceDetail } from "./useSelectWorkspaceDetail";
-import { readNewThreadProject } from "../../../state/new-thread-project";
 
 type Route = { readonly name: string; readonly params?: object };
 
@@ -61,6 +60,12 @@ export function WorkspaceThreadSidebar() {
       selectedThreadKey={selectedThread}
       onOpenSettings={() => openWorkspaceTab("settings")}
       onOpenEnvironmentSettings={() => openSettings(navigation, "SettingsEnvironments")}
+      onNewThreadInGroup={(group, projectRef) => {
+        newThreadInProject(
+          { environmentId: projectRef.environmentId, id: projectRef.projectId },
+          group,
+        );
+      }}
       onNewThreadInProject={(project) => {
         newThreadInProject(readNewThreadProject(project));
       }}

@@ -10,6 +10,7 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -56,7 +57,7 @@ export function useNewThreadNavigation(selectThreadRoute: (params: ThreadRoutePa
 
   /** False when only boxes hold the project, so nothing opened. */
   const newThreadInProject = useCallback(
-    (requested: Pick<EnvironmentProject, "environmentId" | "id">): boolean => {
+    (requested: Pick<EnvironmentProject, "environmentId" | "id">, group?: ThreadGroup): boolean => {
       const project = newThreadProject(requested.environmentId, requested.id, latest.current);
       if (!project) return false;
       const start = resolveNewThreadStart({ project, ...latest.current });
@@ -72,7 +73,7 @@ export function useNewThreadNavigation(selectThreadRoute: (params: ThreadRoutePa
           requestId: uuidv4(),
           environmentId: String(project.environmentId),
           projectId: String(project.id),
-          title: project.title,
+          ...(group ? { group } : { title: project.title }),
         },
       });
       return true;

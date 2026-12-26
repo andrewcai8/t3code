@@ -118,8 +118,9 @@ const scanHistory = Effect.fn("import-machine-usage.scanHistory")(function* (inp
           Layer.provide(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
           Layer.provide(Layer.merge(configLayer, settingsLayer)),
         ),
-        // This machine has no server database, so Codex turns read the default speed tier.
-        CodexUsageHistory.layer.pipe(Layer.provide(Sqlite.layerMemory)),
+        // This machine has no server database, so Codex turns read the default speed tier and no
+        // session counts as one T3 Code ran.
+        CodexUsageHistory.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
         Layer.succeed(
           BoxUsageStore,
           BoxUsageStore.of({

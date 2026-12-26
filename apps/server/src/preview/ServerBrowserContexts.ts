@@ -1,12 +1,11 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- Owns Playwright resources and their idle timer outside the Effect runtime.
-import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
-import * as Function from "effect/Function";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
+import * as Function from "effect/Function";
 import type { Browser, BrowserContext, BrowserType, CDPSession, Page } from "playwright-core";
-
 import { rawAsset } from "../rawAsset.ts";
 import { sandboxDisabled } from "./PreviewBrowserHost.ts";
 
@@ -23,8 +22,10 @@ interface CdpSession {
   createChildSession(...args: ReadonlyArray<unknown>): CdpSession;
 }
 
+type Launcher = Pick<BrowserType, "launch" | "launchPersistentContext">;
+
 /** Playwright's in-process object behind a client one. A Playwright update may move what it holds. */
-const implOf = <Impl>(client: Browser | BrowserContext | Page) => {
+const implOf = <Impl>(client: Browser | BrowserContext | Page | Launcher) => {
   const { _connection: connection } = client as unknown as {
     readonly _connection?: { readonly toImpl?: (client: unknown) => Impl | undefined };
   };
@@ -58,6 +59,16 @@ const stubWorkerBadges = (client: Browser | BrowserContext) => {
 /** Installed Google Chrome and T3's Chrome for Testing read each other's profiles; the shell reads neither. */
 type BrowserEngine = "installed-chrome" | "chrome-for-testing" | "shell";
 
+// On Linux the headless shell dies on any WebAssembly trap unless V8 checks bounds itself.
+// Chromium keeps only the last --disable-features, so this replaces Playwright's list with a longer one.
+const wasmTrapArgs = async (chromium: Launcher) => {
+  const defaults = await implOf<{
+    defaultArgs?(options: object, isPersistent: boolean, userDataDir: string): Promise<string[]>;
+  }>(chromium)?.defaultArgs?.({}, false, "");
+  const disabled = defaults?.find((arg) => arg.startsWith("--disable-features="));
+  return disabled ? { disabled, args: [`${disabled},WebAssemblyTrapHandler`] } : undefined;
+};
+
 interface Options {
   readonly profilesDir: string;
   /**
@@ -83,7 +94,7 @@ interface Options {
   /** Closes the shared browser once it has held no context for this long. */
   readonly idleBrowserMs?: number;
   readonly onContextClose?: (context: BrowserContext) => void;
-  readonly browserType?: Pick<BrowserType, "launch" | "launchPersistentContext">;
+  readonly browserType?: Launcher;
   readonly fs?: Pick<typeof NodeFSP, "mkdir" | "rm" | "readFile" | "writeFile">;
 }
 
@@ -274,6 +285,8 @@ export class ServerBrowserContexts {
     const env = this.options.env ?? process.env;
     // A page's override never reaches its workers, so the browser itself must name Chrome.
     const userAgent = chromeUserAgent({ version, platform: this.options.platform });
+    const wasm =
+      this.options.platform === "linux" ? await wasmTrapArgs(this.chromium()) : undefined;
     return {
       executable,
       engine,
@@ -290,8 +303,9 @@ export class ServerBrowserContexts {
         ...(engine !== "shell" && this.options.platform === "darwin"
           ? ["--use-mock-keychain", "--password-store=basic"]
           : []),
+        ...(wasm?.args ?? []),
       ],
-      ignoreDefaultArgs: ["--enable-automation"],
+      ignoreDefaultArgs: ["--enable-automation", ...(wasm ? [wasm.disabled] : [])],
       headless: true,
       // Only an explicit operator opt-out disables sandboxing. Launch errors never do.
       chromiumSandbox: !sandboxDisabled(env),
