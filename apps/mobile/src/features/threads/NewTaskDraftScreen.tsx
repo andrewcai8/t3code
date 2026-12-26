@@ -596,6 +596,7 @@ export function NewTaskDraftScreen(props: {
     incomingShareId: props.incomingShareId,
     branch: props.initialProjectRef?.branch ?? null,
     group: props.group,
+    draftKey: flow.draftKey ?? props.draftId ?? null,
   });
 
   const { loadBranches } = flow;
