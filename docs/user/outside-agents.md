@@ -44,7 +44,7 @@ Tools that act as a running T3 thread (`delegate_task`, `create_threads`, `reque
 
 ## Host scripts (`t3 thread`)
 
-On the server machine itself, drive threads directly without OAuth:
+Run these commands on the server machine without signing in through OAuth.
 
 ```sh
 id=$(t3 thread start . "Find why the tests are slow")
@@ -54,6 +54,14 @@ t3 thread show "$id"
 t3 thread configure "$id" --provider codex --model gpt-5.5
 t3 thread settle "$id"
 t3 thread list
+```
+
+Run `t3 environment list` to find linked environment IDs. Add `--environment <id>` to each `t3 thread` command that targets a linked environment. For `start` and `list`, use a project ID or an absolute path on that environment. With `list`, pass it as `--project`.
+
+```sh
+t3 thread list --environment "$env_id" --project /srv/app
+id=$(t3 thread start /srv/app "Check the build" --environment "$env_id")
+t3 thread show "$id" --environment "$env_id"
 ```
 
 - Pass `--worktree <base-branch>`, `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin.
