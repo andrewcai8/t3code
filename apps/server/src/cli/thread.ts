@@ -1,6 +1,6 @@
-import { graphemePrefix } from "@t3tools/shared/graphemes";
-
+import * as NodePath from "@effect/platform-node/NodePath";
 import {
+  EnvironmentId,
   NonBlankString,
   NonNegativeInt,
   ProjectId,
@@ -24,7 +24,14 @@ import {
   type OrchestratorMcpThreadTimelineItem,
 } from "@t3tools/contracts/orchestratorMcp";
 import { ProjectTrackedFolders } from "@t3tools/contracts/project";
+import { graphemePrefix } from "@t3tools/shared/graphemes";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  isNetworkPath,
+  isSameOrInsideProjectPath,
+  isWindowsDrivePath,
+  normalizeProjectPathForComparison,
+} from "@t3tools/shared/path";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -205,6 +212,8 @@ const ProjectListResult = Schema.Struct({
   nextCursor: Schema.NullOr(Schema.Int),
 });
 
+type ListedProject = (typeof ProjectListResult.Type)["projects"][number];
+
 const ThreadLaunchResult = Schema.Struct({
   threadId: ThreadId,
   projectId: ProjectId,
@@ -264,7 +273,17 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
     }),
   };
 };
-export type ThreadTools = ReturnType<typeof makeThreadTools>;
+export type ThreadTools = ReturnType<typeof makeThreadTools> & {
+  readonly environmentId?: EnvironmentId;
+};
+
+const inEnvironment = (tools: ThreadTools, environmentId?: EnvironmentId): ThreadTools =>
+  environmentId === undefined
+    ? tools
+    : {
+        environmentId,
+        call: (tool, args, schema) => tools.call(tool, { environmentId, ...args }, schema),
+      };
 
 export const ThreadToolSessionConnector = Context.Reference<typeof mcpToolSession>(
   "@t3tools/server/cli/thread/ThreadToolSessionConnector",
@@ -282,6 +301,7 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
     readonly baseDir: Option.Option<string>;
     readonly json: boolean;
     readonly clientLabel?: string;
+    readonly environmentId?: Option.Option<EnvironmentId>;
   },
   run: (tools: ThreadTools) => Effect.Effect<A, E, R>,
 ) {
@@ -317,7 +337,8 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
       authorization: `Bearer ${issued.token}`,
       clientName: "t3-thread-cli",
     }).pipe(Effect.mapError((cause) => new ThreadServerUnreachableError({ origin, cause })));
-    return yield* run(makeThreadTools(session, origin));
+    const environmentId = Option.getOrUndefined(flags.environmentId ?? Option.none());
+    return yield* run(inEnvironment(makeThreadTools(session, origin), environmentId));
   }).pipe(
     Effect.scoped,
     Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
@@ -379,7 +400,7 @@ const withAllPullRequests = Effect.fn("cli.thread.withAllPullRequests")(function
 });
 
 const listAllProjects = Effect.fn("cli.thread.listAllProjects")(function* (tools: ThreadTools) {
-  const projects: Array<(typeof ProjectListResult.Type)["projects"][number]> = [];
+  const projects: Array<ListedProject> = [];
   let cursor: number | null = 0;
   while (cursor !== null) {
     const page: typeof ProjectListResult.Type = yield* tools.call(
@@ -425,19 +446,80 @@ const listGitCheckouts = Effect.fn("cli.thread.listGitCheckouts")(function* (dir
 const PROJECT_ID_PATTERN =
   /^(?:[a-z][a-z0-9-]*:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const trackedFolders = (project: ListedProject) =>
+  (project.trackedFolders ?? []).filter((folder) => folder.discovered !== true);
+
+const selectDeepestProject = Effect.fnUntraced(function* (
+  identifier: string,
+  depths: ReadonlyArray<{ project: ListedProject; depth: number }>,
+  kind: "root" | "tracked",
+) {
+  const deepest = Math.max(0, ...depths.map(({ depth }) => depth));
+  const [match, ...others] = depths
+    .filter(({ depth }) => depth > 0 && depth === deepest)
+    .map(({ project }) => project);
+  if (match === undefined) return yield* new ThreadProjectNotFoundError({ identifier });
+  if (others.length > 0) {
+    const reason =
+      kind === "root" ? "matches several projects" : "is in a folder tracked by several projects";
+    const names = [match, ...others].map((project) => `${project.title} (${project.id})`);
+    return yield* new ThreadUsageError({
+      detail: `'${identifier}' ${reason}: ${names.join(", ")}. Pass a project id instead.`,
+    });
+  }
+  return match;
+});
+
+const resolveRemoteProject = Effect.fn("cli.thread.resolveRemoteProject")(function* (
+  projects: ReadonlyArray<ListedProject>,
+  identifier: string,
+) {
+  const trimmedId = identifier.trim();
+  const byId = projects.find((project) => project.id === trimmedId);
+  if (byId !== undefined) return byId;
+
+  const windows = isWindowsDrivePath(identifier) || isNetworkPath(identifier);
+  const path = yield* Path.Path.pipe(
+    Effect.provide(windows ? NodePath.layerWin32 : NodePath.layerPosix),
+  );
+  if (!path.isAbsolute(identifier)) {
+    return yield* new ThreadUsageError({
+      detail: "With --environment, pass a project id or an absolute path on that environment.",
+    });
+  }
+  const target = path.normalize(identifier);
+  const depth = (value: string) => {
+    const root = normalizeProjectPathForComparison(path.normalize(value));
+    return isSameOrInsideProjectPath(root, target) ? root.length : 0;
+  };
+  const roots = projects.map((project) => ({ project, depth: depth(project.workspaceRoot) }));
+  if (roots.some((root) => root.depth > 0)) {
+    return yield* selectDeepestProject(identifier, roots, "root");
+  }
+  const tracked = projects.map((project) => ({
+    project,
+    depth: Math.max(0, ...trackedFolders(project).map((folder) => depth(folder.path))),
+  }));
+  return yield* selectDeepestProject(identifier, tracked, "tracked");
+});
+
 /**
- * A project id, or a path inside a project's folder (deepest project wins).
- * A path inside a git worktree resolves as the same path in the repository's
- * other checkouts. An explicitly tracked folder resolves to its project when
- * neither a registered root nor a linked checkout already matches.
+ * The deepest registered root wins, then an explicitly tracked folder.
+ * Locally, also check the same path in the repository's other git worktrees
+ * before tracked folders. Remote paths match by spelling alone.
  */
 export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
   tools: ThreadTools,
   identifier: string,
+  environmentId?: EnvironmentId,
 ) {
-  const projects = yield* listAllProjects(tools);
+  const targetTools = inEnvironment(tools, environmentId);
+  const projects = yield* listAllProjects(targetTools);
   const byId = projects.find((project) => project.id === identifier);
   if (byId !== undefined) return byId;
+  if (targetTools.environmentId !== undefined) {
+    return yield* resolveRemoteProject(projects, identifier);
+  }
 
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -557,9 +639,8 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
   const resolveTrackedFolder = Effect.fnUntraced(function* () {
     const depths = yield* Effect.forEach(projects, (project) =>
       Effect.gen(function* () {
-        const trackedRoots = yield* Effect.forEach(
-          (project.trackedFolders ?? []).filter((folder) => folder.discovered !== true),
-          (folder) => realPath(folder.path),
+        const trackedRoots = yield* Effect.forEach(trackedFolders(project), (folder) =>
+          realPath(folder.path),
         );
         const depth = trackedRoots.reduce(
           (longest, root) =>
@@ -569,19 +650,7 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
         return { project, depth };
       }),
     );
-    const deepest = Math.max(0, ...depths.map(({ depth }) => depth));
-    if (deepest === 0) return yield* projectNotFound();
-    const [match, ...others] = depths
-      .filter(({ depth }) => depth === deepest)
-      .map(({ project }) => project);
-    if (match === undefined) return yield* projectNotFound();
-    if (others.length > 0) {
-      const names = [match, ...others].map((project) => `${project.title} (${project.id})`);
-      return yield* new ThreadUsageError({
-        detail: `'${identifier}' is in a folder tracked by several projects: ${names.join(", ")}. Pass a project id instead.`,
-      });
-    }
-    return match;
+    return yield* selectDeepestProject(identifier, depths, "tracked");
   });
 
   const listed = yield* listGitCheckouts(gitDirectory).pipe(
@@ -1106,21 +1175,43 @@ const decodeThreadId = (value: string) =>
     ),
   );
 
-const threadListCommand = Command.make("list", {
+const threadLocationFlags = {
   ...projectLocationFlags,
+  environmentId: Flag.String("environment").pipe(
+    Flag.withSchema(EnvironmentId),
+    Flag.withMetavar("<id>"),
+    Flag.withDescription(
+      "Linked environment id from `t3 environment list`. Defaults to this server.",
+    ),
+    Flag.optional,
+  ),
+};
+
+const threadListCommand = Command.make("list", {
+  ...threadLocationFlags,
   project: Flag.String("project").pipe(
     Flag.withSchema(NonBlankString),
-    Flag.withDescription("Project id or a path inside the project. Defaults to this directory."),
-    Flag.withDefault("."),
+    Flag.withDescription(
+      "Project id or path. Defaults to this directory locally. With --environment, supply an id or absolute path.",
+    ),
+    Flag.optional,
   ),
   json: jsonFlag,
 }).pipe(
   Command.withDescription("List a project's threads, newest first."),
-  Command.withHandler((flags) =>
-    withThreadTools(
+  Command.withHandler((flags) => {
+    if (Option.isSome(flags.environmentId) && Option.isNone(flags.project)) {
+      const error = new ThreadUsageError({
+        detail:
+          "With --environment, pass --project with a project id or an absolute path on that environment.",
+      });
+      return reportThreadErrors(Effect.fail(error));
+    }
+    const identifier = Option.getOrElse(flags.project, () => ".");
+    return withThreadTools(
       flags,
       Effect.fn("cli.thread.list")(function* (tools) {
-        const project = yield* resolveProject(tools, flags.project);
+        const project = yield* resolveProject(tools, identifier);
         const threads: Array<OrchestratorMcpThreadListRow> = [];
         let cursor: number | null = 0;
         while (cursor !== null) {
@@ -1144,15 +1235,17 @@ const threadListCommand = Command.make("list", {
           yield* Console.log(`${thread.threadId}  ${status.padEnd(11)}  ${thread.title}`);
         }
       }),
-    ).pipe(reportThreadErrors),
-  ),
+    ).pipe(reportThreadErrors);
+  }),
 );
 
 const threadStartCommand = Command.make("start", {
-  ...projectLocationFlags,
+  ...threadLocationFlags,
   project: Argument.String("project").pipe(
     Argument.withSchema(NonBlankString),
-    Argument.withDescription("Project id or a path inside the project, such as ."),
+    Argument.withDescription(
+      "Project id or a path inside the project. With --environment, paths must be absolute.",
+    ),
   ),
   message: messageArgument,
   title: Flag.String("title").pipe(
@@ -1331,7 +1424,7 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
 });
 
 const threadSendCommand = Command.make("send", {
-  ...projectLocationFlags,
+  ...threadLocationFlags,
   thread: threadArgument,
   message: messageArgument,
   fresh: Flag.Boolean("fresh").pipe(
@@ -1403,7 +1496,7 @@ const threadSendCommand = Command.make("send", {
 );
 
 const threadShowCommand = Command.make("show", {
-  ...projectLocationFlags,
+  ...threadLocationFlags,
   thread: threadArgument,
   messages: Flag.Int("messages").pipe(
     Flag.withSchema(NonNegativeInt),
@@ -1477,7 +1570,7 @@ const ThreadConfiguration = Schema.Struct({ threadId: ThreadId, modelSelection: 
 const ThreadConfigured = Schema.Struct({ sequence: NonNegativeInt });
 
 const threadConfigureCommand = Command.make("configure", {
-  ...projectLocationFlags,
+  ...threadLocationFlags,
   thread: threadArgument,
   provider: providerFlag,
   model: Flag.String("model").pipe(
@@ -1532,7 +1625,7 @@ const ThreadOrganized = Schema.Union([
 
 const makeSettlementCommand = (action: "settle" | "unsettle") =>
   Command.make(action, {
-    ...projectLocationFlags,
+    ...threadLocationFlags,
     thread: threadArgument,
     json: jsonFlag,
   }).pipe(
@@ -1558,7 +1651,9 @@ const makeSettlementCommand = (action: "settle" | "unsettle") =>
   );
 
 export const threadCommand = Command.make("thread").pipe(
-  Command.withDescription("Start, message, and read threads on the running server."),
+  Command.withDescription(
+    "Start, message, and read threads on this server or a linked environment.",
+  ),
   Command.withSubcommands([
     threadListCommand,
     threadStartCommand,

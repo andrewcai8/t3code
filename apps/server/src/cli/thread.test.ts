@@ -4,7 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -14,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
@@ -36,8 +37,24 @@ import {
   waitForRun,
 } from "./thread.ts";
 
-const provideToolSession = (call: McpToolSession["call"]) =>
-  Effect.provideService(ThreadToolSessionConnector, () => Effect.succeed({ call }));
+const toolSessionFor = (environmentId?: EnvironmentId) => (call: McpToolSession["call"]) =>
+  Effect.provideService(ThreadToolSessionConnector, () =>
+    Effect.succeed({
+      call: (tool, args) => {
+        if (environmentId === undefined) assert.notProperty(args, "environmentId", tool);
+        else assert.strictEqual(args.environmentId, environmentId, tool);
+        const { environmentId: _target, ...params } = args;
+        return call(tool, params);
+      },
+    }),
+  );
+
+const provideToolSession = toolSessionFor();
+const peer = EnvironmentId.make("peer-1");
+const eachTarget = it.effect.each([
+  { name: "local", location: [], session: provideToolSession },
+  { name: "linked", location: ["--environment", `  ${peer}  `], session: toolSessionFor(peer) },
+]);
 
 const threadId = ThreadId.make("thread-1");
 const runId = RunId.make("run-1");
@@ -136,11 +153,11 @@ it.effect("list includes delegated threads across pages and still leaves out sub
   ),
 );
 
-it.effect("list --json lists every pull request linked to a thread, not the 5-entry preview", () =>
-  Effect.gen(function* () {
+const runThreadJson = Effect.fn("test.runThreadJson")(
+  function* (args: ReadonlyArray<string>) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-list-prs-" });
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-json-" });
     yield* persistServerRuntimeState({
       path: path.join(baseDir, "userdata", "server-runtime.json"),
       state: yield* makePersistedServerRuntimeState({
@@ -148,58 +165,87 @@ it.effect("list --json lists every pull request linked to a thread, not the 5-en
         port: 3_773,
       }),
     });
-    const projectId = ProjectId.make("project-1");
-    const numbers = [1, 2, 3, 4, 5, 6, 7, 8];
-    const entry = (number: number) => ({
-      host: "github.com",
-      repository: "acme/app",
-      number,
-      url: `https://github.com/acme/app/pull/${number}`,
-      source: "agent",
-      state: "open",
-      watching: false,
-      watchStartedAt: null,
-    });
-    // The server previews at most 5 open pull requests in thread results.
-    const thread = {
-      threadId: "thread-1",
-      projectId,
-      title: "Stack",
-      createdBy: "user",
-      creationSource: "web",
-      status: "idle",
-      latestRunId: null,
-      providerInstanceId: "codex",
-      model: "test",
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      linkedPullRequest: null,
-      pullRequests: numbers.slice(0, 5).map(entry),
-      pullRequestCount: numbers.length,
-      openPullRequestCount: numbers.length,
-      settled: false,
-      settledAt: null,
-      snoozed: false,
-      snoozedUntil: null,
-      parentThreadId: null,
-      relationshipToParent: null,
-      itemCount: 0,
-      createdAt: "2026-01-01T00:00:00.000Z",
-      updatedAt: "2026-01-01T00:00:00.000Z",
-    };
+
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
-      "list",
-      "--project",
-      projectId,
+      ...args,
       "--json",
       "--base-dir",
       baseDir,
-    ]).pipe(
-      provideToolSession((tool) => {
+    ]);
+    return JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Schema.Json;
+  },
+  Effect.scoped,
+  Effect.provide(
+    Layer.mergeAll(
+      NodeServices.layer,
+      NodeCrypto.layer,
+      NetService.layer,
+      ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+    ),
+  ),
+);
+
+const threadWithPullRequests = () => {
+  const projectId = ProjectId.make("project-1");
+  const numbers = [1, 2, 3, 4, 5, 6, 7, 8];
+  const entry = (number: number) => ({
+    host: "github.com",
+    repository: "acme/app",
+    number,
+    url: `https://github.com/acme/app/pull/${number}`,
+    source: "agent",
+    state: "open",
+    watching: false,
+    watchStartedAt: null,
+  });
+  // The server previews at most 5 open pull requests in thread results.
+  const thread = {
+    threadId,
+    projectId,
+    title: "Stack",
+    createdBy: "user",
+    creationSource: "web",
+    status: "completed",
+    latestRunId: runId,
+    activeRunId: null,
+    titleRegeneration: null,
+    branch: null,
+    worktreePath: null,
+    runCount: 1,
+    pendingRequestCount: 0,
+    archived: false,
+    providerInstanceId: "codex",
+    model: "test",
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    linkedPullRequest: null,
+    pullRequests: numbers.slice(0, 5).map(entry),
+    pullRequestCount: numbers.length,
+    openPullRequestCount: numbers.length,
+    settled: false,
+    settledAt: null,
+    snoozed: false,
+    snoozedUntil: null,
+    parentThreadId: null,
+    relationshipToParent: null,
+    itemCount: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  return { thread, numbers, pullRequests: numbers.map(entry) };
+};
+
+eachTarget("$name list --json returns all linked PRs", ({ location, session }) =>
+  Effect.gen(function* () {
+    const { thread, numbers, pullRequests } = threadWithPullRequests();
+    const { projectId } = thread;
+    const project = location.length === 0 ? projectId : "C:/src/app/pkg";
+    const listed = (yield* runThreadJson(["list", "--project", project, ...location]).pipe(
+      session((tool) => {
         if (tool === "t3_project_list")
           return Effect.succeed({
             structuredContent: {
-              projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+              projects: [{ id: projectId, title: "Project", workspaceRoot: "C:\\src\\APP" }],
               nextCursor: null,
             },
           });
@@ -216,7 +262,7 @@ it.effect("list --json lists every pull request linked to a thread, not the 5-en
         if (tool === "list_thread_pull_requests")
           return Effect.succeed({
             structuredContent: {
-              pullRequests: numbers.map(entry),
+              pullRequests,
               chains: [],
               nextCursor: null,
               total: numbers.length,
@@ -224,25 +270,113 @@ it.effect("list --json lists every pull request linked to a thread, not the 5-en
           });
         return Effect.die(`unexpected ${tool} call`);
       }),
-    );
-    const listed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<{
-      pullRequests?: Array<{ number: number }>;
-    }>;
+    )) as Array<{ pullRequests: Array<{ number: number }> }>;
     assert.deepStrictEqual(
       (listed[0]?.pullRequests ?? []).map((pr) => pr.number).toSorted((a, b) => a - b),
       numbers,
     );
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(
-      Layer.mergeAll(
-        NodeServices.layer,
-        NodeCrypto.layer,
-        NetService.layer,
-        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
-      ),
-    ),
-  ),
+  }),
+);
+
+const readPage = (args: Readonly<Record<string, unknown>>, status: "failed" | "completed") => {
+  const { thread } = threadWithPullRequests();
+  const error = args.view === "activity";
+  const truncated = !error && args.textOffset === undefined;
+  const item = {
+    position: 0,
+    visibility: "local",
+    sourceThreadId: threadId,
+    itemId: error ? "error" : "reply",
+    runId,
+    messageId: null,
+    createdBy: "agent",
+    creationSource: "provider",
+    type: error ? "error" : "assistant_message",
+    status,
+    title: null,
+    text: error ? "Build failed" : truncated ? "Test " : "result",
+    textTruncated: truncated,
+    nextTextOffset: truncated ? 5 : null,
+    updatedAt: thread.updatedAt,
+  };
+  return Effect.succeed({
+    structuredContent: {
+      thread: { ...thread, status },
+      recentRuns: [],
+      items: [item],
+      nextPosition: null,
+      hasMore: false,
+    },
+  });
+};
+
+eachTarget("$name show reads full messages, errors and all linked PRs", ({ location, session }) =>
+  Effect.gen(function* () {
+    const { numbers, pullRequests } = threadWithPullRequests();
+    const result = (yield* runThreadJson(["show", threadId, ...location]).pipe(
+      session((tool, args) => {
+        if (tool === "t3_thread_read") return readPage(args, "failed");
+        if (tool === "list_thread_pull_requests") {
+          const cursor = Number(args.cursor ?? 0);
+          return Effect.succeed({
+            structuredContent: {
+              pullRequests: pullRequests.slice(cursor, cursor + 5),
+              nextCursor: cursor === 0 ? "5" : null,
+            },
+          });
+        }
+        return Effect.die(`unexpected ${tool} call`);
+      }),
+    )) as {
+      thread: { pullRequests: Array<{ number: number }> };
+      messages: Array<{ text: string }>;
+      error: string;
+    };
+    assert.deepStrictEqual(
+      result.thread.pullRequests.map((pr) => pr.number),
+      numbers,
+    );
+    assert.strictEqual(result.messages[0]?.text, "Test result");
+    assert.strictEqual(result.error, "Build failed");
+  }),
+);
+
+eachTarget("$name send --wait returns the complete reply", ({ location, session }) =>
+  Effect.gen(function* () {
+    const result = yield* runThreadJson(["send", threadId, "Test", "--wait", ...location]).pipe(
+      session((tool, args) => {
+        switch (tool) {
+          case "t3_pending_request":
+            return Effect.succeed({ structuredContent: { requestIds: [] } });
+          case "t3_thread_send":
+            return Effect.succeed({
+              structuredContent: {
+                threadId,
+                runId,
+                messageId: "message-1",
+                status: "running",
+                delivery: "started",
+              },
+            });
+          case "t3_thread_wait":
+            return Effect.succeed({
+              structuredContent: { threadId, runId, status: "completed", timedOut: false },
+            });
+          case "t3_thread_read":
+            return readPage(args, "completed");
+          default:
+            return Effect.die(`unexpected ${tool} call`);
+        }
+      }),
+    );
+    assert.deepStrictEqual(result, {
+      threadId,
+      runId,
+      status: "completed",
+      reply: "Test result",
+      error: null,
+    });
+  }),
 );
 
 it.effect("list shows that a thread is waiting for an answer, not only that it is running", () =>
@@ -327,7 +461,7 @@ it.effect("list shows that a thread is waiting for an answer, not only that it i
   ),
 );
 
-it.effect("send answers the question a thread waits on instead of queuing behind it", () =>
+eachTarget("$name send answers a pending question or queues a message", ({ location, session }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -342,7 +476,7 @@ it.effect("send answers the question a thread waits on instead of queuing behind
     const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
     let requestIds = ["request-1"];
     let questions: ReadonlyArray<Record<string, unknown>> = [];
-    const withSession = provideToolSession((tool, args) => {
+    const withSession = session((tool, args) => {
       calls.push({ tool, args });
       if (tool === "t3_thread_send") {
         return Effect.succeed({
@@ -355,6 +489,17 @@ it.effect("send answers the question a thread waits on instead of queuing behind
           },
         });
       }
+      if (tool === "t3_thread_wait") {
+        return Effect.succeed({
+          structuredContent: {
+            threadId,
+            runId,
+            status: "completed",
+            timedOut: args.runId === undefined,
+          },
+        });
+      }
+      if (tool === "t3_thread_read") return readPage(args, "completed");
       if (tool !== "t3_pending_request") return Effect.die(`unexpected ${tool} call`);
       const action = (args as { readonly action: string }).action;
       return Effect.succeed({
@@ -371,6 +516,7 @@ it.effect("send answers the question a thread waits on instead of queuing behind
         "send",
         threadId,
         message,
+        ...location,
         "--base-dir",
         baseDir,
         ...flags,
@@ -445,7 +591,15 @@ it.effect("send answers the question a thread waits on instead of queuing behind
     assert.match(refused.message, /waiting on a question.*--fresh/);
     assert.deepStrictEqual(calls.at(-1)?.args, { action: "list", threadId });
 
+    yield* send("blue", "--wait");
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Test result");
+
     requestIds = [];
+    yield* send("Continue");
+    assert.deepStrictEqual(calls.at(-1), {
+      tool: "t3_thread_send",
+      args: { threadId, message: "Continue", mode: "queue" },
+    });
     yield* send("Start over", "--fresh");
     assert.deepStrictEqual(calls.at(-1), {
       tool: "t3_thread_send",
@@ -721,6 +875,109 @@ const scriptedTools = (script: Record<string, Array<unknown>>) => {
   return { tools: { call } satisfies ThreadTools, calls };
 };
 
+it.effect("rejects a blank environment and requires --project to list linked threads", () =>
+  Effect.gen(function* () {
+    const blank = yield* Effect.flip(
+      runThreadJson(["list", "--environment", "   ", "--project", "app"]),
+    );
+    assert(blank._tag === "ShowHelp");
+    assert.include(blank.errors[0]?.message ?? "", "--environment");
+    const missing = yield* Effect.flip(runThreadJson(["list", "--environment", peer]));
+    assert.strictEqual(missing._tag, "ThreadUsageError");
+    assert.include(missing.message, "--project");
+  }).pipe(
+    Effect.provideService(ThreadToolSessionConnector, () => Effect.die("unexpected connection")),
+  ),
+);
+
+it.effect(
+  "resolves linked projects by id and absolute path without local filesystem or git access",
+  () =>
+    Effect.gen(function* () {
+      const project = (
+        id: string,
+        workspaceRoot: string,
+        trackedFolders: ReadonlyArray<{ path: string; discovered?: boolean }> = [],
+      ) => ({
+        id: ProjectId.make(id),
+        title: id,
+        workspaceRoot,
+        trackedFolders: trackedFolders.map((folder) => ({ ...folder, name: "Extra" })),
+      });
+      const parent = project("parent", "/srv/app/", [
+        { path: "/extra/" },
+        { path: "/auto", discovered: true },
+      ]);
+      const nested = project("nested", "/srv/app/pkg", [{ path: "/extra/deep" }]);
+      const windows = project("windows", "C:\\Work\\App");
+      const child = project("child", "c:/work/app/pkg/");
+      const share = project("share", "\\\\host\\share\\repo");
+      const lookup = (extra: ReadonlyArray<typeof parent> = []) =>
+        scriptedTools({
+          t3_project_list: [
+            { projects: [parent], nextCursor: 1 },
+            { projects: [nested, windows, child, share, ...extra], nextCursor: null },
+          ],
+        });
+      const { tools, calls } = lookup();
+      assert.deepStrictEqual(yield* resolveProject(tools, "nested", peer), nested);
+      assert.deepStrictEqual(
+        calls,
+        [0, 1].map((cursor) => ({
+          tool: "t3_project_list",
+          args: { cursor, limit: 100, environmentId: peer },
+        })),
+      );
+
+      const resolve = (identifier: string, extra?: ReadonlyArray<typeof parent>) =>
+        resolveProject(lookup(extra).tools, identifier, peer);
+      assert.deepStrictEqual(yield* resolve(" nested\r"), nested);
+      assert.deepStrictEqual(yield* resolve("/srv/app"), parent);
+      assert.deepStrictEqual(yield* resolve("/srv/app/./pkg/src"), nested);
+      assert.deepStrictEqual(yield* resolve("/srv/app/pkg/../src"), parent);
+      assert.deepStrictEqual(yield* resolve("c:/WORK/App"), windows);
+      assert.deepStrictEqual(yield* resolve("C:\\Work\\app\\pkg\\src"), child);
+      assert.deepStrictEqual(yield* resolve("//HOST/share/repo/src"), share);
+      assert.deepStrictEqual(yield* resolve("/extra/src"), parent);
+      assert.deepStrictEqual(yield* resolve("/extra/deep/file"), nested);
+      const registered = project("registered", "/extra");
+      assert.deepStrictEqual(yield* resolve("/extra/deep/file", [registered]), registered);
+
+      for (const identifier of [".", "src/app", "~/app", "C:", "C:app"]) {
+        const error = yield* Effect.flip(resolve(identifier));
+        assert.strictEqual(error._tag, "ThreadUsageError");
+        assert.include(error.message, "project id or an absolute path");
+      }
+      for (const identifier of ["/srv/application", "/auto/file", "/srv/App", "D:/work/app"]) {
+        assert.strictEqual(
+          (yield* Effect.flip(resolve(identifier)))._tag,
+          "ThreadProjectNotFoundError",
+        );
+      }
+      const duplicate = project("duplicate", "C:/WORK/APP/", [{ path: "/extra" }]);
+      for (const identifier of ["c:/work/app", "/extra/file"]) {
+        const error = yield* Effect.flip(resolve(identifier, [duplicate]));
+        assert.strictEqual(error._tag, "ThreadUsageError");
+        assert.include(error.message, "duplicate");
+        assert.include(error.message, "Pass a project id");
+      }
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          Path.layer,
+          FileSystem.layerNoop({
+            realPath: () => Effect.die("unexpected local realPath"),
+            stat: () => Effect.die("unexpected local stat"),
+          }),
+        ),
+      ),
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => Effect.die("unexpected local git")),
+      ),
+    ),
+);
+
 it.effect("--wait follows the sent run to its continuation's terminal status", () =>
   Effect.gen(function* () {
     const continuation = RunId.make("run-2");
@@ -886,7 +1143,7 @@ it.effect("start sends each --option as a typed model option", () =>
   }),
 );
 
-it.effect("start --local asks for the project folder and rejects worktree flags", () =>
+eachTarget("$name start uses the selected workspace", ({ location, session }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -906,10 +1163,11 @@ it.effect("start --local asks for the project folder and rejects worktree flags"
         projectId,
         "Fix it",
         ...flags,
+        ...location,
         "--base-dir",
         baseDir,
       ]).pipe(
-        provideToolSession((tool, args) => {
+        session((tool, args) => {
           if (tool === "t3_project_list") {
             return Effect.succeed({
               structuredContent: {
@@ -955,7 +1213,7 @@ it.effect("start --local asks for the project folder and rejects worktree flags"
   ),
 );
 
-it.effect("configure sets the model, then prints what the thread now uses", () =>
+eachTarget("$name configure sets and reads the model", ({ location, session }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -978,10 +1236,11 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
       "gpt-5.5",
       "--option",
       "reasoningEffort=high",
+      ...location,
       "--base-dir",
       baseDir,
     ]).pipe(
-      provideToolSession((tool, args) => {
+      session((tool, args) => {
         if (tool !== "t3_thread_configure") return Effect.die(`unexpected ${tool} call`);
         calls.push(args);
         const input = args as { readonly modelSelection?: unknown };
@@ -1024,7 +1283,7 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
   ),
 );
 
-it.effect("settle and unsettle organize the named thread and report its new state", () =>
+eachTarget("$name settle and unsettle report the new state", ({ location, session }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -1038,13 +1297,15 @@ it.effect("settle and unsettle organize the named thread and report its new stat
     });
     const calls: Array<unknown> = [];
     const run = Command.runWith(threadCommand, { version: "0.0.0" });
-    const toolSession = provideToolSession((tool, args) => {
+    const toolSession = session((tool, args) => {
       if (tool !== "t3_thread_organize") return Effect.die(`unexpected ${tool} call`);
       calls.push(args);
       return Effect.succeed({ structuredContent: { sequence: calls.length } });
     });
-    yield* run(["settle", threadId, "--base-dir", baseDir]).pipe(toolSession);
-    yield* run(["unsettle", threadId, "--json", "--base-dir", baseDir]).pipe(toolSession);
+    yield* run(["settle", threadId, ...location, "--base-dir", baseDir]).pipe(toolSession);
+    yield* run(["unsettle", threadId, ...location, "--json", "--base-dir", baseDir]).pipe(
+      toolSession,
+    );
     assert.deepStrictEqual(calls, [
       { threadId, action: "settle" },
       { threadId, action: "unsettle" },
