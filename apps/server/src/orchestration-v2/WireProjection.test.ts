@@ -128,6 +128,7 @@ describe("orchestration V2 wire projection", () => {
       },
       runs: [],
       attempts: [],
+      subagents: [],
       runtimeRequests: [],
       messages: [
         {
@@ -487,6 +488,7 @@ describe("orchestration V2 wire projection", () => {
       contextHandoffs: [],
       providerSessions: [],
       providerThreads: [],
+      subagents: [],
       turnItems: [],
       visibleTurnItems: [],
       plans: [],

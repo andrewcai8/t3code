@@ -326,6 +326,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     list: Ref.get(storedTargets).pipe(Effect.map((targets) => [...targets.values()])),
     listDisabled: Ref.get(storedDisabled).pipe(Effect.map((ids) => [...ids])),
     listRemoved: Ref.get(storedRemoved).pipe(Effect.map((ids) => [...ids])),
+    listUnlisted: Effect.succeed([]),
     listPinned: Ref.get(storedPinned).pipe(Effect.map((ids) => [...ids])),
     listLastConnectedRoutes: Effect.succeed(new Map()),
   });
@@ -508,7 +509,9 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         next.delete(environmentId);
         return next;
       }),
+    markTunnelFailed: () => Effect.void,
   });
+  const wakeups = ConnectionWakeups.ConnectionWakeups.of({ changes: Stream.never });
   const sshGateway = ClientCapabilities.SshEnvironmentGateway.of({
     provision: () => Effect.die(new Error("SSH provisioning is not used.")),
     prepare: () => Effect.die(new Error("SSH preparation is not used.")),
@@ -589,6 +592,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
               initialConfig: Effect.die(new Error("Config is not used by registry tests.")),
               subscribeServerConfig: () =>
                 Stream.die(new Error("Config is not used by registry tests.")),
+              socketOpened: Effect.void,
               ready: Effect.void,
               probe: Effect.void,
               inboundFrames: Effect.succeed(0),
@@ -599,6 +603,8 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
           );
         }),
     }),
+    Effect.provideService(Connectivity.Connectivity, connectivity),
+    Effect.provideService(ConnectionWakeups.ConnectionWakeups, wakeups),
   );
 
   const cacheLayer = Layer.succeed(Persistence.EnvironmentCacheStore, cacheStore);
@@ -612,10 +618,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         Layer.succeed(TokenStore.RemoteDpopAccessTokenStore, tokenStore),
         Layer.succeed(ClientCapabilities.SshEnvironmentGateway, sshGateway),
         Layer.succeed(Connectivity.Connectivity, connectivity),
-        Layer.succeed(
-          ConnectionWakeups.ConnectionWakeups,
-          ConnectionWakeups.ConnectionWakeups.of({ changes: Stream.never }),
-        ),
+        Layer.succeed(ConnectionWakeups.ConnectionWakeups, wakeups),
         Layer.succeed(ConnectionDriver.ConnectionDriver, driver),
         Layer.succeed(
           PairingRedemption,

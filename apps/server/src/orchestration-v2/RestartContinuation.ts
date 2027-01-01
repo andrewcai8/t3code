@@ -2,6 +2,8 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  idleCompactionOf,
+  isCompactionCommandMessage,
   isOrchestrationV2WorkActive,
   type OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
@@ -16,6 +18,7 @@ import type {
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { isPromptCacheWarm } from "./IdleCompaction.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
@@ -202,6 +205,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     readonly threadId: ThreadId;
     readonly sourceRunId: RunId;
     readonly processLossCount?: number;
+    readonly unheldQueuedRunIds?: ReadonlyArray<RunId>;
     readonly cause?: BackgroundWorkLossCause;
   }) {
     const ids = { threadId: input.threadId, sourceRunId: input.sourceRunId };
@@ -224,8 +228,13 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         .continueThreadsAfterServerUpdate
     )
       return yield* skip("disabled", "hold");
-    if (projection.messages.some((message) => message.id === messageId))
-      return yield* skip("already-dispatched");
+    const existing = projection.messages.find((message) => message.id === messageId);
+    if (existing) {
+      return yield* skip(
+        "already-dispatched",
+        isCompactionCommandMessage(existing) ? "hold" : "resume",
+      );
+    }
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
     if (!source) return yield* skip("source-not-found");
     if (
@@ -233,12 +242,8 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       !continuationFailedBeforePrompt(source, projection.providerTurns)
     )
       return yield* skip("source-ineligible");
-    const reason = restartContinuationBlockReason(
-      projection,
-      source,
-      yield* DateTime.now,
-      isRestartNoteSource(source, projection.providerTurns),
-    );
+    const settled = isRestartNoteSource(source, projection.providerTurns);
+    const reason = restartContinuationBlockReason(projection, source, yield* DateTime.now, settled);
     if (reason) return yield* skip(reason);
     if (
       projection.runs.some(
@@ -281,8 +286,24 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [source.userMessageId],
     })).messages.find((message) => message.id === source.userMessageId);
-    if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage))
+    const compact =
+      sourceMessage && isCompactionCommandMessage(sourceMessage) ? sourceMessage : undefined;
+    if (sourceMessage && isNativeMaintenanceCommand(sourceMessage) && (!compact || settled))
       return yield* skip("maintenance-command");
+    // With nothing waiting, this /compact only pays off while the cache it was sent to beat is warm.
+    if (
+      compact &&
+      idleCompactionOf(compact) === "beforeCacheExpires" &&
+      !projection.runs.some(
+        (run) => run.status === "queued" && input.unheldQueuedRunIds?.includes(run.id),
+      ) &&
+      !isPromptCacheWarm(
+        projection.providerTurns,
+        source.providerThreadId,
+        DateTime.toEpochMillis(yield* DateTime.now),
+      )
+    )
+      return yield* skip("prompt-cache-expired");
     const note = restartContinuationNote(
       source,
       projection.runs,
@@ -297,34 +318,38 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     // The prompt leads so a skill invocation in it stays the message's first word.
     const text =
       noteText === undefined ? prompt : note.settled ? noteText : `${prompt}\n\n${noteText}`;
-    yield* threads
+    return yield* threads
       .dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`command:restart-continuation:${input.sourceRunId}`),
         threadId: input.threadId,
         messageId,
-        text,
-        notification: {
-          source: { kind: "system" },
-          outcome: "updated",
-          summary:
-            input.cause === "provider_exit"
-              ? "The agent runtime exited and stopped background work"
-              : note.settled
-                ? "T3 Code restarted and stopped background work"
-                : "T3 Code restarted and resumed this turn",
-          detail: text,
-        },
+        text: compact?.text ?? text,
+        idleCompaction: compact && idleCompactionOf(compact),
+        notification: compact
+          ? undefined
+          : {
+              source: { kind: "system" },
+              outcome: "updated",
+              summary:
+                input.cause === "provider_exit"
+                  ? "The agent runtime exited and stopped background work"
+                  : note.settled
+                    ? "T3 Code restarted and stopped background work"
+                    : "T3 Code restarted and resumed this turn",
+              detail: text,
+            },
         attachments: [],
         modelSelection: source.modelSelection,
         dispatchMode: { type: "start_immediately" },
-        createdBy: "agent",
-        creationSource: "server",
+        createdBy: compact?.createdBy ?? "agent",
+        // A client send would release all holds. An agent's source distinguishes manual and idle compactions.
+        creationSource: compact?.createdBy === "agent" ? compact.creationSource : "server",
         restartContinuationOfRunId: input.sourceRunId,
       })
       .pipe(
         Effect.flatMap(({ storedEvents, replayed }) => {
-          if (replayed) return skip("command-replayed");
+          if (replayed) return skip("command-replayed", compact ? "hold" : "resume");
           // A stale command can be accepted with only a metadata update.
           const created = storedEvents.find(
             ({ event }) =>
@@ -332,10 +357,11 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
               event.payload.restartContinuationOfRunId === source.id,
           );
           if (!created) return skip("no-run-created");
+          // A restarted compaction releases its held queue only after it completes cleanly.
           return Effect.logInfo("orchestration-v2.restart-continuation.dispatched", {
             ...ids,
             runId: created.event.runId,
-          });
+          }).pipe(Effect.as(compact ? ("hold" as const) : ("resume" as const)));
         }),
         // Disabled instances, and threads above a policy ceiling, cannot resume; still run success
         // cleanup so delegated children recover without futile retries.
@@ -344,7 +370,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
           OrchestratorRuntimeModeAboveCeilingError: () => skip("above-ceiling"),
         }),
       );
-    return "resume" as const;
   },
   // Declined child continuations still owe parent results; existing continuation runs settle them instead.
   (effect, input) =>
